@@ -126,6 +126,19 @@ def desktop(p):
     else:
         check("README.md present in worktree for viewer test", False, "run from a checkout with README.md")
 
+    # Closing a tab ends the session: it must ask first, and "Cancel" must keep the tab.
+    tabs_before = page.locator("#tabs .tab").count()
+    dialogs = []
+    page.once("dialog", lambda d: (dialogs.append(d.message), d.dismiss()))
+    page.locator("#tabs .tab .x").first.click()
+    page.wait_for_timeout(400)
+    check("closing a tab asks for confirmation", len(dialogs) == 1, dialogs)
+    check("cancelling the confirmation keeps the tab", page.locator("#tabs .tab").count() == tabs_before)
+    page.once("dialog", lambda d: d.accept())
+    page.locator("#tabs .tab .x").first.click()
+    page.wait_for_timeout(800)
+    check("accepting the confirmation closes the tab", page.locator("#tabs .tab").count() == tabs_before - 1)
+
     check("no page errors (desktop)", not errors, errors)
     bad = [s for s in statuses if s[0] >= 500]
     check("no 5xx responses (desktop)", not bad, bad[:3])

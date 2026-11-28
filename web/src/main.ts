@@ -269,12 +269,12 @@ function renderTabs(): void {
       b.dataset.b = t.b;
       if (cur?.pair && (t === cur || t === cur.pair)) b.dataset.pair = "1";
       b.addEventListener("auxclick", (e) => {
-        if (e.button === 1) closeTab(t);
+        if (e.button === 1) requestCloseTab(t);
       });
       main.onclick = () => select(t);
       x.title = "End session (use Pause in Workspaces to suspend)";
       x.setAttribute("aria-label", `Close and end ${cap.text}`);
-      x.onclick = () => closeTab(t);
+      x.onclick = () => requestCloseTab(t);
       if (cap.logoId) b.append(createAgentLogoElement(cap.logoId, cap.text));
       b.append(main, x);
       return b;
@@ -327,6 +327,12 @@ function removeTabUi(t: Tab): void {
   renderActivity();
   select(cur === t ? (tabs.at(-1) ?? null) : cur);
   void refresh();
+}
+
+/** Closing a tab ends its shell and anything running in it, so ask first (unless it is already down). */
+function requestCloseTab(t: Tab): void {
+  if (t.b !== "down" && !window.confirm("End this session? Its shell and any programs running in it will be stopped.")) return;
+  closeTab(t);
 }
 
 function closeTab(t: Tab): void {
