@@ -1,12 +1,10 @@
 use oxidite_directory::{
-    DirectoryError, InMemoryDirectory, Lease, PartitionableDirectory, SessionDirectory,
+    DirectoryError, InMemoryDirectory, PartitionableDirectory, SessionDirectory,
 };
-use oxidite_proto::{AttachMode, BackendSpec, ClientMsg, ErrorCode, PROTOCOL_VERSION, ServerMsg, TermSize};
-use oxidite_server::auth::UserStore;
-use oxidite_server::security::{RateLimiter, SecurityConfig};
-use oxidite_server::share::ShareStore;
-use oxidite_server::{AppState, create_app};
-use oxidite_session::manager::SessionManager;
+
+// Scope: these exercise the `SessionDirectory` lease/fencing contract that a multi-node deployment relies
+// on (partition -> expiry -> adoption by a higher fencing token, stale-owner rejection). They do not start
+// gateway processes; the gateway still uses the in-memory directory.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +16,11 @@ async fn test_partition_lease_renewals_and_verify_no_split_brain() {
 
     // 1. Node 1 claims lease
     let lease_node1 = dir
-        .claim(session_id, "gateway-node-1".into(), Duration::from_millis(50))
+        .claim(
+            session_id,
+            "gateway-node-1".into(),
+            Duration::from_millis(50),
+        )
         .await
         .expect("claim success");
     assert_eq!(lease_node1.fencing_token, 1);
@@ -73,7 +75,11 @@ async fn test_kill_owner_node_and_verify_orphan_adoption_and_client_resume() {
 
     // Node 1 claims lease on session with short TTL
     let lease_1 = shared_dir
-        .claim(session_id, "gateway-node-1".into(), Duration::from_millis(100))
+        .claim(
+            session_id,
+            "gateway-node-1".into(),
+            Duration::from_millis(100),
+        )
         .await
         .unwrap();
     assert_eq!(lease_1.node, "gateway-node-1");

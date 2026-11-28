@@ -157,7 +157,11 @@ async fn main() -> Result<()> {
         shares: ShareStore::new(),
         rate_limiter: RateLimiter::new(),
         metrics: oxidite_server::metrics::MetricsCollector::new(),
-        node_id: "node-gateway-1".into(),
+        node_id: std::env::var("OXIDITE_NODE_ID")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "node-gateway-1".into()),
         directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
         devices: devices.clone(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),

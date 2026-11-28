@@ -75,6 +75,8 @@ interface Tab {
   agentLabel: string | null;
   shellKind: string | null;
   hasWriterControl: boolean;
+  /** Server-assigned id of this tab's current connection; null until `Attached` (or on older servers). */
+  myClientId: string | null;
 }
 
 /** Git facts for the open session, shared by the changes panel and the input bar chips. */
@@ -137,18 +139,7 @@ function logEvent(tab: Tab, text: string): void {
   if (events[0]?.tab === tab && events[0].text === text) return;
   events.unshift({ at: new Date(), tab, text, b: tab.b });
   events.length = Math.min(events.length, 20);
-  $("#msg").onclick = () => {
-  if (cur && !cur.hasWriterControl && cur.b !== "down") {
-    cur.conn.takeoverWriter();
-    cur.hasWriterControl = true;
-    cur.b = "ok";
-    cur.msg = "Reclaiming write control...";
-    renderTabs();
-    paint();
-  }
-};
-
-renderActivity();
+  renderActivity();
 }
 function renderActivity(): void {
   $("#actsum").textContent = "";
@@ -278,12 +269,12 @@ function renderTabs(): void {
       b.dataset.b = t.b;
       if (cur?.pair && (t === cur || t === cur.pair)) b.dataset.pair = "1";
       b.addEventListener("auxclick", (e) => {
-        if (e.button === 1) closeTab(t);
+        if (e.button === 1) requestCloseTab(t);
       });
       main.onclick = () => select(t);
       x.title = "End session (use Pause in Workspaces to suspend)";
       x.setAttribute("aria-label", `Close and end ${cap.text}`);
-      x.onclick = () => closeTab(t);
+      x.onclick = () => requestCloseTab(t);
       if (cap.logoId) b.append(createAgentLogoElement(cap.logoId, cap.text));
       b.append(main, x);
       return b;
@@ -333,20 +324,15 @@ function removeTabUi(t: Tab): void {
   t.el.remove();
   tabs.splice(tabs.indexOf(t), 1);
   for (const x of tabs) if (x.pair === t) x.pair = null;
-  $("#msg").onclick = () => {
-  if (cur && !cur.hasWriterControl && cur.b !== "down") {
-    cur.conn.takeoverWriter();
-    cur.hasWriterControl = true;
-    cur.b = "ok";
-    cur.msg = "Reclaiming write control...";
-    renderTabs();
-    paint();
-  }
-};
-
-renderActivity();
+  renderActivity();
   select(cur === t ? (tabs.at(-1) ?? null) : cur);
   void refresh();
+}
+
+/** Closing a tab ends its shell and anything running in it, so ask first (unless it is already down). */
+function requestCloseTab(t: Tab): void {
+  if (t.b !== "down" && !window.confirm("End this session? Its shell and any programs running in it will be stopped.")) return;
+  closeTab(t);
 }
 
 function closeTab(t: Tab): void {
@@ -469,6 +455,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     agentLabel: null,
     shellKind: initialShellKind,
     hasWriterControl: true,
+    myClientId: null,
     pair: null,
     blocks,
     banner,
@@ -574,7 +561,12 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       logEvent(tab, stateText(s));
       void refresh();
     },
+    attached: (clientId) => {
+      tab.myClientId = clientId;
+    },
     presence: (writerId) => {
+      // Older servers never report our id; fall back to "someone holds control" as before.
+      const mine = writerId !== null && (tab.myClientId === null || writerId === tab.myClientId);
       if (writerId === null && tab.b !== "down") {
         tab.hasWriterControl = false;
         tab.b = "warn";
@@ -582,10 +574,20 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
         renderTabs();
         paint();
         logEvent(tab, "Write control paused");
-      } else if (writerId !== null && !tab.hasWriterControl) {
+      } else if (writerId !== null && !mine && tab.b !== "down") {
+        if (tab.hasWriterControl) {
+          tab.hasWriterControl = false;
+          tab.b = "warn";
+          tab.msg = "Another device has write control. Click here to take over.";
+          renderTabs();
+          paint();
+          logEvent(tab, "Another device took write control");
+        }
+      } else if (mine && !tab.hasWriterControl) {
         tab.hasWriterControl = true;
         if (tab.b === "warn") tab.b = "ok";
-        if (tab.msg.startsWith("Write control paused")) tab.msg = "Running";
+        if (tab.msg.startsWith("Write control paused") || tab.msg.startsWith("Another device") || tab.msg.startsWith("Reclaiming"))
+          tab.msg = "Running";
         renderTabs();
         paint();
       }
@@ -921,18 +923,7 @@ async function refresh(): Promise<void> {
       $("#empty-ws").hidden = list.length > 0;
       if (tabsDirty) {
         renderTabs();
-        $("#msg").onclick = () => {
-  if (cur && !cur.hasWriterControl && cur.b !== "down") {
-    cur.conn.takeoverWriter();
-    cur.hasWriterControl = true;
-    cur.b = "ok";
-    cur.msg = "Reclaiming write control...";
-    renderTabs();
-    paint();
-  }
-};
-
-renderActivity();
+        renderActivity();
       }
       paint();
       void probeShellCapabilities();
@@ -2079,9 +2070,8 @@ document.addEventListener("visibilitychange", () => {
 
 $("#msg").onclick = () => {
   if (cur && !cur.hasWriterControl && cur.b !== "down") {
+    // Do not mark control as regained yet: the server's Presence message confirms (or denies) it.
     cur.conn.takeoverWriter();
-    cur.hasWriterControl = true;
-    cur.b = "ok";
     cur.msg = "Reclaiming write control...";
     renderTabs();
     paint();
