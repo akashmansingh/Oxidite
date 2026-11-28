@@ -44,3 +44,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 
 [dev-dependencies]
 tokio-tungstenite = "0.24"
+
+[[test]]
+name = "multi_node"
+path = "../../tests/chaos/multi_node.rs"
