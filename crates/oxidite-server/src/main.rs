@@ -60,7 +60,7 @@ async fn main() -> Result<()> {
             oxidite_server::devices::DeviceStore::default()
         }
     };
-    devices.register_bootstrap_grant(&token, "admin");
+    devices.register_bootstrap_grant(&token, "admin").await;
 
     let known_hosts_path =
         std::env::var("OXIDITE_KNOWN_HOSTS").unwrap_or_else(|_| "oxidite_known_hosts".into());

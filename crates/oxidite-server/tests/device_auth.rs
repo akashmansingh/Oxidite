@@ -180,7 +180,9 @@ async fn test_device_api_endpoints_and_websocket_auth() {
 
     let store = DeviceStore::open_in_memory().await.unwrap();
     let bootstrap_token = "bootstrap-admin-token-12345".to_string();
-    store.register_bootstrap_grant(&bootstrap_token, "admin");
+    store
+        .register_bootstrap_grant(&bootstrap_token, "admin")
+        .await;
 
     let state = AppState {
         manager: SessionManager::new(),

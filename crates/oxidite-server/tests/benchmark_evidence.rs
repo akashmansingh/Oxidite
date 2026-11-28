@@ -89,7 +89,7 @@ impl BoundedEvidenceSink {
 async fn spawn_benchmark_server() -> (std::net::SocketAddr, String, DeviceStore) {
     let store = DeviceStore::open_in_memory().await.unwrap();
     let token = "benchmark-admin-bootstrap-token".to_string();
-    store.register_bootstrap_grant(&token, "admin");
+    store.register_bootstrap_grant(&token, "admin").await;
 
     let manifest_static = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
