@@ -179,6 +179,14 @@ async fn main() -> Result<()> {
     let manager =
         SessionManager::new().with_idle_timeout(std::time::Duration::from_secs(idle_suspend_secs));
 
+    // Optional cross-node routing (OXIDITE_CLUSTER_TOKEN / OXIDITE_PEERS / OXIDITE_PEER_CA). Unset keeps
+    // the gateway single-node.
+    let cluster =
+        oxidite_server::cluster::ClusterConfig::from_env(&node_id)?.map(std::sync::Arc::new);
+    if let Some(cluster) = &cluster {
+        tracing::info!(node_id = %node_id, peers = ?cluster.peer_nodes(), "Cross-node session routing enabled");
+    }
+
     let state = AppState {
         manager,
         token,
@@ -193,6 +201,7 @@ async fn main() -> Result<()> {
         directory: directory.clone(),
         devices: devices.clone(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster,
     };
 
     let lease_keeper = oxidite_server::lease_keeper::spawn(

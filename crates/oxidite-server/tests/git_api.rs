@@ -24,6 +24,7 @@ fn test_state(manager: SessionManager) -> (AppState, String) {
         directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
         devices: oxidite_server::devices::DeviceStore::default(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
     };
     (state, token)
 }

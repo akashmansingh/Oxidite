@@ -45,6 +45,7 @@ async fn test_local_device_revocation_closes_active_websocket_immediately() {
         directory: Arc::new(InMemoryDirectory::new()),
         devices: store.clone(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
