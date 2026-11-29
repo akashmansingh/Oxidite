@@ -130,8 +130,19 @@ jobs:
       - name: Build the gateway image
         run: $COMPOSE build gateway-1
       - name: Start Postgres and both gateways
-        # Waits for the healthchecks: Postgres pg_isready, then each gateway's https /health and /ready.
-        run: $COMPOSE up -d --wait --wait-timeout 180 postgres gateway-1 gateway-2
+        # tls-init (one-shot) writes the shared dev CA and certificate, then each gateway starts.
+        run: |
+          $COMPOSE up -d postgres gateway-1 gateway-2
+          for c in oxidite-postgres oxidite-gateway-1 oxidite-gateway-2; do
+            status=missing
+            for _ in $(seq 1 90); do
+              status=$(docker inspect -f '{{.State.Health.Status}}' "$c" 2>/dev/null || echo missing)
+              [ "$status" = healthy ] && break
+              sleep 2
+            done
+            echo "$c: $status"
+            [ "$status" = healthy ] || { echo "::error::$c did not become healthy ($status)"; exit 1; }
+          done
       - name: Verify /health and /ready on both gateways
         run: |
           for port in 3030 3031; do
@@ -145,11 +156,17 @@ jobs:
           python3 scripts/e2e/two-gateway.py \
             --gw1 https://127.0.0.1:3030 --gw2 https://127.0.0.1:3031 \
             --token "$OXIDITE_TOKEN" --insecure
+      - name: A session on gateway-1 is driven through gateway-2 (cross-node WebSocket routing)
+        run: |
+          python3 -m pip install --quiet websockets msgpack
+          python3 scripts/e2e/cross-node.py \
+            --gw1 https://127.0.0.1:3030 --gw2 https://127.0.0.1:3031 \
+            --token "$OXIDITE_TOKEN" --insecure
       - name: Dump compose state and logs on failure
         if: failure()
         run: |
           $COMPOSE ps -a
-          $COMPOSE logs --no-color --tail 200 gateway-1 gateway-2 postgres
+          $COMPOSE logs --no-color --tail 200 tls-init gateway-1 gateway-2 postgres
       - name: Tear down
         if: always()
         run: $COMPOSE down -v --remove-orphans

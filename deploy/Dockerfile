@@ -32,6 +32,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=rust-builder /app/target/release/oxidited /usr/local/bin/oxidited
 COPY --from=web-builder /app/web/dist /app/web/dist
 COPY deploy/entrypoint.sh /usr/local/bin/oxidite-entrypoint
+COPY deploy/gen-dev-certs.sh /usr/local/bin/oxidite-gen-dev-certs
+# Mount point for the shared development certificates (see deploy/docker-compose.yml).
+RUN mkdir /certs && chown oxidite /certs
 
 USER oxidite
 WORKDIR /var/lib/oxidite

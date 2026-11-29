@@ -13,7 +13,6 @@ use oxidite_server::cluster::{ClusterConfig, parse_peers};
 use oxidite_server::{AppState, create_app};
 use oxidite_session::manager::SessionManager;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -569,7 +568,6 @@ async fn an_owner_with_a_different_cluster_secret_rejects_the_route() {
         }
         other => panic!("expected an error, got {other:?}"),
     }
-    let _ = a2;
 }
 
 #[tokio::test]
@@ -635,6 +633,7 @@ async fn the_cluster_secret_is_not_accepted_when_cluster_routing_is_off() {
 #[cfg(unix)]
 mod tls {
     use super::*;
+    use std::path::PathBuf;
     use std::process::Command;
 
     struct Pki {
