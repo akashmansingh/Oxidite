@@ -12,6 +12,7 @@ Exit status is non-zero if any check fails.
 """
 import argparse
 import json
+import re
 import ssl
 import sys
 import urllib.error
@@ -20,8 +21,16 @@ import urllib.request
 results = []
 
 
+_SECRET = re.compile(r"(od1\.[\w.-]+|eg_[\w-]+|#pair=[\w.%-]+)")
+
+
+def scrub(text):
+    """Never print device tokens or enrollment grants, even in CI logs."""
+    return _SECRET.sub("<redacted>", str(text))
+
+
 def check(name, ok, extra=""):
-    results.append(("PASS" if ok else "FAIL", name, str(extra)[:160]))
+    results.append(("PASS" if ok else "FAIL", name, scrub(extra)[:160]))
 
 
 def main():
