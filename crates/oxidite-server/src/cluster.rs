@@ -438,15 +438,21 @@ fn build_tls_connector(ca_path: &Path) -> Result<TlsConnector, ClusterError> {
 /// Parses `node-id=https://host:port,node-id=http://127.0.0.1:port,...`.
 pub fn parse_peers(spec: &str) -> Result<HashMap<String, Peer>, ClusterError> {
     let mut peers = HashMap::new();
-    for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+    // Error messages never echo the url: it is operator input that could carry credentials.
+    for (index, entry) in spec
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .enumerate()
+    {
         let (node, url) = entry.split_once('=').ok_or_else(|| {
-            ClusterError::Config(format!("peer entry {entry:?} is not node-id=url"))
+            ClusterError::Config(format!("peer entry #{} is not node-id=url", index + 1))
         })?;
         let node = node.trim();
         if node.is_empty() {
             return Err(ClusterError::Config("peer node id is empty".into()));
         }
-        let peer = parse_peer_url(url.trim())?;
+        let peer = parse_peer_url(url.trim(), node)?;
         if peers.insert(node.to_string(), peer).is_some() {
             return Err(ClusterError::Config(format!(
                 "node {node} is listed more than once"
@@ -461,9 +467,12 @@ pub fn parse_peers(spec: &str) -> Result<HashMap<String, Peer>, ClusterError> {
     Ok(peers)
 }
 
-fn parse_peer_url(url: &str) -> Result<Peer, ClusterError> {
-    let bad = |why: &str| ClusterError::Config(format!("peer url {url:?}: {why}"));
+fn parse_peer_url(url: &str, node: &str) -> Result<Peer, ClusterError> {
+    let bad = |why: &str| ClusterError::Config(format!("peer {node}: {why}"));
     let uri: axum::http::Uri = url.parse().map_err(|_| bad("not a valid url"))?;
+    if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+        return Err(bad("url must not contain credentials"));
+    }
     let tls = match uri.scheme_str() {
         Some("https") => true,
         Some("http") => false,
@@ -551,6 +560,26 @@ mod tests {
         ] {
             assert!(parse_peers(bad).is_err(), "{bad} should be rejected");
         }
+    }
+
+    #[test]
+    fn config_errors_never_echo_peer_urls_or_credentials() {
+        for spec in [
+            "n1=https://user:hunter2@host:3030",
+            "https://user:hunter2@host:3030",
+            "n1=ftp://user:hunter2@host:3030",
+            "n1=http://user:hunter2@10.0.0.5:3030/x",
+        ] {
+            let err = parse_peers(spec)
+                .expect_err("should be rejected")
+                .to_string();
+            assert!(!err.contains("hunter2"), "{err}");
+            assert!(!err.contains("user:"), "{err}");
+        }
+        let err = parse_peers("n1=https://user:pw@host:1")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("credentials"), "{err}");
     }
 
     #[test]

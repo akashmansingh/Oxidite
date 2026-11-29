@@ -72,3 +72,6 @@ development only; gateway ports are published on loopback because the demo enabl
 - Per-user session ownership for non-admin accounts (`UserStore`) is local to each gateway, so only
   admin/device principals can attach to a session through a non-owner gateway.
 - `GET /api/sessions` lists only the sessions on the gateway you ask.
+- Every bridged attach also counts as one WebSocket upgrade on the owner. Without an `X-Forwarded-For` header
+  all direct connections share one bucket (default 120 upgrades per minute, `rate_limit_per_minute`), so a
+  gateway that routes many attaches to one owner uses up that owner's budget.

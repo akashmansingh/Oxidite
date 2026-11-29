@@ -20,6 +20,50 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use uuid::Uuid;
 
+/// Argon2id (default parameters) needs ~19 MiB and tens of milliseconds of CPU per hash. It runs on the
+/// blocking pool so it never stalls async workers, and at most this many run at once so a burst of
+/// logins cannot allocate an unbounded amount of memory.
+const MAX_CONCURRENT_KDF: usize = 4;
+static KDF_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_KDF);
+
+async fn run_kdf<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, DeviceAuthError> {
+    let _permit = KDF_PERMITS
+        .acquire()
+        .await
+        .map_err(|_| DeviceAuthError::Storage("password hashing is unavailable".into()))?;
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| DeviceAuthError::Storage(format!("password hashing task failed: {e}")))
+}
+
+/// Hashes a device secret with Argon2id and a fresh salt.
+async fn hash_secret(secret: String) -> Result<String, DeviceAuthError> {
+    run_kdf(move || {
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(secret.as_bytes(), &salt)
+            .map(|h| h.to_string())
+            .map_err(|e| DeviceAuthError::Storage(format!("Hash failed: {e}")))
+    })
+    .await?
+}
+
+/// Verifies a secret against a stored hash. Malformed hashes simply fail verification.
+async fn verify_secret(secret: String, stored_hash: String) -> Result<bool, DeviceAuthError> {
+    run_kdf(move || {
+        PasswordHash::new(&stored_hash)
+            .map(|parsed| {
+                Argon2::default()
+                    .verify_password(secret.as_bytes(), &parsed)
+                    .is_ok()
+            })
+            .unwrap_or(false)
+    })
+    .await
+}
+
 #[derive(Debug, Error)]
 pub enum DeviceAuthError {
     #[error("Unauthorized")]
@@ -366,13 +410,8 @@ impl DeviceStore {
         rand::thread_rng().fill(&mut raw_bytes);
         let secret: String = raw_bytes.iter().map(|b| format!("{b:02x}")).collect();
 
-        // Hash with Argon2id
-        let salt = SaltString::generate(&mut OsRng);
-        let argon2 = Argon2::default();
-        let secret_hash = argon2
-            .hash_password(secret.as_bytes(), &salt)
-            .map_err(|e| DeviceAuthError::Storage(format!("Hash failed: {e}")))?
-            .to_string();
+        // Hash with Argon2id (off the async workers)
+        let secret_hash = hash_secret(secret.clone()).await?;
 
         let device_id = Uuid::new_v4();
         let clean_label = if label.trim().is_empty() {
@@ -490,30 +529,18 @@ impl DeviceStore {
             Some(row) => row,
             None => {
                 // Execute dummy password verification to protect against timing side-channels
-                if let Ok(dummy) = PasswordHash::new(DUMMY_HASH) {
-                    let _ = Argon2::default().verify_password(raw_secret.as_bytes(), &dummy);
-                }
+                let _ = verify_secret(raw_secret.to_string(), DUMMY_HASH.to_string()).await?;
                 return Err(DeviceAuthError::Unauthorized);
             }
         };
 
         if revoked {
             // Also perform dummy verification
-            if let Ok(dummy) = PasswordHash::new(DUMMY_HASH) {
-                let _ = Argon2::default().verify_password(raw_secret.as_bytes(), &dummy);
-            }
+            let _ = verify_secret(raw_secret.to_string(), DUMMY_HASH.to_string()).await?;
             return Err(DeviceAuthError::Unauthorized);
         }
 
-        let parsed_hash = match PasswordHash::new(&secret_hash) {
-            Ok(h) => h,
-            Err(_) => return Err(DeviceAuthError::Unauthorized),
-        };
-
-        if Argon2::default()
-            .verify_password(raw_secret.as_bytes(), &parsed_hash)
-            .is_err()
-        {
+        if !verify_secret(raw_secret.to_string(), secret_hash).await? {
             return Err(DeviceAuthError::Unauthorized);
         }
 

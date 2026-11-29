@@ -248,6 +248,15 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Error text that is safe to log: configuration errors come from parsing `OXIDITE_DATABASE_URL`, which
+/// carries the database password, so they are reported without detail.
+fn describe_pg_error(err: &sqlx::Error) -> String {
+    match err {
+        sqlx::Error::Configuration(_) => "invalid OXIDITE_DATABASE_URL".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Connects to Postgres, retrying with capped exponential backoff so gateways started alongside the
 /// database (docker compose) do not die on boot ordering. Gives up after a bounded number of attempts.
 async fn connect_postgres_with_retry(url: &str) -> Result<sqlx::PgPool> {
@@ -262,10 +271,13 @@ async fn connect_postgres_with_retry(url: &str) -> Result<sqlx::PgPool> {
         {
             Ok(pool) => return Ok(pool),
             Err(err) if attempt == ATTEMPTS => {
-                anyhow::bail!("could not connect to Postgres after {ATTEMPTS} attempts: {err}")
+                anyhow::bail!(
+                    "could not connect to Postgres after {ATTEMPTS} attempts: {}",
+                    describe_pg_error(&err)
+                )
             }
             Err(err) => {
-                tracing::warn!(attempt, error = %err, "Postgres not ready yet; retrying");
+                tracing::warn!(attempt, error = %describe_pg_error(&err), "Postgres not ready yet; retrying");
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(std::time::Duration::from_secs(5));
             }
