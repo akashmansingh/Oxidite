@@ -8,6 +8,7 @@ pub mod device_connections;
 pub mod devices;
 pub mod git_api;
 pub mod git_network;
+pub mod lease_keeper;
 pub mod metrics;
 pub mod origin_guard;
 pub mod project_scan;
@@ -1201,7 +1202,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                                 .create_with_backend(sid, size, Box::new(backend));
                             let _ = state
                                 .directory
-                                .claim(sid, state.node_id.clone(), Duration::from_secs(60))
+                                .claim(sid, state.node_id.clone(), lease_keeper::SESSION_LEASE_TTL)
                                 .await;
                             state.auth.set_session_owner(sid, &user_id);
                             AuditLogger::record(AuditEvent::SessionCreated {
@@ -1415,7 +1416,11 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                                 }
                                 let _ = state
                                     .directory
-                                    .claim(sid, state.node_id.clone(), Duration::from_secs(60))
+                                    .claim(
+                                        sid,
+                                        state.node_id.clone(),
+                                        lease_keeper::SESSION_LEASE_TTL,
+                                    )
                                     .await;
                                 state.auth.set_session_owner(sid, &user_id);
                                 AuditLogger::record(AuditEvent::SessionCreated {
