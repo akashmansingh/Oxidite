@@ -123,27 +123,41 @@ export const THEMES: Record<ThemeName, ThemeDef> = {
   },
 };
 
-export function makeTerminal(host: HTMLElement, themeName: ThemeName = "onyx"): { term: Terminal; fit: FitAddon } {
+export interface TerminalOpts {
+  fontSize?: number;
+  cursorStyle?: "block" | "underline" | "bar";
+  cursorBlink?: boolean;
+  gpuRendering?: boolean;
+}
+
+export function makeTerminal(
+  host: HTMLElement,
+  themeName: ThemeName = "onyx",
+  opts: TerminalOpts = {},
+): { term: Terminal; fit: FitAddon } {
   const selected = THEMES[themeName]?.term ?? THEMES.onyx.term;
   const term = new Terminal({
     fontFamily: '"Sometype Mono", ui-monospace, monospace',
-    fontSize: 14,
-    cursorBlink: true,
+    fontSize: opts.fontSize ?? 14,
+    cursorStyle: opts.cursorStyle ?? "block",
+    cursorBlink: opts.cursorBlink ?? true,
     scrollback: 5000,
     theme: selected,
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(host);
-  try {
-    const gl = new WebglAddon();
-    gl.onContextLoss(() => gl.dispose());
-    term.loadAddon(gl);
-    // xterm throws from a pending frame when a terminal is disposed before its WebGL renderer.
-    const dispose = term.dispose.bind(term);
-    term.dispose = () => { try { gl.dispose(); } catch { /* already gone */ } dispose(); };
-  } catch {
-    /* falls back to default canvas renderer */
+  if (opts.gpuRendering !== false) {
+    try {
+      const gl = new WebglAddon();
+      gl.onContextLoss(() => gl.dispose());
+      term.loadAddon(gl);
+      // xterm throws from a pending frame when a terminal is disposed before its WebGL renderer.
+      const dispose = term.dispose.bind(term);
+      term.dispose = () => { try { gl.dispose(); } catch { /* already gone */ } dispose(); };
+    } catch {
+      /* falls back to default canvas renderer */
+    }
   }
   fit.fit();
   return { term, fit };

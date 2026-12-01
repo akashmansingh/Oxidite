@@ -4,6 +4,13 @@ import "./project-banner.css";
 import type { Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
 import { makeTerminal, THEMES, type ThemeName } from "./terminal";
+import {
+  DEFAULT_SETTINGS,
+  loadLocalSettings,
+  renderShortcutsList,
+  saveLocalSettings,
+  type UserSettings,
+} from "./settings";
 import { Connection, type Handlers } from "./connection";
 import { stateName, type BackendSpec, type Msg, type SessionState, type ShellCapability } from "./protocol";
 import { DeviceVault } from "./device-vault";
@@ -124,7 +131,8 @@ const rememberName = (id: string, label: string): void => {
   names[id] = label;
   localStorage.setItem("oxidite.names", JSON.stringify(Object.fromEntries(Object.entries(names).slice(-100))));
 };
-let theme = (localStorage.getItem("oxidite.theme") as ThemeName | null) ?? "onyx";
+let userSettings: UserSettings = loadLocalSettings();
+let theme: ThemeName = userSettings.theme in THEMES ? userSettings.theme : ((localStorage.getItem("oxidite.theme") as ThemeName | null) ?? "onyx");
 const tabs: Tab[] = [];
 let cur: Tab | null = null;
 let raf = 0;
@@ -422,7 +430,12 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
   stage.append(blocks.el, screen, jumpTop, jumpBottom);
   pane.append(stage);
   $("#panes").append(pane);
-  const { term, fit } = makeTerminal(screen, theme);
+  const { term, fit } = makeTerminal(screen, theme, {
+    fontSize: userSettings.font_size,
+    cursorStyle: userSettings.cursor_style,
+    cursorBlink: userSettings.cursor_blink,
+    gpuRendering: userSettings.gpu_rendering,
+  });
   // The input bar grows with its text, so the terminal above it refits whenever its own box changes.
   new ResizeObserver(() => {
     if (!pane.hidden) fit.fit();
@@ -767,6 +780,12 @@ async function probeShellCapabilities(): Promise<void> {
     applyShellAvailabilityUi();
   } catch {
     // Non-fatal fallback: keep defaults usable when local probe fails temporarily
+  }
+  try {
+    const remote = await api<UserSettings>("/api/settings");
+    applySettings({ ...DEFAULT_SETTINGS, ...remote }, false);
+  } catch {
+    // Keep local settings if gateway settings endpoint is unavailable
   }
 }
 
@@ -1192,10 +1211,34 @@ function showTab(changes: boolean): void {
   else void loadHistory();
 }
 
+function applySettings(next: UserSettings, persistRemote = true): void {
+  userSettings = { ...DEFAULT_SETTINGS, ...next };
+  saveLocalSettings(userSettings);
+  if (userSettings.theme in THEMES && userSettings.theme !== theme) {
+    setTheme(userSettings.theme);
+  }
+  const tabsEl = $("#tabs");
+  tabsEl.dataset.tabWidth = userSettings.tab_width_mode;
+  tabsEl.style.setProperty("--tab-gap", `${userSettings.tab_spacing}px`);
+  for (const t of tabs) {
+    t.term.options.fontSize = userSettings.font_size;
+    t.term.options.cursorStyle = userSettings.cursor_style;
+    t.term.options.cursorBlink = userSettings.cursor_blink;
+    if (!t.el.hidden) t.fit.fit();
+  }
+  if (persistRemote && token) {
+    void api<UserSettings>("/api/settings", userSettings, "PUT").catch(() => {});
+  }
+}
+
 function setTheme(n: ThemeName): void {
   theme = n;
   document.documentElement.dataset.theme = n;
   localStorage.setItem("oxidite.theme", n);
+  if (userSettings.theme !== n) {
+    userSettings.theme = n;
+    saveLocalSettings(userSettings);
+  }
   for (const t of tabs) t.term.options.theme = THEMES[n].term;
   for (const b of document.querySelectorAll<HTMLButtonElement>(".sw"))
     b.setAttribute("aria-pressed", String(b.dataset.t === n));
@@ -1214,6 +1257,72 @@ $("#themes").replaceChildren(
   }),
 );
 setTheme(theme);
+applySettings(userSettings, false);
+
+const settingsDlg = $<HTMLDialogElement>("#settings-dlg");
+const syncSettingsForm = (): void => {
+  $<HTMLSelectElement>("#set-theme").value = userSettings.theme;
+  $<HTMLSelectElement>("#set-tab-width").value = userSettings.tab_width_mode;
+  $<HTMLInputElement>("#set-tab-spacing").value = String(userSettings.tab_spacing);
+  $<HTMLInputElement>("#set-font-size").value = String(userSettings.font_size);
+  $<HTMLSelectElement>("#set-cursor-style").value = userSettings.cursor_style;
+  $<HTMLInputElement>("#set-cursor-blink").checked = userSettings.cursor_blink;
+  $<HTMLInputElement>("#set-gpu").checked = userSettings.gpu_rendering;
+  $<HTMLInputElement>("#set-snap").checked = userSettings.snap_to_grid;
+  $<HTMLInputElement>("#set-autocopy").checked = userSettings.auto_copy_selection;
+  $<HTMLInputElement>("#set-trim-paste").checked = userSettings.trim_paste_whitespace;
+  $<HTMLInputElement>("#set-delimiters").value = userSettings.word_delimiters;
+};
+const openSettings = (): void => {
+  syncSettingsForm();
+  renderShortcutsList($("#set-sc-list"), $<HTMLInputElement>("#set-sc-search").value);
+  settingsDlg.showModal();
+};
+$("#settings-btn").onclick = openSettings;
+for (const tabBtn of document.querySelectorAll<HTMLButtonElement>(".set-tab")) {
+  tabBtn.onclick = () => {
+    const target = tabBtn.dataset.setTab;
+    for (const b of document.querySelectorAll<HTMLButtonElement>(".set-tab"))
+      b.setAttribute("aria-selected", String(b === tabBtn));
+    for (const p of document.querySelectorAll<HTMLElement>(".set-panel"))
+      p.hidden = p.dataset.setPanel !== target;
+  };
+}
+const readSettingsForm = (): UserSettings => ({
+  theme: $<HTMLSelectElement>("#set-theme").value as ThemeName,
+  tab_width_mode: $<HTMLSelectElement>("#set-tab-width").value as UserSettings["tab_width_mode"],
+  tab_spacing: Number($<HTMLInputElement>("#set-tab-spacing").value) || 6,
+  font_size: Number($<HTMLInputElement>("#set-font-size").value) || 14,
+  cursor_style: $<HTMLSelectElement>("#set-cursor-style").value as UserSettings["cursor_style"],
+  cursor_blink: $<HTMLInputElement>("#set-cursor-blink").checked,
+  gpu_rendering: $<HTMLInputElement>("#set-gpu").checked,
+  snap_to_grid: $<HTMLInputElement>("#set-snap").checked,
+  auto_copy_selection: $<HTMLInputElement>("#set-autocopy").checked,
+  trim_paste_whitespace: $<HTMLInputElement>("#set-trim-paste").checked,
+  word_delimiters: $<HTMLInputElement>("#set-delimiters").value,
+});
+for (const sel of [
+  "#set-theme",
+  "#set-tab-width",
+  "#set-tab-spacing",
+  "#set-font-size",
+  "#set-cursor-style",
+  "#set-cursor-blink",
+  "#set-gpu",
+  "#set-snap",
+  "#set-autocopy",
+  "#set-trim-paste",
+  "#set-delimiters",
+]) {
+  $(sel).addEventListener("change", () => applySettings(readSettingsForm(), true));
+}
+$("#set-sc-search").addEventListener("input", () => {
+  renderShortcutsList($("#set-sc-list"), $<HTMLInputElement>("#set-sc-search").value);
+});
+$("#set-reset").onclick = () => {
+  applySettings({ ...DEFAULT_SETTINGS }, true);
+  syncSettingsForm();
+};
 
 for (const b of document.querySelectorAll<HTMLElement>("[data-icon]")) b.prepend(icon(b.dataset.icon as IconName));
 
@@ -1230,18 +1339,66 @@ const syncRibbon = (): void => {
 new MutationObserver(syncRibbon).observe(appEl, { attributes: true, attributeFilter: ["class"] });
 syncRibbon();
 
-// Ctrl+Shift+L moves between the input bar (blocks) and raw typing in the terminal.
+// Global keyboard shortcuts (including Ctrl+Shift+L raw mode, Ctrl+, settings, font size, scroll, tabs).
 document.addEventListener("keydown", (e) => {
-  if (!cur || !e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey || e.key.toLowerCase() !== "l") return;
-  e.preventDefault();
-  if (cur.el.dataset.mode !== "raw") {
-    cur.el.dataset.mode = "raw";
-    cur.fit.fit();
-    cur.term.focus();
-  } else if (!cur.composer.isRaw()) {
-    cur.el.dataset.mode = "blocks";
-    cur.fit.fit();
-    cur.composer.focus();
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key === ",") {
+    e.preventDefault();
+    openSettings();
+    return;
+  }
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === "=" || e.key === "+" || e.key === "-" || e.key === "0")) {
+    e.preventDefault();
+    const nextSize = e.key === "0" ? 14 : Math.min(28, Math.max(10, userSettings.font_size + (e.key === "-" ? -1 : 1)));
+    applySettings({ ...userSettings, font_size: nextSize }, true);
+    return;
+  }
+  if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && (e.key === "ArrowLeft" || e.key === "ArrowRight") && tabs.length > 1 && cur) {
+    e.preventDefault();
+    const idx = tabs.indexOf(cur);
+    const next = tabs[(idx + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
+    if (next) select(next);
+    return;
+  }
+  if (!cur || !e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey) return;
+  const k = e.key.toLowerCase();
+  if (k === "l") {
+    e.preventDefault();
+    if (cur.el.dataset.mode !== "raw") {
+      cur.el.dataset.mode = "raw";
+      cur.fit.fit();
+      cur.term.focus();
+    } else if (!cur.composer.isRaw()) {
+      cur.el.dataset.mode = "blocks";
+      cur.fit.fit();
+      cur.composer.focus();
+    }
+  } else if (k === "k") {
+    e.preventDefault();
+    cur.term.clear();
+  } else if (k === "w") {
+    e.preventDefault();
+    requestCloseTab(cur);
+  } else if (k === "d") {
+    e.preventDefault();
+    $("#sp").click();
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    cur.term.scrollLines(-1);
+  } else if (e.key === "ArrowDown") {
+    e.preventDefault();
+    cur.term.scrollLines(1);
+  } else if (e.key === "PageUp") {
+    e.preventDefault();
+    cur.term.scrollPages(-1);
+  } else if (e.key === "PageDown") {
+    e.preventDefault();
+    cur.term.scrollPages(1);
+  } else if (e.key === "Home") {
+    e.preventDefault();
+    cur.term.scrollToTop();
+  } else if (e.key === "End") {
+    e.preventDefault();
+    cur.term.scrollToBottom();
   }
 });
 
