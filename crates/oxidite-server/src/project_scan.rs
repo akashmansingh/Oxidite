@@ -170,6 +170,7 @@ pub fn scan_project_blocking(root: &Path) -> Result<ProjectReport, String> {
                     &mut frameworks,
                     &mut databases,
                     &mut manifest_languages,
+                    &mut pkg_managers,
                 );
 
                 // Skip minified bundles so vendor assets don't dominate JS/CSS usage totals.
@@ -460,6 +461,7 @@ fn classify_discovered_file(
     frameworks: &mut BTreeSet<String>,
     databases: &mut BTreeSet<String>,
     manifest_languages: &mut BTreeSet<&'static str>,
+    pkg_managers: &mut Vec<String>,
 ) {
     let lower = name_str.to_ascii_lowercase();
     match lower.as_str() {
@@ -468,6 +470,26 @@ fn classify_discovered_file(
         "package.json" => out.package_jsons.push(path.to_path_buf()),
         "pyproject.toml" => out.pyproject_tomls.push(path.to_path_buf()),
         "pipfile" => out.pipfiles.push(path.to_path_buf()),
+        "pom.xml" => {
+            manifest_languages.insert("Java");
+            push_unique_pm(pkg_managers, "maven");
+        }
+        "build.gradle" => {
+            manifest_languages.insert("Java");
+            push_unique_pm(pkg_managers, "gradle");
+        }
+        "build.gradle.kts" => {
+            manifest_languages.insert("Kotlin");
+            push_unique_pm(pkg_managers, "gradle");
+        }
+        "gemfile" => {
+            manifest_languages.insert("Ruby");
+            push_unique_pm(pkg_managers, "bundler");
+        }
+        "composer.json" => {
+            manifest_languages.insert("PHP");
+            push_unique_pm(pkg_managers, "composer");
+        }
         "deno.json" | "deno.jsonc" => {
             frameworks.insert("Deno".to_string());
             manifest_languages.insert("TypeScript");
@@ -492,6 +514,16 @@ fn classify_discovered_file(
             }
             "go" if out.go_sources.len() < MAX_SOURCE_IMPORT_SCANS * 2 => {
                 out.go_sources.push(path.to_path_buf());
+            }
+            "csproj" | "sln" => {
+                manifest_languages.insert("C#");
+                frameworks.insert(".NET".to_string());
+                push_unique_pm(pkg_managers, "dotnet");
+            }
+            "fsproj" => {
+                manifest_languages.insert("F#");
+                frameworks.insert(".NET".to_string());
+                push_unique_pm(pkg_managers, "dotnet");
             }
             "sqlite" | "sqlite3" => {
                 databases.insert("SQLite".to_string());
@@ -1623,6 +1655,31 @@ require (
         let report = scan_project_blocking(&root).unwrap();
         assert_eq!(report.wordmark, "WORKTREE-APP");
         assert_eq!(report.git_branch.as_deref(), Some("feat/mobile-ux"));
+
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn detects_java_ruby_php_and_dotnet_manifests() {
+        let root = make_temp_project("polyglot-manifests");
+        fs::write(root.join("pom.xml"), "<project></project>").unwrap();
+        fs::write(root.join("Gemfile"), "source 'https://rubygems.org'").unwrap();
+        fs::write(root.join("composer.json"), "{}").unwrap();
+        fs::write(root.join("App.csproj"), "<Project />").unwrap();
+
+        let report = scan_project_blocking(&root).unwrap();
+        for lang in ["Java", "Ruby", "PHP", "C#"] {
+            assert!(
+                report.languages.contains(&lang.to_string()),
+                "missing language {lang}: {:?}",
+                report.languages
+            );
+        }
+        assert!(report.frameworks.contains(&".NET".to_string()));
+        let pm = report.pkg_manager.as_deref().unwrap_or("");
+        for tool in ["maven", "bundler", "composer", "dotnet"] {
+            assert!(pm.contains(tool), "missing package manager {tool} in {pm}");
+        }
 
         let _ = fs::remove_dir_all(root.parent().unwrap());
     }
