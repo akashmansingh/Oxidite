@@ -26,6 +26,7 @@ export class Connection {
   private ws?: WebSocket;
   private attempt = 0;
   private done = false;
+  private creating = false;
   private lastPong = 0;
   private pendingPingAt: number | null = null;
   private pingT?: number;
@@ -64,6 +65,7 @@ export class Connection {
   }
   private forceReconnect(): void {
     if (this.done) return;
+    if (this.ws && this.ws.readyState === WebSocket.CONNECTING) return;
     clearInterval(this.pingT);
     clearTimeout(this.retryT);
     this.retryT = undefined;
@@ -78,7 +80,6 @@ export class Connection {
       }
       this.ws = undefined;
     }
-    this.attempt = 0;
     if (this.id || this.spec) this.connect();
   }
   detach(): void {
@@ -137,9 +138,13 @@ export class Connection {
           if (this.pendingPingAt === null) this.pendingPingAt = now;
           this.tx(pack("Ping", { nonce: now }));
         }, 15_000);
-        if (this.id) this.attach(); else this.tx(pack("Create", { backend: this.spec, size: this.size() }));
+        if (this.id) this.attach();
+        else if (!this.creating) {
+          this.creating = true;
+          this.tx(pack("Create", { backend: this.spec, size: this.size() }));
+        }
         break;
-      case "Created": this.id = idStr(m.session); this.h.created(this.id); this.attach(); break;
+      case "Created": this.creating = false; this.id = idStr(m.session); this.h.created(this.id); this.attach(); break;
       case "Attached": if ((m.start as Record<string, unknown>)["Snapshot"]) this.h.reset();
         this.h.attached?.(typeof m.client_id === "string" ? m.client_id : null);
         this.h.state("Running"); break;

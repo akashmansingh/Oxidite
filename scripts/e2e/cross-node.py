@@ -89,6 +89,10 @@ async def main():
     ap.add_argument("--gw2", required=True)
     ap.add_argument("--token", required=True)
     ap.add_argument("--insecure", action="store_true", help="accept self-signed TLS certificates")
+    ap.add_argument("--ssh-host", default="", help="optional SSH host to test (e.g. test-sshd)")
+    ap.add_argument("--ssh-port", type=int, default=2222)
+    ap.add_argument("--ssh-user", default="developer")
+    ap.add_argument("--ssh-password", default="")
     args = ap.parse_args()
     ctx = ssl.create_default_context()
     if args.insecure:
@@ -127,6 +131,41 @@ async def main():
     result, msg = await attach(after, session)
     check("Kill sent through gateway 2 ended the session on gateway 1", result == "Error", msg)
     await after.close()
+
+    if args.ssh_host:
+        ssh_ws = await open_ws(args.gw1, args.token, ctx)
+        await ssh_ws.send(pack("Create", {
+            "backend": {
+                "Ssh": {
+                    "host": args.ssh_host,
+                    "port": args.ssh_port,
+                    "user": args.ssh_user,
+                    "auth": {"Password": args.ssh_password},
+                    "multiplexer": "None",
+                }
+            },
+            "size": {"rows": 24, "cols": 80},
+        }))
+        ssh_sid = None
+        ssh_attached = False
+        deadline = asyncio.get_event_loop().time() + 20
+        while asyncio.get_event_loop().time() < deadline and not ssh_attached:
+            name, body = await recv(ssh_ws, timeout=10)
+            if name == "Created":
+                ssh_sid = body["session"]
+                await ssh_ws.send(pack("Attach", {"session": ssh_sid, "last_offset": None, "mode": "Writer"}))
+            elif name == "HostKeyPrompt":
+                await ssh_ws.send(pack("HostKeyDecision", {"accept": True}))
+            elif name == "Attached":
+                ssh_attached = True
+            elif name == "Error":
+                break
+        if check("SSH session created and attached on gateway 1", ssh_attached and ssh_sid is not None):
+            await ssh_ws.send(pack("Input", b"echo SSH_OK_$((6*7))\n"))
+            check("SSH session executes command and returns output", await read_until(ssh_ws, "SSH_OK_42"))
+            await ssh_ws.send(pack("Kill"))
+        await ssh_ws.close()
+
     return finish()
 
 

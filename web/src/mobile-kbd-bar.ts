@@ -107,6 +107,7 @@ export function createMobileKbdBar(opts: MobileKbdBarOptions): MobileKbdBarHandl
     btn.setAttribute("aria-label", title);
 
     let pointerHandled = false;
+    let didRepeat = false;
 
     const stopRepeat = () => {
       if (repeatTimer !== null) {
@@ -119,15 +120,17 @@ export function createMobileKbdBar(opts: MobileKbdBarOptions): MobileKbdBarHandl
       }
     };
 
-    // Prevent soft-keyboard blur on touch/mouse press
+    // Prevent soft-keyboard blur on press; trigger on pointerup (not pointerdown) so accidental touches/scrolls do not misfire.
     btn.addEventListener("pointerdown", (e) => {
       e.preventDefault();
-      pointerHandled = true;
+      pointerHandled = false;
+      didRepeat = false;
       if (scrollLocked && btn !== lockBtn) return;
-      onTrigger();
       if (repeatable) {
         stopRepeat();
         repeatTimer = window.setTimeout(() => {
+          didRepeat = true;
+          onTrigger();
           repeatInterval = window.setInterval(() => {
             if (scrollLocked) {
               stopRepeat();
@@ -139,7 +142,15 @@ export function createMobileKbdBar(opts: MobileKbdBarOptions): MobileKbdBarHandl
       }
     });
 
-    // Keyboard activation (Enter/Space) and screen-reader clicks fire `click` without `pointerdown`
+    btn.addEventListener("pointerup", () => {
+      stopRepeat();
+      pointerHandled = true;
+      if (didRepeat) return;
+      if (scrollLocked && btn !== lockBtn) return;
+      onTrigger();
+    });
+
+    // Keyboard activation (Enter/Space) and screen-reader clicks fire `click` without `pointerup`
     btn.addEventListener("click", (e) => {
       if (pointerHandled) {
         pointerHandled = false;
@@ -150,8 +161,10 @@ export function createMobileKbdBar(opts: MobileKbdBarOptions): MobileKbdBarHandl
       onTrigger();
     });
 
-    btn.addEventListener("pointerup", stopRepeat);
-    btn.addEventListener("pointercancel", stopRepeat);
+    btn.addEventListener("pointercancel", () => {
+      stopRepeat();
+      pointerHandled = false;
+    });
     btn.addEventListener("pointerleave", stopRepeat);
 
     return btn;
@@ -213,7 +226,7 @@ export function createMobileKbdBar(opts: MobileKbdBarOptions): MobileKbdBarHandl
       .then((text) => {
         if (!text) return;
         if (opts.isRawMode?.()) {
-          opts.sendRaw(text);
+          opts.sendRaw(`\x1b[200~${text}\x1b[201~`);
         } else {
           opts.insertText(text);
         }

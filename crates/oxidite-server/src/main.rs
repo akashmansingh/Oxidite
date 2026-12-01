@@ -59,6 +59,7 @@ async fn main() -> Result<()> {
     // directory). A configured-but-unreachable database is a startup error, never a silent fallback.
     let database_url = std::env::var("OXIDITE_DATABASE_URL")
         .ok()
+        .or_else(|| std::env::var("OXIDITE_DIRECTORY_URL").ok())
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
     let (devices, directory): (

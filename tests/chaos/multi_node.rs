@@ -104,3 +104,44 @@ async fn test_kill_owner_node_and_verify_orphan_adoption_and_client_resume() {
     assert_eq!(owner.node, "gateway-node-2");
     assert_eq!(owner.fencing_token, lease_2.fencing_token);
 }
+
+#[tokio::test]
+async fn test_postgres_directory_orphan_adoption_and_fencing() {
+    let Ok(url) = std::env::var("OXIDITE_TEST_POSTGRES_URL") else {
+        eprintln!("skipping: OXIDITE_TEST_POSTGRES_URL not set");
+        return;
+    };
+    let dir_node1 = oxidite_directory::PostgresDirectory::connect(&url)
+        .await
+        .expect("connect node 1");
+    let dir_node2 = oxidite_directory::PostgresDirectory::connect(&url)
+        .await
+        .expect("connect node 2");
+    let session_id = uuid::Uuid::new_v4();
+
+    let lease_1 = dir_node1
+        .claim(
+            session_id,
+            "gateway-node-1".into(),
+            Duration::from_millis(120),
+        )
+        .await
+        .expect("node 1 claim");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let orphans = dir_node2.list_orphans().await.expect("list orphans");
+    assert!(orphans.contains(&session_id));
+
+    let lease_2 = dir_node2
+        .claim(session_id, "gateway-node-2".into(), Duration::from_secs(60))
+        .await
+        .expect("node 2 adopt");
+    assert!(lease_2.fencing_token > lease_1.fencing_token);
+
+    let stale = dir_node1.renew(&lease_1, Duration::from_secs(60)).await;
+    assert!(matches!(
+        stale,
+        Err(DirectoryError::FencingMismatch { expected, got })
+            if expected == lease_2.fencing_token && got == lease_1.fencing_token
+    ));
+}

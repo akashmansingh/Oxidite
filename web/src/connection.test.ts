@@ -3,6 +3,7 @@ import { encode, decode } from "@msgpack/msgpack";
 import { Connection, type Handlers } from "./connection";
 
 class MockWebSocket {
+  static CONNECTING = 0;
   static OPEN = 1;
   static CLOSED = 3;
   static instances: MockWebSocket[] = [];
@@ -194,5 +195,36 @@ describe("Connection", () => {
     ws.triggerServerMsg({ Error: { code: "Unauthorized", message: "bad token" } });
     expect(calls).toContain("unauthorized");
     expect(ws.closed).toBe(true);
+  });
+
+  test("forceReconnect ignores CONNECTING sockets, preserves backoff before Welcome, and never resends Create", () => {
+    const { conn } = makeConn();
+    conn.open({ spec: { LocalPty: { shell: null, cwd: null } } });
+    const ws1 = MockWebSocket.instances[0]!;
+    // Socket is still CONNECTING (readyState === 0): forceReconnect must not close or replace it.
+    conn.reconnectNow();
+    expect(ws1.closed).toBe(false);
+    expect(MockWebSocket.instances.length).toBe(1);
+
+    // Open ws1, receive Welcome, send Create, then lose connection before Created arrives.
+    ws1.triggerOpen();
+    ws1.triggerServerMsg({ Welcome: { server_version: "0.1.0" } });
+    expect(decode(ws1.sent[1]!)).toHaveProperty("Create");
+
+    // Simulate a failed reconnect attempt incrementing backoff, then forceReconnect.
+    ws1.close();
+    expect((conn as any).attempt).toBe(1);
+    conn.reconnectNow();
+    expect((conn as any).attempt).toBe(1); // preserved until Welcome
+    const ws2 = MockWebSocket.instances.at(-1)!;
+    expect(ws2).not.toBe(ws1);
+
+    ws2.triggerOpen();
+    ws2.triggerServerMsg({ Welcome: { server_version: "0.1.0" } });
+    expect((conn as any).attempt).toBe(0); // reset on Welcome
+    // Only Hello was sent on ws2; Create is not resent before Created arrives.
+    expect(ws2.sent.length).toBe(1);
+    expect(decode(ws2.sent[0]!)).toHaveProperty("Hello");
+    conn.detach();
   });
 });

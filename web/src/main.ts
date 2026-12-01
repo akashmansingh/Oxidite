@@ -212,6 +212,7 @@ function paint(): void {
   c.dataset.b = cur?.b ?? "ok";
   $("#node-t").textContent = cur ? tabCaption(cur, false).text : "host";
   $("#msg").textContent = cur?.msg ?? "No session open";
+  $<HTMLButtonElement>("#reclaim").hidden = !(cur && !cur.hasWriterControl && cur.b !== "down");
   $("#off").textContent = cur ? `${(cur.conn.offset / 1024).toFixed(0)} KiB` : "";
   for (const t of tabs) if (!t.el.hidden) syncComposer(t);
 }
@@ -540,7 +541,8 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     created: (id) => {
       tab.id = id;
       rememberName(id, tab.label);
-      if (tab.ws !== "Remote") void tab.banner.refreshForSession(id, tab.cwd);
+      if (tab.ws === "Remote" || tab.shellKind === "ssh") tab.banner.showRemote(tab.host);
+      else void tab.banner.refreshForSession(id, tab.cwd);
       void refresh();
       void loadChanges();
     },
@@ -563,6 +565,9 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     },
     attached: (clientId) => {
       tab.myClientId = clientId;
+      if (tab.id && (tab.ws === "Remote" || tab.shellKind === "ssh")) {
+        tab.banner.showRemote(tab.host);
+      }
     },
     presence: (writerId) => {
       // Older servers never report our id; fall back to "someone holds control" as before.
@@ -2068,7 +2073,7 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-$("#msg").onclick = () => {
+const reclaimControl = (): void => {
   if (cur && !cur.hasWriterControl && cur.b !== "down") {
     // Do not mark control as regained yet: the server's Presence message confirms (or denies) it.
     cur.conn.takeoverWriter();
@@ -2077,6 +2082,8 @@ $("#msg").onclick = () => {
     paint();
   }
 };
+$("#msg").onclick = reclaimControl;
+$("#reclaim").onclick = reclaimControl;
 
 renderActivity();
 $("#ws-fallback").hidden = true;
