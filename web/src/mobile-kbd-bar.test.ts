@@ -140,11 +140,31 @@ describe("mobile-kbd-bar", () => {
     tabBtn.dispatch("click"); // keyboard Enter/Space activation
     expect(sentRaw).toEqual(["\t"]);
 
-    // pointerdown + browser click must fire only once
+    // pointerdown alone must not fire; pointerup + trailing browser click must fire only once
     tabBtn.dispatch("pointerdown");
+    expect(sentRaw).toEqual(["\t"]);
+    tabBtn.dispatch("pointerup");
     tabBtn.dispatch("click");
     expect(sentRaw).toEqual(["\t", "\t"]);
     bar.destroy();
+  });
+
+  test("Paste wraps clipboard text in bracketed paste sequences in raw mode", async () => {
+    const prevNav = (globalThis as any).navigator;
+    (globalThis as any).navigator = {
+      clipboard: { readText: async () => "echo hi\n" },
+    };
+    try {
+      const { bar, fixedButtons, sentRaw } = setup(true);
+      const pasteBtn = fixedButtons.find((b) => b.textContent === "Paste")!;
+      pasteBtn.dispatch("click");
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sentRaw).toEqual(["\x1b[200~echo hi\n\x1b[201~"]);
+      bar.destroy();
+    } finally {
+      (globalThis as any).navigator = prevNav;
+    }
   });
 
   test("sticky Ctrl clears on mapped keys, unmapped digits, action keys, chips, and clearCtrl()", () => {
