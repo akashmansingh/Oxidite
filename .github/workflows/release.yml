@@ -3,8 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
-  workflow_dispatch:
+      - "v*"
 
 permissions:
   contents: write
@@ -12,69 +11,70 @@ permissions:
 jobs:
   build-release:
     name: Build Release (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            bin: oxidite
-            asset_ext: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            bin: oxidite
-            asset_ext: tar.gz
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            bin: oxidite
-            asset_ext: tar.gz
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            bin: oxidite.exe
-            asset_ext: zip
+          - os: ubuntu-latest
+            target: linux-x86_64
+            bin: oxidited
+          - os: windows-latest
+            target: windows-x86_64
+            bin: oxidited.exe
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: oven-sh/setup-bun@v2
 
-      - name: Install Linux system dependencies
+      - name: Build web assets
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Build oxidited release binary
+        run: cargo build --release --locked -p oxidite-server --bin oxidited
+
+      - name: Package release archive (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+          mkdir -p dist/oxidite-${{ github.ref_name }}-${{ matrix.target }}/web
+          cp target/release/oxidited dist/oxidite-${{ github.ref_name }}-${{ matrix.target }}/
+          cp -r web/dist dist/oxidite-${{ github.ref_name }}-${{ matrix.target }}/web/
+          cp README.md CHANGELOG.md dist/oxidite-${{ github.ref_name }}-${{ matrix.target }}/
+          tar -C dist -czf oxidite-${{ github.ref_name }}-${{ matrix.target }}.tar.gz oxidite-${{ github.ref_name }}-${{ matrix.target }}
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Package archive (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          mkdir -p staging/themes
-          cp target/${{ matrix.target }}/release/${{ matrix.bin }} staging/
-          cp README.md LICENSE config.example.toml staging/
-          cp -r themes/* staging/themes/
-          cd staging
-          tar -czf ../oxidite-${{ matrix.target }}.tar.gz *
-          cd ..
-
-      - name: Package archive (Windows)
+      - name: Package release archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path staging\themes | Out-Null
-          Copy-Item target\${{ matrix.target }}\release\${{ matrix.bin }} -Destination staging\
-          Copy-Item README.md, LICENSE, config.example.toml -Destination staging\
-          Copy-Item themes\* -Destination staging\themes\
-          Compress-Archive -Path staging\* -DestinationPath oxidite-${{ matrix.target }}.zip
+          $dir = "dist/oxidite-${{ github.ref_name }}-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "$dir/web" | Out-Null
+          Copy-Item "target/release/oxidited.exe" "$dir/"
+          Copy-Item -Recurse "web/dist" "$dir/web/dist"
+          Copy-Item "README.md", "CHANGELOG.md" "$dir/"
+          Compress-Archive -Path $dir -DestinationPath "oxidite-${{ github.ref_name }}-${{ matrix.target }}.zip"
 
-      - name: Upload release asset
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
+          name: release-${{ matrix.target }}
+          path: |
+            oxidite-*.tar.gz
+            oxidite-*.zip
+
+  publish:
+    needs: build-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
           files: |
-            oxidite-${{ matrix.target }}.${{ matrix.asset_ext }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            artifacts/*.tar.gz
+            artifacts/*.zip
