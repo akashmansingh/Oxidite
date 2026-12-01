@@ -1,7 +1,7 @@
 # Build context is the repository root (see deploy/docker-compose.yml).
 
 # Stage 1: Build web frontend
-FROM oven/bun:1.1 AS web-builder
+FROM oven/bun:1.4 AS web-builder
 WORKDIR /app/web
 COPY web/package.json web/bun.lock ./
 RUN bun install --frozen-lockfile
