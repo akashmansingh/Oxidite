@@ -30,6 +30,7 @@ async fn test_websocket_session_lifecycle() {
         directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
         devices: oxidite_server::devices::DeviceStore::default(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
     };
 
     let app = create_app(state);
@@ -150,6 +151,7 @@ async fn test_websocket_ssh_host_key_prompt_and_acceptance() {
         directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
         devices: oxidite_server::devices::DeviceStore::default(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
     };
 
     let app = create_app(state);
@@ -290,6 +292,7 @@ async fn test_websocket_ssh_mismatch_and_bad_password_refused() {
         directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
         devices: oxidite_server::devices::DeviceStore::default(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
     };
 
     tokio::spawn(async move {
@@ -466,6 +469,7 @@ async fn test_early_exit_attach_reports_exit_code_not_not_found() {
         directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
         devices: oxidite_server::devices::DeviceStore::default(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
     };
     tokio::spawn(async move {
         axum::serve(listener, create_app(state)).await.unwrap();

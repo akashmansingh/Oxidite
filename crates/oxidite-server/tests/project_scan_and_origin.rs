@@ -85,6 +85,7 @@ async fn api_project_scan_enforces_auth_and_workspace_roots() {
         directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
         devices: oxidite_server::devices::DeviceStore::default(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

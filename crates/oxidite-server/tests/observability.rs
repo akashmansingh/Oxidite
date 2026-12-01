@@ -56,6 +56,7 @@ async fn test_prometheus_metrics_and_readiness_endpoints() {
         directory: Arc::new(part_dir.clone()),
         devices: oxidite_server::devices::DeviceStore::default(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -3,11 +3,13 @@
 #![allow(clippy::collapsible_if, clippy::useless_conversion)]
 
 pub mod auth;
+pub mod cluster;
 pub mod complete_api;
 pub mod device_connections;
 pub mod devices;
 pub mod git_api;
 pub mod git_network;
+pub mod lease_keeper;
 pub mod metrics;
 pub mod origin_guard;
 pub mod project_scan;
@@ -106,6 +108,9 @@ pub struct AppState {
     pub directory: std::sync::Arc<dyn oxidite_directory::SessionDirectory>,
     pub devices: devices::DeviceStore,
     pub device_connections: device_connections::DeviceConnectionRegistry,
+    /// Cross-node routing. `None` keeps a gateway single-node: sessions owned by another node are
+    /// reported as "hosted on remote node" instead of being proxied.
+    pub cluster: Option<std::sync::Arc<cluster::ClusterConfig>>,
 }
 
 #[derive(Serialize)]
@@ -990,10 +995,24 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_ws(socket, state))
 }
 
+/// Tells the client its bridge to the owning node died. The short pause lets the forwarder flush the
+/// error before the connection is torn down; the client then reconnects and resumes with `last_offset`.
+async fn report_remote_loss(server_tx: &mpsc::Sender<ServerMsg>, node: &str) {
+    let _ = server_tx
+        .send(ServerMsg::Error {
+            code: ErrorCode::BackendError,
+            message: format!(
+                "Lost the connection to node {node} hosting this session; reconnect to resume"
+            ),
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
 async fn handle_ws(mut socket: WebSocket, state: AppState) {
     let ws_start = std::time::Instant::now();
     // Handshake: Expect ClientMsg::Hello first
-    let (user_id, shared_access, device_id) = match socket.recv().await {
+    let (user_id, shared_access, device_id, is_cluster) = match socket.recv().await {
         Some(Ok(Message::Binary(bin))) => {
             match unpack_client_msg(&bin) {
                 Ok(ClientMsg::Hello {
@@ -1014,18 +1033,30 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                     }
 
                     // Authenticate token
-                    if let Ok(principal) = state.devices.authenticate(&token).await {
+                    if state
+                        .cluster
+                        .as_ref()
+                        .is_some_and(|c| c.is_cluster_token(&token))
+                    {
+                        // A peer gateway routing a client's session-scoped traffic to this node.
+                        ("cluster".to_string(), None, None, true)
+                    } else if let Ok(principal) = state.devices.authenticate(&token).await {
                         let dev_id_str = principal.device_id.to_string();
                         AuditLogger::record(AuditEvent::DeviceAuthenticated {
                             device_id: &dev_id_str,
                             user: &principal.user_id,
                         });
-                        (principal.user_id, None, Some(principal.device_id))
+                        (principal.user_id, None, Some(principal.device_id), false)
                     } else if token == state.token && !token.is_empty() {
-                        ("admin".to_string(), None, None)
+                        ("admin".to_string(), None, None, false)
                     } else if token.starts_with("share_") {
                         if let Some((sid, mode)) = state.shares.validate_share(&token) {
-                            (format!("viewer_{}", &token[6..14]), Some((sid, mode)), None)
+                            (
+                                format!("viewer_{}", &token[6..14]),
+                                Some((sid, mode)),
+                                None,
+                                false,
+                            )
                         } else {
                             let err = pack_server_msg(&ServerMsg::Error {
                                 code: ErrorCode::Unauthorized,
@@ -1037,7 +1068,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                             return;
                         }
                     } else if let Some(uid) = state.auth.validate_token(&token) {
-                        (uid, None, None)
+                        (uid, None, None, false)
                     } else {
                         let err = pack_server_msg(&ServerMsg::Error {
                             code: ErrorCode::Unauthorized,
@@ -1091,6 +1122,10 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
     let mut current_session: Option<SessionId> = None;
     let mut current_tx: Option<mpsc::Sender<ActorCmd>> = None;
     let mut pending_ssh_sid: Option<SessionId> = None;
+    // Set while this connection is bridged to a session hosted on another node.
+    let mut remote: Option<cluster::RemoteLink> = None;
+    let mut next_link_id: u64 = 0;
+    let (remote_lost_tx, mut remote_lost_rx) = mpsc::channel::<u64>(4);
     let mut ssh_hostkey_reply: Option<oneshot::Sender<bool>> = None;
     let mut ssh_auth_reply: Option<oneshot::Sender<Vec<String>>> = None;
     let (ssh_prompt_tx, mut ssh_prompt_rx) = mpsc::channel::<oxidite_ssh::SshPrompt>(8);
@@ -1165,6 +1200,14 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                 }
                 continue;
             }
+            Some(lost_id) = remote_lost_rx.recv() => {
+                if remote.as_ref().is_some_and(|link| link.id() == lost_id) {
+                    let node = remote.take().map(|link| link.node().to_string()).unwrap_or_default();
+                    report_remote_loss(&server_tx, &node).await;
+                    break;
+                }
+                continue;
+            }
             Some(prompt) = ssh_prompt_rx.recv() => {
                 match prompt {
                     oxidite_ssh::SshPrompt::HostKey {
@@ -1201,7 +1244,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                                 .create_with_backend(sid, size, Box::new(backend));
                             let _ = state
                                 .directory
-                                .claim(sid, state.node_id.clone(), Duration::from_secs(60))
+                                .claim(sid, state.node_id.clone(), lease_keeper::SESSION_LEASE_TTL)
                                 .await;
                             state.auth.set_session_owner(sid, &user_id);
                             AuditLogger::record(AuditEvent::SessionCreated {
@@ -1265,6 +1308,70 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                 continue;
             }
         };
+
+        if is_cluster
+            && matches!(
+                client_msg,
+                ClientMsg::Create { .. }
+                    | ClientMsg::HostKeyDecision { .. }
+                    | ClientMsg::AuthResponse { .. }
+            )
+        {
+            let _ = server_tx
+                .send(ServerMsg::Error {
+                    code: ErrorCode::Unauthorized,
+                    message: "Cluster connections cannot create sessions or answer prompts".into(),
+                })
+                .await;
+            continue;
+        }
+
+        // Bridged to a session on another node: session-scoped messages go to its owner.
+        if let Some(link) = remote.as_ref() {
+            if matches!(
+                client_msg,
+                ClientMsg::TakeoverWriter
+                    | ClientMsg::Input(_)
+                    | ClientMsg::Resize(_)
+                    | ClientMsg::Ack { .. }
+            ) {
+                if !link.send(client_msg).await {
+                    let node = link.node().to_string();
+                    report_remote_loss(&server_tx, &node).await;
+                    break;
+                }
+                continue;
+            }
+            if matches!(client_msg, ClientMsg::Detach) {
+                let _ = link.send(ClientMsg::Detach).await;
+                if let Some(link) = remote.take() {
+                    link.close().await;
+                }
+                break;
+            }
+            if matches!(client_msg, ClientMsg::Kill) {
+                let sid = link.session();
+                if user_id != "admin" && !state.auth.is_session_owner(sid, &user_id) {
+                    let _ = server_tx
+                        .send(ServerMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "You do not own this session".into(),
+                        })
+                        .await;
+                    continue;
+                }
+                AuditLogger::record(AuditEvent::SessionTerminated {
+                    session_id: &sid.to_string(),
+                    user: &user_id,
+                });
+                state.auth.remove_session_owner(sid);
+                let _ = link.send(ClientMsg::Kill).await;
+                if let Some(link) = remote.take() {
+                    link.close().await;
+                }
+                break;
+            }
+        }
 
         match client_msg {
             ClientMsg::Create { backend, size } => {
@@ -1415,7 +1522,11 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                                 }
                                 let _ = state
                                     .directory
-                                    .claim(sid, state.node_id.clone(), Duration::from_secs(60))
+                                    .claim(
+                                        sid,
+                                        state.node_id.clone(),
+                                        lease_keeper::SESSION_LEASE_TTL,
+                                    )
                                     .await;
                                 state.auth.set_session_owner(sid, &user_id);
                                 AuditLogger::record(AuditEvent::SessionCreated {
@@ -1526,7 +1637,10 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                     }
                     share_mode
                 } else {
-                    if user_id != "admin" && !state.auth.is_session_owner(session, &user_id) {
+                    if user_id != "admin"
+                        && !is_cluster
+                        && !state.auth.is_session_owner(session, &user_id)
+                    {
                         let _ = server_tx
                             .send(ServerMsg::Error {
                                 code: ErrorCode::Unauthorized,
@@ -1538,9 +1652,24 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                     mode
                 };
 
-                // Multi-node ownership lookup check
-                if let Ok(Some(owner)) = state.directory.lookup(session).await {
-                    if owner.node != state.node_id {
+                // Multi-node ownership: the directory says which gateway hosts this session.
+                if let Ok(Some(owner)) = state.directory.lookup(session).await
+                    && owner.node != state.node_id
+                {
+                    if is_cluster {
+                        // A peer already routed this here; never forward a second time (no loops).
+                        let _ = server_tx
+                            .send(ServerMsg::Error {
+                                code: ErrorCode::SessionNotFound,
+                                message: format!(
+                                    "Session {session} is not hosted on node {}",
+                                    state.node_id
+                                ),
+                            })
+                            .await;
+                        continue;
+                    }
+                    let Some(cluster) = state.cluster.clone() else {
                         let _ = server_tx
                             .send(ServerMsg::Error {
                                 code: ErrorCode::SessionNotFound,
@@ -1551,10 +1680,61 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                             })
                             .await;
                         continue;
+                    };
+
+                    // Leave any local attachment or earlier bridge before routing elsewhere.
+                    if let Some(tx) = current_tx.take() {
+                        let _ = tx
+                            .send(ActorCmd::Detach {
+                                client_id: Some(client_id),
+                            })
+                            .await;
                     }
+                    if let Some(prev) = session_forward_task.take() {
+                        prev.abort();
+                    }
+                    remote = None;
+
+                    next_link_id += 1;
+                    match cluster
+                        .attach_remote(
+                            &owner.node,
+                            session,
+                            last_offset,
+                            actual_mode,
+                            next_link_id,
+                            server_tx.clone(),
+                            remote_lost_tx.clone(),
+                        )
+                        .await
+                    {
+                        Ok(link) => {
+                            AuditLogger::record(AuditEvent::SessionAttached {
+                                session_id: &session.to_string(),
+                                mode: match actual_mode {
+                                    oxidite_proto::AttachMode::Writer => "writer",
+                                    oxidite_proto::AttachMode::Viewer => "viewer",
+                                },
+                                user: &user_id,
+                            });
+                            tracing::info!(%session, node = %owner.node, "routing attach to the owning node");
+                            remote = Some(link);
+                        }
+                        Err(err) => {
+                            tracing::warn!(%session, node = %owner.node, error = %err, "cross-node attach failed");
+                            let _ = server_tx
+                                .send(ServerMsg::Error {
+                                    code: ErrorCode::BackendError,
+                                    message: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                    continue;
                 }
 
                 if let Some(handle) = state.manager.get(session) {
+                    remote = None;
                     current_session = Some(session);
                     current_tx = Some(handle.tx.clone());
 
@@ -1707,7 +1887,10 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
             }
             ClientMsg::Kill => {
                 if let Some(sid) = current_session {
-                    if user_id != "admin" && !state.auth.is_session_owner(sid, &user_id) {
+                    if user_id != "admin"
+                        && !is_cluster
+                        && !state.auth.is_session_owner(sid, &user_id)
+                    {
                         let _ = server_tx
                             .send(ServerMsg::Error {
                                 code: ErrorCode::Unauthorized,
@@ -1737,6 +1920,10 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
     }
 
     state.device_connections.unregister(client_id);
+    if let Some(link) = remote.take() {
+        // Deliver anything the client sent just before disconnecting, then detach from the owner.
+        link.close().await;
+    }
     if let Some(h) = session_forward_task.take() {
         h.abort();
     }

@@ -24,7 +24,7 @@ async fn spawn_test_server(
 ) -> (std::net::SocketAddr, String, DeviceStore) {
     let store = DeviceStore::open_in_memory().await.unwrap();
     let token = "bootstrap-admin-token".to_string();
-    store.register_bootstrap_grant(&token, "admin");
+    store.register_bootstrap_grant(&token, "admin").await;
 
     let state = AppState {
         manager: SessionManager::new(),
@@ -40,6 +40,7 @@ async fn spawn_test_server(
         directory: Arc::new(InMemoryDirectory::new()),
         devices: store.clone(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

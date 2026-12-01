@@ -48,19 +48,51 @@ async fn main() -> Result<()> {
     });
 
     let static_dir = std::env::var("OXIDITE_WEB_DIR").unwrap_or_else(|_| "web/dist".into());
-    let db_path = std::env::var("OXIDITE_DB_PATH").unwrap_or_else(|_| "oxidite.db".into());
-    let devices = match oxidite_server::devices::DeviceStore::open(&db_path).await {
-        Ok(store) => store,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                path = %db_path,
-                "Failed to open SQLite device store; using ephemeral in-memory store (paired devices will not survive restarts)"
-            );
-            oxidite_server::devices::DeviceStore::default()
-        }
+    let node_id = std::env::var("OXIDITE_NODE_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "node-gateway-1".into());
+
+    // Multi-node mode: with OXIDITE_DATABASE_URL, device auth and the session directory live in one
+    // shared Postgres. Without it, single-node mode needs no external services (SQLite + in-memory
+    // directory). A configured-but-unreachable database is a startup error, never a silent fallback.
+    let database_url = std::env::var("OXIDITE_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let (devices, directory): (
+        oxidite_server::devices::DeviceStore,
+        std::sync::Arc<dyn oxidite_directory::SessionDirectory>,
+    ) = if let Some(url) = database_url {
+        let pool = connect_postgres_with_retry(&url).await?;
+        let devices = oxidite_server::devices::DeviceStore::from_pg_pool(pool.clone())
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to initialize Postgres device store: {e}"))?;
+        let directory = oxidite_directory::PostgresDirectory::from_pool(pool)
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to initialize Postgres session directory: {e}"))?;
+        tracing::info!(node_id = %node_id, "Using shared Postgres for device auth and session directory");
+        (devices, std::sync::Arc::new(directory))
+    } else {
+        let db_path = std::env::var("OXIDITE_DB_PATH").unwrap_or_else(|_| "oxidite.db".into());
+        let devices = match oxidite_server::devices::DeviceStore::open(&db_path).await {
+            Ok(store) => store,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    path = %db_path,
+                    "Failed to open SQLite device store; using ephemeral in-memory store (paired devices will not survive restarts)"
+                );
+                oxidite_server::devices::DeviceStore::default()
+            }
+        };
+        (
+            devices,
+            std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
+        )
     };
-    devices.register_bootstrap_grant(&token, "admin");
+    devices.register_bootstrap_grant(&token, "admin").await;
 
     let known_hosts_path =
         std::env::var("OXIDITE_KNOWN_HOSTS").unwrap_or_else(|_| "oxidite_known_hosts".into());
@@ -147,6 +179,14 @@ async fn main() -> Result<()> {
     let manager =
         SessionManager::new().with_idle_timeout(std::time::Duration::from_secs(idle_suspend_secs));
 
+    // Optional cross-node routing (OXIDITE_CLUSTER_TOKEN / OXIDITE_PEERS / OXIDITE_PEER_CA). Unset keeps
+    // the gateway single-node.
+    let cluster =
+        oxidite_server::cluster::ClusterConfig::from_env(&node_id)?.map(std::sync::Arc::new);
+    if let Some(cluster) = &cluster {
+        tracing::info!(node_id = %node_id, peers = ?cluster.peer_nodes(), "Cross-node session routing enabled");
+    }
+
     let state = AppState {
         manager,
         token,
@@ -157,15 +197,19 @@ async fn main() -> Result<()> {
         shares: ShareStore::new(),
         rate_limiter: RateLimiter::new(),
         metrics: oxidite_server::metrics::MetricsCollector::new(),
-        node_id: std::env::var("OXIDITE_NODE_ID")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "node-gateway-1".into()),
-        directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
+        node_id: node_id.clone(),
+        directory: directory.clone(),
         devices: devices.clone(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster,
     };
+
+    let lease_keeper = oxidite_server::lease_keeper::spawn(
+        state.manager.clone(),
+        directory,
+        node_id,
+        oxidite_server::lease_keeper::SESSION_LEASE_TTL,
+    );
 
     let app = create_app(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -179,14 +223,67 @@ async fn main() -> Result<()> {
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
     }
 
+    lease_keeper.shutdown().await;
     devices.checkpoint_wal().await;
     Ok(())
+}
+
+/// Resolves on Ctrl-C, or on SIGTERM (what `docker stop` and process managers send).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Error text that is safe to log: configuration errors come from parsing `OXIDITE_DATABASE_URL`, which
+/// carries the database password, so they are reported without detail.
+fn describe_pg_error(err: &sqlx::Error) -> String {
+    match err {
+        sqlx::Error::Configuration(_) => "invalid OXIDITE_DATABASE_URL".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Connects to Postgres, retrying with capped exponential backoff so gateways started alongside the
+/// database (docker compose) do not die on boot ordering. Gives up after a bounded number of attempts.
+async fn connect_postgres_with_retry(url: &str) -> Result<sqlx::PgPool> {
+    const ATTEMPTS: u32 = 12;
+    let mut delay = std::time::Duration::from_millis(500);
+    for attempt in 1..=ATTEMPTS {
+        match sqlx::postgres::PgPoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(url)
+            .await
+        {
+            Ok(pool) => return Ok(pool),
+            Err(err) if attempt == ATTEMPTS => {
+                anyhow::bail!(
+                    "could not connect to Postgres after {ATTEMPTS} attempts: {}",
+                    describe_pg_error(&err)
+                )
+            }
+            Err(err) => {
+                tracing::warn!(attempt, error = %describe_pg_error(&err), "Postgres not ready yet; retrying");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(5));
+            }
+        }
+    }
+    unreachable!("loop returns or bails on the last attempt")
 }
 
 async fn serve_tls(
@@ -201,7 +298,7 @@ async fn serve_tls(
     use tower::ServiceExt;
 
     let acceptor = tokio_rustls::TlsAcceptor::from(tls_config);
-    let shutdown = tokio::signal::ctrl_c();
+    let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
     loop {

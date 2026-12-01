@@ -1,4 +1,10 @@
-//! Durable device enrollment, authentication, and revocation backed by SQLite.
+//! Durable device enrollment, authentication, and revocation.
+//!
+//! Two backends share one API: SQLite (default; single node, zero external services) and Postgres
+//! (`OXIDITE_DATABASE_URL`; shared by every gateway, so a device enrolled on one node authenticates on
+//! the others and a revocation takes effect everywhere on the next check). With Postgres, enrollment
+//! grants (including the bootstrap token) also live in the database, stored as SHA-256 hashes and
+//! consumed with an atomic `DELETE .. RETURNING`, so a single-use grant is single-use cluster-wide.
 
 use argon2::{
     Argon2,
@@ -6,12 +12,57 @@ use argon2::{
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Row, SqlitePool, postgres::PgPoolOptions, sqlite::SqlitePoolOptions};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use uuid::Uuid;
+
+/// Argon2id (default parameters) needs ~19 MiB and tens of milliseconds of CPU per hash. It runs on the
+/// blocking pool so it never stalls async workers, and at most this many run at once so a burst of
+/// logins cannot allocate an unbounded amount of memory.
+const MAX_CONCURRENT_KDF: usize = 4;
+static KDF_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_KDF);
+
+async fn run_kdf<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, DeviceAuthError> {
+    let _permit = KDF_PERMITS
+        .acquire()
+        .await
+        .map_err(|_| DeviceAuthError::Storage("password hashing is unavailable".into()))?;
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| DeviceAuthError::Storage(format!("password hashing task failed: {e}")))
+}
+
+/// Hashes a device secret with Argon2id and a fresh salt.
+async fn hash_secret(secret: String) -> Result<String, DeviceAuthError> {
+    run_kdf(move || {
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(secret.as_bytes(), &salt)
+            .map(|h| h.to_string())
+            .map_err(|e| DeviceAuthError::Storage(format!("Hash failed: {e}")))
+    })
+    .await?
+}
+
+/// Verifies a secret against a stored hash. Malformed hashes simply fail verification.
+async fn verify_secret(secret: String, stored_hash: String) -> Result<bool, DeviceAuthError> {
+    run_kdf(move || {
+        PasswordHash::new(&stored_hash)
+            .map(|parsed| {
+                Argon2::default()
+                    .verify_password(secret.as_bytes(), &parsed)
+                    .is_ok()
+            })
+            .unwrap_or(false)
+    })
+    .await
+}
 
 #[derive(Debug, Error)]
 pub enum DeviceAuthError {
@@ -56,9 +107,38 @@ struct EnrollmentGrant {
 }
 
 #[derive(Clone)]
+enum Backend {
+    Sqlite(SqlitePool),
+    Postgres(PgPool),
+}
+
+#[derive(Clone)]
 pub struct DeviceStore {
-    pool: SqlitePool,
+    backend: Backend,
+    /// In-memory grants, used only by the SQLite backend (Postgres keeps them in `enrollment_grants`).
     grants: Arc<Mutex<HashMap<String, EnrollmentGrant>>>,
+}
+
+/// Postgres advisory-lock key serializing schema creation across booting gateways.
+const PG_SCHEMA_LOCK_KEY: i64 = 0x6f78_6964_6465;
+
+fn db_err(e: impl std::fmt::Display) -> DeviceAuthError {
+    DeviceAuthError::Storage(e.to_string())
+}
+
+/// Grants are secrets: only their SHA-256 is ever stored in a shared database.
+fn grant_hash(grant: &str) -> String {
+    Sha256::digest(grant.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 impl Default for DeviceStore {
@@ -68,7 +148,7 @@ impl Default for DeviceStore {
             .connect_lazy("sqlite::memory:")
             .expect("in-memory sqlite pool");
         Self {
-            pool,
+            backend: Backend::Sqlite(pool),
             grants: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -94,7 +174,7 @@ impl DeviceStore {
             .max_connections(5)
             .connect(&connection_url)
             .await
-            .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
+            .map_err(db_err)?;
 
         let _ = sqlx::query("PRAGMA journal_mode=WAL;").execute(&pool).await;
         let _ = sqlx::query("PRAGMA synchronous=NORMAL;")
@@ -105,51 +185,136 @@ impl DeviceStore {
             .await;
 
         let store = Self {
-            pool,
+            backend: Backend::Sqlite(pool),
             grants: Arc::new(Mutex::new(HashMap::new())),
         };
         store.ensure_migrated().await?;
         Ok(store)
     }
 
-    /// Flushes the SQLite WAL cleanly during graceful shutdown.
+    /// Connects to a shared Postgres database (bounded pool) and creates the schema if needed.
+    pub async fn open_postgres(database_url: &str) -> Result<Self, DeviceAuthError> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(database_url)
+            .await
+            .map_err(db_err)?;
+        Self::from_pg_pool(pool).await
+    }
+
+    /// Uses an existing Postgres pool (shared with the session directory) and creates the schema.
+    pub async fn from_pg_pool(pool: PgPool) -> Result<Self, DeviceAuthError> {
+        let store = Self {
+            backend: Backend::Postgres(pool),
+            grants: Arc::new(Mutex::new(HashMap::new())),
+        };
+        store.ensure_migrated().await?;
+        Ok(store)
+    }
+
+    /// Flushes the SQLite WAL cleanly during graceful shutdown (no-op for Postgres).
     pub async fn checkpoint_wal(&self) {
-        let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
-            .execute(&self.pool)
-            .await;
+        if let Backend::Sqlite(pool) = &self.backend {
+            let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
+                .execute(pool)
+                .await;
+        }
     }
 
     pub async fn ensure_migrated(&self) -> Result<(), DeviceAuthError> {
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS devices (
-                device_id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL,
-                secret_hash TEXT NOT NULL,
-                label TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                last_seen_at INTEGER,
-                revoked INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);",
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-
+        match &self.backend {
+            Backend::Sqlite(pool) => {
+                sqlx::query(
+                    "CREATE TABLE IF NOT EXISTS devices (
+                        device_id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        secret_hash TEXT NOT NULL,
+                        label TEXT NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        last_seen_at INTEGER,
+                        revoked INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);",
+                )
+                .execute(pool)
+                .await
+                .map_err(db_err)?;
+            }
+            Backend::Postgres(pool) => {
+                // Cheap existence probe so the per-request calls below do not take a lock every time.
+                let ready: bool = sqlx::query_scalar(
+                    "SELECT to_regclass('devices') IS NOT NULL AND to_regclass('enrollment_grants') IS NOT NULL",
+                )
+                .fetch_one(pool)
+                .await
+                .map_err(db_err)?;
+                if ready {
+                    return Ok(());
+                }
+                let mut tx = pool.begin().await.map_err(db_err)?;
+                sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                    .bind(PG_SCHEMA_LOCK_KEY)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                for ddl in [
+                    "CREATE TABLE IF NOT EXISTS devices (
+                        device_id UUID PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        secret_hash TEXT NOT NULL,
+                        label TEXT NOT NULL,
+                        created_at BIGINT NOT NULL,
+                        last_seen_at BIGINT,
+                        revoked BOOLEAN NOT NULL DEFAULT FALSE
+                    )",
+                    "CREATE INDEX IF NOT EXISTS idx_devices_user ON devices (user_id)",
+                    "CREATE TABLE IF NOT EXISTS enrollment_grants (
+                        token_hash TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        expires_at TIMESTAMPTZ
+                    )",
+                ] {
+                    sqlx::query(ddl).execute(&mut *tx).await.map_err(db_err)?;
+                }
+                tx.commit().await.map_err(db_err)?;
+            }
+        }
         Ok(())
     }
 
     /// Registers the bootstrap token as a single-use enrollment grant.
-    pub fn register_bootstrap_grant(&self, token: &str, user_id: &str) {
-        if !token.is_empty() {
-            let mut grants = self.grants.lock().unwrap();
-            grants.insert(
-                token.to_string(),
-                EnrollmentGrant {
-                    user_id: user_id.to_string(),
-                    expires_at: None,
-                },
-            );
+    ///
+    /// With Postgres every gateway registers the same token at boot; the insert is idempotent and the
+    /// grant is consumed cluster-wide by the first successful enrollment. (As with the SQLite backend,
+    /// restarting a gateway registers it again.)
+    pub async fn register_bootstrap_grant(&self, token: &str, user_id: &str) {
+        if token.is_empty() {
+            return;
+        }
+        match &self.backend {
+            Backend::Sqlite(_) => {
+                self.grants.lock().unwrap().insert(
+                    token.to_string(),
+                    EnrollmentGrant {
+                        user_id: user_id.to_string(),
+                        expires_at: None,
+                    },
+                );
+            }
+            Backend::Postgres(pool) => {
+                if let Err(err) = sqlx::query(
+                    "INSERT INTO enrollment_grants (token_hash, user_id, expires_at)
+                     VALUES ($1, $2, NULL) ON CONFLICT (token_hash) DO NOTHING",
+                )
+                .bind(grant_hash(token))
+                .bind(user_id)
+                .execute(pool)
+                .await
+                {
+                    tracing::error!(error = %err, "failed to register bootstrap enrollment grant");
+                }
+            }
         }
     }
 
@@ -160,20 +325,72 @@ impl DeviceStore {
         ttl: Duration,
     ) -> Result<String, DeviceAuthError> {
         let grant_token = format!("eg_{}_{}", Uuid::new_v4(), Uuid::new_v4());
-        let expires_at = Instant::now() + ttl;
 
-        let mut grants = self.grants.lock().unwrap();
-        let now = Instant::now();
-        grants.retain(|_, g| g.expires_at.is_none_or(|exp| exp > now));
-        grants.insert(
-            grant_token.clone(),
-            EnrollmentGrant {
-                user_id: user_id.to_string(),
-                expires_at: Some(expires_at),
-            },
-        );
+        match &self.backend {
+            Backend::Sqlite(_) => {
+                let now = Instant::now();
+                let mut grants = self.grants.lock().unwrap();
+                grants.retain(|_, g| g.expires_at.is_none_or(|exp| exp > now));
+                grants.insert(
+                    grant_token.clone(),
+                    EnrollmentGrant {
+                        user_id: user_id.to_string(),
+                        expires_at: Some(now + ttl),
+                    },
+                );
+            }
+            Backend::Postgres(pool) => {
+                self.ensure_migrated().await?;
+                // Keep the table bounded: drop grants that expired unused.
+                sqlx::query(
+                    "DELETE FROM enrollment_grants WHERE expires_at IS NOT NULL AND expires_at <= NOW()",
+                )
+                .execute(pool)
+                .await
+                .map_err(db_err)?;
+                sqlx::query(
+                    "INSERT INTO enrollment_grants (token_hash, user_id, expires_at)
+                     VALUES ($1, $2, NOW() + make_interval(secs => $3))",
+                )
+                .bind(grant_hash(&grant_token))
+                .bind(user_id)
+                .bind(ttl.as_secs_f64())
+                .execute(pool)
+                .await
+                .map_err(db_err)?;
+            }
+        }
 
         Ok(grant_token)
+    }
+
+    /// Atomically consumes a grant, returning its user if it existed and had not expired.
+    async fn take_grant(&self, grant: &str) -> Result<Option<String>, DeviceAuthError> {
+        match &self.backend {
+            Backend::Sqlite(_) => {
+                let info = self.grants.lock().unwrap().remove(grant);
+                Ok(info.and_then(|g| match g.expires_at {
+                    Some(exp) if Instant::now() > exp => None,
+                    _ => Some(g.user_id),
+                }))
+            }
+            Backend::Postgres(pool) => {
+                let row = sqlx::query(
+                    "DELETE FROM enrollment_grants WHERE token_hash = $1
+                     RETURNING user_id, (expires_at IS NULL OR expires_at > NOW()) AS valid",
+                )
+                .bind(grant_hash(grant))
+                .fetch_optional(pool)
+                .await
+                .map_err(db_err)?;
+                match row {
+                    Some(r) if r.try_get::<bool, _>("valid").map_err(db_err)? => {
+                        Ok(Some(r.try_get("user_id").map_err(db_err)?))
+                    }
+                    _ => Ok(None),
+                }
+            }
+        }
     }
 
     /// Enrolls a new device using a single-use enrollment grant.
@@ -183,57 +400,56 @@ impl DeviceStore {
         label: &str,
     ) -> Result<EnrollmentResult, DeviceAuthError> {
         self.ensure_migrated().await?;
-        let grant_info = {
-            let mut grants = self.grants.lock().unwrap();
-            grants.remove(grant)
-        };
-
-        let grant_info = grant_info.ok_or(DeviceAuthError::InvalidGrant)?;
-        if let Some(expires_at) = grant_info.expires_at {
-            if Instant::now() > expires_at {
-                return Err(DeviceAuthError::InvalidGrant);
-            }
-        }
-
-        let user_id = grant_info.user_id;
+        let user_id = self
+            .take_grant(grant)
+            .await?
+            .ok_or(DeviceAuthError::InvalidGrant)?;
 
         // Generate 256 bits of CSPRNG entropy
         let mut raw_bytes = [0u8; 32];
         rand::thread_rng().fill(&mut raw_bytes);
         let secret: String = raw_bytes.iter().map(|b| format!("{b:02x}")).collect();
 
-        // Hash with Argon2id
-        let salt = SaltString::generate(&mut OsRng);
-        let argon2 = Argon2::default();
-        let secret_hash = argon2
-            .hash_password(secret.as_bytes(), &salt)
-            .map_err(|e| DeviceAuthError::Storage(format!("Hash failed: {e}")))?
-            .to_string();
+        // Hash with Argon2id (off the async workers)
+        let secret_hash = hash_secret(secret.clone()).await?;
 
         let device_id = Uuid::new_v4();
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-
         let clean_label = if label.trim().is_empty() {
             "Default Device"
         } else {
             label.trim()
         };
 
-        sqlx::query(
-            "INSERT INTO devices (device_id, user_id, secret_hash, label, created_at, last_seen_at, revoked)
-             VALUES (?, ?, ?, ?, ?, NULL, 0)",
-        )
-        .bind(device_id.to_string())
-        .bind(&user_id)
-        .bind(&secret_hash)
-        .bind(clean_label)
-        .bind(now_secs)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
+        match &self.backend {
+            Backend::Sqlite(pool) => {
+                sqlx::query(
+                    "INSERT INTO devices (device_id, user_id, secret_hash, label, created_at, last_seen_at, revoked)
+                     VALUES (?, ?, ?, ?, ?, NULL, 0)",
+                )
+                .bind(device_id.to_string())
+                .bind(&user_id)
+                .bind(&secret_hash)
+                .bind(clean_label)
+                .bind(now_secs())
+                .execute(pool)
+                .await
+                .map_err(db_err)?;
+            }
+            Backend::Postgres(pool) => {
+                sqlx::query(
+                    "INSERT INTO devices (device_id, user_id, secret_hash, label, created_at, last_seen_at, revoked)
+                     VALUES ($1, $2, $3, $4, $5, NULL, FALSE)",
+                )
+                .bind(device_id)
+                .bind(&user_id)
+                .bind(&secret_hash)
+                .bind(clean_label)
+                .bind(now_secs())
+                .execute(pool)
+                .await
+                .map_err(db_err)?;
+            }
+        }
 
         let token = format!("od1.{device_id}.{secret}");
 
@@ -243,6 +459,49 @@ impl DeviceStore {
             token,
             label: clean_label.to_string(),
         })
+    }
+
+    /// Returns `(user_id, secret_hash, revoked)` for a device, if it exists.
+    async fn fetch_auth_row(
+        &self,
+        device_id: Uuid,
+    ) -> Result<Option<(String, String, bool)>, DeviceAuthError> {
+        match &self.backend {
+            Backend::Sqlite(pool) => {
+                let row = sqlx::query(
+                    "SELECT user_id, secret_hash, revoked FROM devices WHERE device_id = ?",
+                )
+                .bind(device_id.to_string())
+                .fetch_optional(pool)
+                .await
+                .map_err(db_err)?;
+                row.map(|r| {
+                    Ok((
+                        r.try_get("user_id").map_err(db_err)?,
+                        r.try_get("secret_hash").map_err(db_err)?,
+                        r.try_get::<i64, _>("revoked").map_err(db_err)? != 0,
+                    ))
+                })
+                .transpose()
+            }
+            Backend::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT user_id, secret_hash, revoked FROM devices WHERE device_id = $1",
+                )
+                .bind(device_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(db_err)?;
+                row.map(|r| {
+                    Ok((
+                        r.try_get("user_id").map_err(db_err)?,
+                        r.try_get("secret_hash").map_err(db_err)?,
+                        r.try_get::<bool, _>("revoked").map_err(db_err)?,
+                    ))
+                })
+                .transpose()
+            }
+        }
     }
 
     /// Authenticates an opaque `od1.<uuid>.<secret>` token in constant time.
@@ -266,65 +525,42 @@ impl DeviceStore {
             return Err(DeviceAuthError::Unauthorized);
         }
 
-        let row =
-            sqlx::query("SELECT user_id, secret_hash, revoked FROM devices WHERE device_id = ?")
-                .bind(device_id.to_string())
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-
-        let (user_id, secret_hash, revoked) = match row {
-            Some(r) => {
-                let user_id: String = r
-                    .try_get("user_id")
-                    .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-                let secret_hash: String = r
-                    .try_get("secret_hash")
-                    .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-                let revoked: i64 = r
-                    .try_get("revoked")
-                    .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-                (user_id, secret_hash, revoked != 0)
-            }
+        let (user_id, secret_hash, revoked) = match self.fetch_auth_row(device_id).await? {
+            Some(row) => row,
             None => {
                 // Execute dummy password verification to protect against timing side-channels
-                if let Ok(dummy) = PasswordHash::new(DUMMY_HASH) {
-                    let _ = Argon2::default().verify_password(raw_secret.as_bytes(), &dummy);
-                }
+                let _ = verify_secret(raw_secret.to_string(), DUMMY_HASH.to_string()).await?;
                 return Err(DeviceAuthError::Unauthorized);
             }
         };
 
         if revoked {
             // Also perform dummy verification
-            if let Ok(dummy) = PasswordHash::new(DUMMY_HASH) {
-                let _ = Argon2::default().verify_password(raw_secret.as_bytes(), &dummy);
+            let _ = verify_secret(raw_secret.to_string(), DUMMY_HASH.to_string()).await?;
+            return Err(DeviceAuthError::Unauthorized);
+        }
+
+        if !verify_secret(raw_secret.to_string(), secret_hash).await? {
+            return Err(DeviceAuthError::Unauthorized);
+        }
+
+        // Update last_seen_at (best effort)
+        match &self.backend {
+            Backend::Sqlite(pool) => {
+                let _ = sqlx::query("UPDATE devices SET last_seen_at = ? WHERE device_id = ?")
+                    .bind(now_secs())
+                    .bind(device_id.to_string())
+                    .execute(pool)
+                    .await;
             }
-            return Err(DeviceAuthError::Unauthorized);
+            Backend::Postgres(pool) => {
+                let _ = sqlx::query("UPDATE devices SET last_seen_at = $1 WHERE device_id = $2")
+                    .bind(now_secs())
+                    .bind(device_id)
+                    .execute(pool)
+                    .await;
+            }
         }
-
-        let parsed_hash = match PasswordHash::new(&secret_hash) {
-            Ok(h) => h,
-            Err(_) => return Err(DeviceAuthError::Unauthorized),
-        };
-
-        if Argon2::default()
-            .verify_password(raw_secret.as_bytes(), &parsed_hash)
-            .is_err()
-        {
-            return Err(DeviceAuthError::Unauthorized);
-        }
-
-        // Update last_seen_at
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let _ = sqlx::query("UPDATE devices SET last_seen_at = ? WHERE device_id = ?")
-            .bind(now_secs)
-            .bind(device_id.to_string())
-            .execute(&self.pool)
-            .await;
 
         Ok(Principal {
             user_id,
@@ -336,16 +572,8 @@ impl DeviceStore {
     /// Revokes a device. Ensures user isolation (cannot revoke another user's device).
     pub async fn revoke(&self, user_id: &str, device_id: Uuid) -> Result<(), DeviceAuthError> {
         self.ensure_migrated().await?;
-        let row = sqlx::query("SELECT user_id FROM devices WHERE device_id = ?")
-            .bind(device_id.to_string())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-
-        let owner: String = match row {
-            Some(r) => r
-                .try_get("user_id")
-                .map_err(|e| DeviceAuthError::Storage(e.to_string()))?,
+        let owner = match self.fetch_auth_row(device_id).await? {
+            Some((owner, _, _)) => owner,
             None => return Err(DeviceAuthError::NotFound),
         };
 
@@ -353,11 +581,22 @@ impl DeviceStore {
             return Err(DeviceAuthError::Unauthorized);
         }
 
-        sqlx::query("UPDATE devices SET revoked = 1 WHERE device_id = ?")
-            .bind(device_id.to_string())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
+        match &self.backend {
+            Backend::Sqlite(pool) => {
+                sqlx::query("UPDATE devices SET revoked = 1 WHERE device_id = ?")
+                    .bind(device_id.to_string())
+                    .execute(pool)
+                    .await
+                    .map_err(db_err)?;
+            }
+            Backend::Postgres(pool) => {
+                sqlx::query("UPDATE devices SET revoked = TRUE WHERE device_id = $1")
+                    .bind(device_id)
+                    .execute(pool)
+                    .await
+                    .map_err(db_err)?;
+            }
+        }
 
         Ok(())
     }
@@ -365,19 +604,8 @@ impl DeviceStore {
     /// Checks whether a device is marked as revoked or not found in the durable database.
     pub async fn is_revoked(&self, device_id: Uuid) -> Result<bool, DeviceAuthError> {
         self.ensure_migrated().await?;
-        let row = sqlx::query("SELECT revoked FROM devices WHERE device_id = ?")
-            .bind(device_id.to_string())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-
-        match row {
-            Some(r) => {
-                let revoked: i64 = r
-                    .try_get("revoked")
-                    .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-                Ok(revoked != 0)
-            }
+        match self.fetch_auth_row(device_id).await? {
+            Some((_, _, revoked)) => Ok(revoked),
             None => Ok(true), // Missing devices are treated as revoked
         }
     }
@@ -385,50 +613,64 @@ impl DeviceStore {
     /// Lists all active (non-revoked) devices for a user.
     pub async fn list_for_user(&self, user_id: &str) -> Result<Vec<DeviceInfo>, DeviceAuthError> {
         self.ensure_migrated().await?;
-        let rows = sqlx::query(
-            "SELECT device_id, user_id, label, created_at, last_seen_at, revoked
-             FROM devices
-             WHERE user_id = ? AND revoked = 0
-             ORDER BY created_at DESC",
-        )
-        .bind(user_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-
-        let mut devices = Vec::with_capacity(rows.len());
-        for r in rows {
-            let id_str: String = r
-                .try_get("device_id")
-                .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-            let device_id = match Uuid::parse_str(&id_str) {
-                Ok(id) => id,
-                Err(_) => continue,
-            };
-            let u_id: String = r
-                .try_get("user_id")
-                .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-            let label: String = r
-                .try_get("label")
-                .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-            let created_at: i64 = r
-                .try_get("created_at")
-                .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-            let last_seen: Option<i64> = r
-                .try_get("last_seen_at")
-                .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-            let revoked: i64 = r
-                .try_get("revoked")
-                .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-
-            devices.push(DeviceInfo {
-                device_id,
-                user_id: u_id,
-                label,
-                created_at_secs: created_at.max(0) as u64,
-                last_seen_at_secs: last_seen.map(|s| s.max(0) as u64),
-                revoked: revoked != 0,
-            });
+        let mut devices = Vec::new();
+        match &self.backend {
+            Backend::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    "SELECT device_id, user_id, label, created_at, last_seen_at, revoked
+                     FROM devices
+                     WHERE user_id = ? AND revoked = 0
+                     ORDER BY created_at DESC",
+                )
+                .bind(user_id)
+                .fetch_all(pool)
+                .await
+                .map_err(db_err)?;
+                for r in rows {
+                    let id_str: String = r.try_get("device_id").map_err(db_err)?;
+                    let Ok(device_id) = Uuid::parse_str(&id_str) else {
+                        continue;
+                    };
+                    devices.push(DeviceInfo {
+                        device_id,
+                        user_id: r.try_get("user_id").map_err(db_err)?,
+                        label: r.try_get("label").map_err(db_err)?,
+                        created_at_secs: r.try_get::<i64, _>("created_at").map_err(db_err)?.max(0)
+                            as u64,
+                        last_seen_at_secs: r
+                            .try_get::<Option<i64>, _>("last_seen_at")
+                            .map_err(db_err)?
+                            .map(|s| s.max(0) as u64),
+                        revoked: r.try_get::<i64, _>("revoked").map_err(db_err)? != 0,
+                    });
+                }
+            }
+            Backend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT device_id, user_id, label, created_at, last_seen_at, revoked
+                     FROM devices
+                     WHERE user_id = $1 AND NOT revoked
+                     ORDER BY created_at DESC",
+                )
+                .bind(user_id)
+                .fetch_all(pool)
+                .await
+                .map_err(db_err)?;
+                for r in rows {
+                    devices.push(DeviceInfo {
+                        device_id: r.try_get("device_id").map_err(db_err)?,
+                        user_id: r.try_get("user_id").map_err(db_err)?,
+                        label: r.try_get("label").map_err(db_err)?,
+                        created_at_secs: r.try_get::<i64, _>("created_at").map_err(db_err)?.max(0)
+                            as u64,
+                        last_seen_at_secs: r
+                            .try_get::<Option<i64>, _>("last_seen_at")
+                            .map_err(db_err)?
+                            .map(|s| s.max(0) as u64),
+                        revoked: r.try_get::<bool, _>("revoked").map_err(db_err)?,
+                    });
+                }
+            }
         }
 
         Ok(devices)
@@ -437,15 +679,22 @@ impl DeviceStore {
     /// Testing helper to inspect stored hashes and confirm no plaintext secrets exist.
     pub async fn debug_get_all_hashes_for_test(&self) -> Result<Vec<String>, DeviceAuthError> {
         self.ensure_migrated().await?;
-        let rows = sqlx::query("SELECT secret_hash FROM devices")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| DeviceAuthError::Storage(e.to_string()))?;
-
-        let hashes = rows
-            .into_iter()
-            .filter_map(|r| r.try_get::<String, _>("secret_hash").ok())
-            .collect();
-        Ok(hashes)
+        let rows = match &self.backend {
+            Backend::Sqlite(pool) => sqlx::query("SELECT secret_hash FROM devices")
+                .fetch_all(pool)
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .filter_map(|r| r.try_get::<String, _>("secret_hash").ok())
+                .collect(),
+            Backend::Postgres(pool) => sqlx::query("SELECT secret_hash FROM devices")
+                .fetch_all(pool)
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .filter_map(|r| r.try_get::<String, _>("secret_hash").ok())
+                .collect(),
+        };
+        Ok(rows)
     }
 }

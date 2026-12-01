@@ -24,3 +24,7 @@ tests/benchmarks/evidence/
 oxidite.db*
 
 e2e-out/
+
+# Python bytecode (from scripts/e2e)
+__pycache__/
+*.pyc

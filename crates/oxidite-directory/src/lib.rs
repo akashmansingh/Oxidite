@@ -2,6 +2,9 @@
 
 #![allow(clippy::collapsible_if)]
 
+pub mod postgres;
+pub use postgres::PostgresDirectory;
+
 use async_trait::async_trait;
 use oxidite_proto::SessionId;
 use parking_lot::RwLock;

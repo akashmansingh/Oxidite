@@ -56,6 +56,7 @@ async fn test_websocket_origin_rejection() {
         directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
         devices: oxidite_server::devices::DeviceStore::default(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
     };
 
     let app = create_app(state);
@@ -111,6 +112,7 @@ async fn test_per_user_ownership_enforcement() {
         directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
         devices: oxidite_server::devices::DeviceStore::default(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
     };
 
     let app = create_app(state);
@@ -222,6 +224,7 @@ async fn test_same_origin_websocket_allowed_and_cross_origin_rejected() {
         directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
         devices: oxidite_server::devices::DeviceStore::default(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
     };
     tokio::spawn(async move {
         axum::serve(listener, create_app(state)).await.unwrap();
@@ -293,6 +296,7 @@ async fn test_cors_and_security_headers_and_ssh_key_jail() {
         directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
         devices: oxidite_server::devices::DeviceStore::default(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
     };
     tokio::spawn(async move {
         axum::serve(listener, create_app(state)).await.unwrap();
@@ -340,6 +344,7 @@ async fn test_tailscale_origin_and_forwarded_host_security() {
         directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
         devices: oxidite_server::devices::DeviceStore::default(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
     };
     tokio::spawn(async move {
         axum::serve(

@@ -82,3 +82,91 @@ jobs:
           name: e2e-screenshots
           path: e2e-out/
           if-no-files-found: ignore
+
+  postgres:
+    name: Postgres integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: oxidite
+          POSTGRES_PASSWORD: oxidite_secret
+          POSTGRES_DB: oxidite_directory
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U oxidite -d oxidite_directory"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      OXIDITE_TEST_POSTGRES_URL: postgres://oxidite:oxidite_secret@localhost:5432/oxidite_directory
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # PostgresDirectory (oxidite-directory) and the Postgres DeviceStore (oxidite-server). These tests
+      # print "skipping:" and pass when the database URL is missing, so fail the job if any of them skipped.
+      - name: Run Postgres-backed directory and device-store tests
+        run: |
+          set -o pipefail
+          cargo test --locked -p oxidite-directory -p oxidite-server -- --nocapture --test-threads=4 2>&1 | tee postgres-tests.log
+          if grep -q "skipping:" postgres-tests.log; then
+            echo "::error::a Postgres-gated test was skipped; OXIDITE_TEST_POSTGRES_URL is not reaching it"
+            exit 1
+          fi
+
+  compose-two-gateways:
+    name: Two gateways + Postgres (docker compose)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      COMPOSE: docker compose -f deploy/docker-compose.yml
+      OXIDITE_TOKEN: dev-secret-token-12345
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the gateway image
+        run: $COMPOSE build gateway-1
+      - name: Start Postgres and both gateways
+        # tls-init (one-shot) writes the shared dev CA and certificate, then each gateway starts.
+        run: |
+          $COMPOSE up -d postgres gateway-1 gateway-2
+          for c in oxidite-postgres oxidite-gateway-1 oxidite-gateway-2; do
+            status=missing
+            for _ in $(seq 1 90); do
+              status=$(docker inspect -f '{{.State.Health.Status}}' "$c" 2>/dev/null || echo missing)
+              [ "$status" = healthy ] && break
+              sleep 2
+            done
+            echo "$c: $status"
+            [ "$status" = healthy ] || { echo "::error::$c did not become healthy ($status)"; exit 1; }
+          done
+      - name: Verify /health and /ready on both gateways
+        run: |
+          for port in 3030 3031; do
+            for path in health ready; do
+              curl -fsk --retry 10 --retry-delay 2 --retry-connrefused "https://127.0.0.1:${port}/${path}" \
+                -o /dev/null -w "gateway :${port} /${path} -> %{http_code}\n"
+            done
+          done
+      - name: Device enrolled on gateway-1 authenticates on gateway-2 (and revocation propagates)
+        run: |
+          python3 scripts/e2e/two-gateway.py \
+            --gw1 https://127.0.0.1:3030 --gw2 https://127.0.0.1:3031 \
+            --token "$OXIDITE_TOKEN" --insecure
+      - name: A session on gateway-1 is driven through gateway-2 (cross-node WebSocket routing)
+        run: |
+          python3 -m pip install --quiet websockets msgpack
+          python3 scripts/e2e/cross-node.py \
+            --gw1 https://127.0.0.1:3030 --gw2 https://127.0.0.1:3031 \
+            --token "$OXIDITE_TOKEN" --insecure
+      - name: Dump compose state and logs on failure
+        if: failure()
+        run: |
+          $COMPOSE ps -a
+          $COMPOSE logs --no-color --tail 200 tls-init gateway-1 gateway-2 postgres
+      - name: Tear down
+        if: always()
+        run: $COMPOSE down -v --remove-orphans
