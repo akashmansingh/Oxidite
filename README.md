@@ -46,18 +46,21 @@ Gateway Server (oxidited: SessionActor + VT State + ReplayBuffer)
 
 ### Data Pipeline
 
-```text
-Backend (LocalPtyBackend | SshBackend)
-  -> bounded mpsc event channel
-SessionActor (single Tokio task owner per session)
-  ├── oxidite-vt Parser & Terminal (screen state, modes, repaint snapshots)
-  ├── ReplayBuffer (8 MiB ring buffer indexed by byte offset)
-  └── Client fan-out with per-client ack watermarks
-Axum Gateway (crates/oxidite-server / oxidited)
-  ├── WebSocket (/ws): binary MessagePack protocol (oxidite-proto)
-  ├── HTTP APIs: /api/sessions, /api/devices/*, /api/git/*, /api/fs/*, /api/project/scan, /api/complete
-  ├── Observability: /health, /ready, /metrics
-  └── Static assets: web/dist
+```mermaid
+flowchart TD
+    Backend["Backend (LocalPtyBackend | SshBackend)"] -->|"bounded mpsc channel"| Actor["SessionActor (single Tokio task owner)"]
+    Actor --> VT["oxidite-vt Parser & Terminal (screen state, modes, snapshots)"]
+    Actor --> Replay["ReplayBuffer (8 MiB ring buffer by byte offset)"]
+    Actor -->|"fan-out with per-client ack watermarks"| Gateway["Axum Gateway (crates/oxidite-server / oxidited)"]
+
+    subgraph Gateway
+        WS["WebSocket /ws (binary MessagePack, oxidite-proto)"]
+        HTTP["HTTP APIs (/api/sessions, /api/devices, /api/git, /api/fs, /api/complete)"]
+        Obs["Observability (/health, /ready, /metrics)"]
+        Static["Static Assets (web/dist)"]
+    end
+
+    Gateway <-->|"Resumable binary frames"| Browser["Browser Client (web/ + xterm.js)"]
 ```
 
 ### Repository Structure
