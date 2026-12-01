@@ -1971,7 +1971,6 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_bytes",
- "serde_json",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -2002,10 +2001,7 @@ dependencies = [
  "oxidite-pty",
  "oxidite-session",
  "oxidite-ssh",
- "oxidite-theme",
- "oxidite-vt",
  "rand 0.8.8",
- "rmp-serde",
  "rustls-pki-types",
  "serde",
  "serde_json",
