@@ -350,6 +350,23 @@ export function createComposer(opts: ComposerOptions): Composer {
     updateGhost();
   };
 
+  ta.addEventListener("beforeinput", (e) => {
+    const ie = e as InputEvent;
+    if (ie.isComposing || ta.disabled || root.dataset.raw === "1") return;
+    if (ie.inputType === "insertLineBreak" || ie.inputType === "insertParagraph") {
+      e.preventDefault();
+      window.clearTimeout(liveTimer);
+      acSeq += 1;
+      closeAc();
+      lastLiveKey = "";
+      const text = ta.value;
+      opts.onCommand?.(text);
+      opts.send(toPtyInput(text));
+      history.push(text);
+      setText("");
+    }
+  });
+
   ta.addEventListener("input", () => {
     closeAc();
     fit();
@@ -505,6 +522,10 @@ export function createComposer(opts: ComposerOptions): Composer {
     },
     onTab: () => {
       void runTabComplete(false);
+    },
+    onArrow: (dir) => {
+      const v = dir === "up" ? history.prev(ta.value) : history.next();
+      if (v !== null) setText(v);
     },
     onShiftEnter: () => {
       if (root.dataset.raw === "1") {

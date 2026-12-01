@@ -291,4 +291,45 @@ describe("mobile-kbd-bar", () => {
     expect(sentRaw.join("")).toBe("hello");
     bar.destroy();
   });
+
+  test("arrow buttons navigate multi-line paragraph in composer mode and send ANSI in raw mode", () => {
+    const arrows: string[] = [];
+    const sentRaw: string[] = [];
+    let raw = false;
+    const ta = new FakeElement("textarea") as unknown as HTMLTextAreaElement;
+    (ta as any).value = "first line\nsecond line";
+    (ta as any).selectionStart = 14; // "sec|ond line" (col 3 on line 2)
+    (ta as any).selectionEnd = 14;
+    const bar = createMobileKbdBar({
+      textarea: ta,
+      sendRaw: (d) => sentRaw.push(d),
+      insertText: () => {},
+      onArrow: (d) => arrows.push(d),
+      isRawMode: () => raw,
+    });
+    const fixedButtons = (bar.element as unknown as FakeElement).children[0]!.children;
+    const findBtn = (label: string) => fixedButtons.find((b) => b.textContent === label)!;
+
+    findBtn("←").dispatch("click");
+    expect((ta as any).selectionStart).toBe(13);
+    findBtn("→").dispatch("click");
+    expect((ta as any).selectionStart).toBe(14);
+    findBtn("↑").dispatch("click");
+    expect((ta as any).selectionStart).toBe(3); // "fir|st line"
+    findBtn("↑").dispatch("click"); // at line 0 -> triggers history callback
+    expect(arrows).toEqual(["up"]);
+    findBtn("↓").dispatch("click");
+    expect((ta as any).selectionStart).toBe(14); // back to "sec|ond line"
+    findBtn("↓").dispatch("click"); // at last line -> triggers history callback
+    expect(arrows).toEqual(["up", "down"]);
+    expect(sentRaw).toEqual([]);
+
+    raw = true;
+    findBtn("↑").dispatch("click");
+    findBtn("↓").dispatch("click");
+    findBtn("←").dispatch("click");
+    findBtn("→").dispatch("click");
+    expect(sentRaw).toEqual(["\x1b[A", "\x1b[B", "\x1b[D", "\x1b[C"]);
+    bar.destroy();
+  });
 });

@@ -9,6 +9,8 @@ export interface MobileKbdBarOptions {
   insertText: (text: string) => void;
   /** Triggered when Tab is tapped in composer mode. */
   onTab?: () => void;
+  /** Triggered when Up/Down is tapped at the first/last line in composer mode. */
+  onArrow?: (dir: "up" | "down") => void;
   /** Triggered when Shift+Enter is tapped in composer mode. */
   onShiftEnter?: () => void;
   /** Triggered when Scroll-Lock / Read-Only mode toggles. */
@@ -175,6 +177,52 @@ export function createMobileKbdBar(opts: MobileKbdBarOptions): MobileKbdBarHandl
     fn();
   };
 
+  const moveComposerCursor = (dir: "up" | "down" | "left" | "right") => {
+    const ta = opts.textarea;
+    const val = ta.value;
+    const pos = ta.selectionStart ?? val.length;
+    if (dir === "left") {
+      if (pos > 0) ta.setSelectionRange(pos - 1, pos - 1);
+    } else if (dir === "right") {
+      const end = ta.selectionEnd ?? pos;
+      if (end < val.length) ta.setSelectionRange(end + 1, end + 1);
+    } else if (dir === "up") {
+      const lineStart = val.lastIndexOf("\n", Math.max(0, pos - 1)) + 1;
+      if (lineStart === 0) {
+        opts.onArrow?.("up");
+      } else {
+        const col = pos - lineStart;
+        const prevEnd = lineStart - 1;
+        const prevStart = val.lastIndexOf("\n", Math.max(0, prevEnd - 1)) + 1;
+        const nextPos = Math.min(prevStart + col, prevEnd);
+        ta.setSelectionRange(nextPos, nextPos);
+      }
+    } else {
+      const lineStart = val.lastIndexOf("\n", Math.max(0, pos - 1)) + 1;
+      const col = pos - lineStart;
+      const lineEnd = val.indexOf("\n", pos);
+      if (lineEnd === -1) {
+        opts.onArrow?.("down");
+      } else {
+        const nextStart = lineEnd + 1;
+        const nextEndRaw = val.indexOf("\n", nextStart);
+        const nextEnd = nextEndRaw === -1 ? val.length : nextEndRaw;
+        const nextPos = Math.min(nextStart + col, nextEnd);
+        ta.setSelectionRange(nextPos, nextPos);
+      }
+    }
+    focusActiveInput();
+  };
+
+  const handleArrow = (dir: "up" | "down" | "left" | "right", ansi: string) =>
+    runUnlatchingAction(() => {
+      if (opts.isRawMode?.()) {
+        opts.sendRaw(ansi);
+      } else {
+        moveComposerCursor(dir);
+      }
+    });
+
   // Fixed action buttons
   fixedRow.append(
     makeFixedButton(
@@ -202,10 +250,10 @@ export function createMobileKbdBar(opts: MobileKbdBarOptions): MobileKbdBarHandl
         }
       }),
     ),
-    makeFixedButton("↑", "Arrow Up", runUnlatchingAction(() => opts.sendRaw("\x1b[A")), true),
-    makeFixedButton("↓", "Arrow Down", runUnlatchingAction(() => opts.sendRaw("\x1b[B")), true),
-    makeFixedButton("←", "Arrow Left", runUnlatchingAction(() => opts.sendRaw("\x1b[D")), true),
-    makeFixedButton("→", "Arrow Right", runUnlatchingAction(() => opts.sendRaw("\x1b[C")), true)
+    makeFixedButton("↑", "Arrow Up", handleArrow("up", "\x1b[A"), true),
+    makeFixedButton("↓", "Arrow Down", handleArrow("down", "\x1b[B"), true),
+    makeFixedButton("←", "Arrow Left", handleArrow("left", "\x1b[D"), true),
+    makeFixedButton("→", "Arrow Right", handleArrow("right", "\x1b[C"), true)
   );
 
   // Paste button: invokes navigator.clipboard.readText() synchronously in click/pointerup
