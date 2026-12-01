@@ -10,12 +10,13 @@
 //! `conhost.exe`, `OpenConsole.exe`) so tab badges never flicker mid-tool-call.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 #[cfg(unix)]
 const MAX_CMDLINE_BYTES: usize = 8192;
+const MAX_TITLE_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgentKind {
@@ -183,10 +184,23 @@ const OPAQUE_CONTAINERS: &[&str] = &[
     "podman.exe",
     "podman",
     "tmux",
+    "screen",
+    "screen.exe",
 ];
 
+fn truncate_title_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn match_title(title: &str) -> Option<AgentKind> {
-    let trimmed = title.trim();
+    let trimmed = truncate_title_utf8(title, MAX_TITLE_BYTES).trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -324,7 +338,7 @@ struct CachedSnapshot {
 /// poll takes at most ONE OS snapshot every `ttl` (default 2s).
 pub struct ProcessProbeCache {
     ttl: Duration,
-    cache: Mutex<Option<CachedSnapshot>>,
+    cache: Mutex<Option<Arc<CachedSnapshot>>>,
 }
 
 impl Default for ProcessProbeCache {
@@ -409,14 +423,15 @@ impl ProcessProbeCache {
             for p in procs {
                 by_ppid.entry(p.ppid).or_default().push(p);
             }
-            *guard = Some(CachedSnapshot {
+            *guard = Some(Arc::new(CachedSnapshot {
                 taken_at: Instant::now(),
                 children_by_ppid: by_ppid,
-            });
+            }));
         }
 
-        let snap = guard.as_ref().unwrap();
-        let root_start = find_process_start_time(snap, root_pid);
+        let snap = Arc::clone(guard.as_ref().unwrap());
+        drop(guard);
+        let root_start = find_process_start_time(&snap, root_pid);
         let mut result = Vec::new();
         let mut queue = VecDeque::new();
         let mut visited = HashSet::new();
@@ -1009,5 +1024,17 @@ mod tests {
             r#"node.exe --trace-warnings "C:\npm\@openai\codex\bin\codex.js" --api-key sk-x"#,
         );
         assert_eq!(s2.as_deref(), Some(r"C:\npm\@openai\codex\bin\codex.js"));
+    }
+
+    #[test]
+    fn oversize_title_is_bounded_on_utf8_boundary() {
+        let mut long = "✳".repeat(200); // 600 bytes (> MAX_TITLE_BYTES)
+        long.push_str(" claude code");
+        assert_eq!(
+            detect_agent_from_argv_and_title(None, None, Some(&long)),
+            None
+        );
+        assert!(OPAQUE_CONTAINERS.contains(&"screen"));
+        assert!(OPAQUE_CONTAINERS.contains(&"tmux"));
     }
 }
