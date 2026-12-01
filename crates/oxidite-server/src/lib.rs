@@ -15,6 +15,7 @@ pub mod origin_guard;
 pub mod project_scan;
 pub mod routing;
 pub mod security;
+pub mod settings;
 pub mod share;
 pub mod tls;
 
@@ -198,6 +199,10 @@ pub fn create_app(state: AppState) -> Router {
         .route("/api/devices", get(list_devices_handler))
         .route("/api/devices/:id", delete(revoke_device_handler))
         .route("/api/runtime/shells", get(runtime_shells_handler))
+        .route(
+            "/api/settings",
+            get(settings::get_settings_handler).put(settings::put_settings_handler),
+        )
         .route("/api/fs/list", get(fs_list_handler))
         .route("/api/fs/read", get(fs_read_handler))
         .route("/api/project/scan", get(api_project_scan))
