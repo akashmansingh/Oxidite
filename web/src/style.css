@@ -151,6 +151,7 @@ textarea { resize: none; padding: .5rem; background: var(--bg2); border: 1px sol
 
 #bar { grid-area: bar; display: flex; align-items: center; gap: 1.1rem; padding: .35rem .8rem; border-top: 1px solid var(--line); font: 400 .76rem var(--mono); color: var(--mute); }
 #msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
+.reclaim-btn { flex: none; padding: .18rem .58rem; font-size: .78rem; border-color: var(--warn); color: var(--fg); }
 #chain { display: flex; align-items: center; }
 .node { padding: .05rem .5rem; border: 1px solid var(--line); max-width: 8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .link { width: 2.4rem; height: 3px; background-size: 12px 3px; }
@@ -283,7 +284,7 @@ dialog:has(#k-ssh:checked) #ssh { display: block; }
 .x, .addtab, #new { font-size: 0; }
 .x::before, .addtab::before, #new::before { content: ""; width: .85rem; height: .85rem; background: linear-gradient(currentColor, currentColor) center / 100% 1.7px no-repeat, linear-gradient(currentColor, currentColor) center / 1.7px 100% no-repeat; }
 .x::before { transform: rotate(45deg); }
-.tab .x { flex: none; width: 1.5rem; min-width: 0; height: 1.5rem; border-radius: 5px; color: var(--mute); }
+.tab .x { flex: none; width: 2.75rem; min-width: 44px; height: 2.75rem; min-height: 44px; border-radius: 5px; color: var(--mute); }
 .tab:hover .x, .tab[aria-selected="true"] .x { color: var(--fg); }
 .tab .x:hover { color: var(--fg); background: var(--line); }
 .tab[data-b="down"] .x:hover { color: var(--delbar); }

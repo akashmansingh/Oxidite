@@ -34,6 +34,7 @@ export interface ProjectBannerOptions {
 export interface ProjectBannerHandle {
   element: HTMLElement;
   refreshForSession: (sid: string, cwdHint?: string | null, forceRefresh?: boolean) => Promise<void>;
+  showRemote: (host: string) => void;
   clearCache: () => void;
   destroy: () => void;
 }
@@ -283,6 +284,21 @@ export function createProjectBanner(opts: ProjectBannerOptions): ProjectBannerHa
           if (status) status.textContent = "- Workspace scan unavailable";
         }
       }
+    },
+    showRemote(host: string) {
+      const label = host.split("@").pop()?.split(":")[0] || "SSH";
+      activeKey = `remote::${host}`;
+      lastReport = null;
+      const cols = computeAvailableWordmarkCols();
+      lastRenderedCols = cols;
+      const wm = renderWordmark(label, cols);
+      root.replaceChildren(
+        buildHeaderFrame(wm, [
+          opts.version ? `Oxidite ${opts.version} · SSH` : "Oxidite · SSH",
+          host,
+        ]),
+        buildStatusLine("Remote SSH session")
+      );
     },
     clearCache() {
       cache.clear();
