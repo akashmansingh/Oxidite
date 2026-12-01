@@ -1,158 +1,231 @@
 # Oxidite
 
-> **OffCampus Code:** `FVE2EN`
+Oxidite is a browser- and mobile-accessible terminal and workspace platform backed by a Rust session server (`oxidited`).
 
-A browser-based terminal platform backed by a high-performance Rust session server (`oxidited`).
+Shells live on the server rather than inside browser tabs. When a browser disconnects, switches networks, or opens from another device over Tailscale, the running local or SSH session stays alive on the gateway and restores its output from a byte-offset replay buffer or a VT repaint snapshot.
 
-The browser is the client. The server owns the shells. Sessions live on the server, survive browser disconnects, connect to remote machines over SSH, keep those SSH connections healthy, and can be shared between users and spread across multiple server nodes.
-
-```
-Browser (xterm.js)  ⇄  WebSocket (MessagePack, Resumable)  ⇄  Gateway Node (oxidited)  ⇄  Target Host (SSH / PTY)
+```text
+Browser / Phone (xterm.js)
+  <-> WebSocket (binary MessagePack frames, byte-offset resumable)
+Gateway Server (oxidited: SessionActor + VT State + ReplayBuffer)
+  <-> Local PTY (portable-pty) OR Remote Host (russh SSH + optional tmux)
 ```
 
 ---
 
-## Key Capabilities
+## Features
 
-1. **Persistent Server-Owned Sessions**: Terminal sessions live on the gateway, surviving browser tab closes, network disconnects, and client restarts.
-2. **Resumable WebSocket Protocol**: Output stream indexed by 64-bit cumulative byte offsets. On reconnect, missing bytes are streamed from an 8 MiB ring buffer or instantly restored via ANSI repaint snapshot without duplicates or gaps.
-3. **Resilient SSH Engine**: Native `russh` client with Trust-On-First-Use (TOFU) host-key prompts, keepalive monitoring, full-jitter exponential reconnect backoff, connection pooling, and remote `tmux` persistence (`tmux new-session -A -s oxidite-<id>`).
-4. **Real-Time Collaboration**: Multi-client sharing on a single session. Enforces a single active writer with takeover capability, broadcasts presence notifications, and streams to $N$ viewers with independent ack windows. Stalled viewers are resynced from snapshots without delaying the writer.
-5. **Distributed Multi-Node Clustering**: Gateway nodes coordinate through a centralized directory with TTL leases and monotonically increasing fencing tokens. If a gateway node crashes, peer nodes detect orphaned sessions and adopt them transparently. Network partitions never produce split-brain writers.
-6. **Hardened Security by Default**: Argon2id password hashing, rotating session tokens, per-user ownership enforcement on all operations, TLS required on non-loopback binds, Origin header validation against CSWSH, rate limiting, and zero logging of keystrokes, passwords, or terminal output.
-7. **Durability & Observability**: Append-only segmented session logs with compaction, asciicast v2 session export, live Prometheus metrics at `/metrics`, readiness probe at `/ready`, and per-session tracing spans.
+### Terminal & Session Persistence
+- **Server-owned sessions**: `SessionActor` owns each shell's `Terminal` grid, scrollback, and backend independently of WebSocket connections.
+- **Resumable streaming**: Every output byte has a 64-bit cumulative offset. Reconnecting replays missed bytes from an 8 MiB ring buffer or sends an ANSI repaint snapshot if the offset has aged out.
+- **Watermark backpressure**: Backend reads pause above a 1 MiB unacknowledged byte high watermark and resume below 256 KiB so slow mobile connections do not cause unbounded memory growth.
+- **Command blocks and raw mode**: The web UI renders discrete command blocks above a context-aware composer with tab completion (`/api/complete`), and switches automatically to raw xterm.js input for full-screen programs (`vim`, `htop`) or manually via `Ctrl+Shift+L`.
+- **Agentic CLI detection**: Detects active coding agents (`Codex`, `Claude Code`, `Devin`, `Cursor`, `Antigravity`) via inspected child processes and terminal titles without logging raw command-line arguments.
+
+### SSH Backend
+- Native SSH via `russh` (never spawns an external `ssh` binary).
+- Supports password, public-key, and browser-relayed keyboard-interactive authentication.
+- Trust-On-First-Use (TOFU) host-key prompt on first connection and hard refusal if a known host's key changes.
+- Configurable keepalive probing (`Degraded` -> `Reconnecting` with full-jitter exponential backoff), per-`(user, host)` connection pooling, terminal window-change forwarding, and automatic remote `tmux` attachment (`tmux new-session -A -s oxidite-<id>`).
+
+### Workspace, Git, File Viewer & Project Banner
+- **Live CWD tracking**: Tracks directory changes across OSC `9;9` and OSC `7` hooks (including Windows PowerShell) to keep Git status, worktree browsing, and completions scoped to the active directory.
+- **Git cockpit (`/api/git/*`)**: Side-by-side syntax-highlighted diffs, commit history, branch switcher, file staging, `Fetch` / `Pull --ff-only` / `Push`, and `Commit Tracked` / `Commit Staged` / `Commit All` modes.
+- **Worktree explorer & Markdown file viewer**: Browse repository files and open them in a dedicated right-side `#filepane` viewer (separate from Uncommitted Changes), with a `Rendered` / `Raw` toggle for `.md`, `.markdown`, and `.mdx` files.
+- **Project detection banner (`/api/project/scan`)**: Bounded (`500 ms` / `25,000` entry) scanner producing an ASCII block wordmark, sequential usage-ordered language list (most-used language first by byte volume), detected frameworks/libraries (`Go`, `Rust`, `JS/TS`, `Python`), and databases (`PostgreSQL`, `MySQL`, `Supabase`, `MongoDB`, `SQLite`, `Redis`, `DuckDB`, `ClickHouse`, `Elasticsearch`) across monorepo subdirectories.
+
+### Mobile, Security, Collaboration & Operations
+- **Mobile UI**: Responsive drawers below `1100 px` and `720 px`, visual-viewport resizing, touch keyboard bar (`Esc`, `Tab`, arrows, sticky `Ctrl`), scroll lock toggle, and jump-to-top / jump-to-bottom buttons.
+- **Security defaults**: Loopback-only bind (`127.0.0.1:3030`) unless TLS certificates are configured, WebSocket `Origin` validation against cross-site hijacking, Argon2id password/device-token hashing, rate limiting, workspace-root path confinement, and zero logging of keystrokes, credentials, or terminal output.
+- **Multi-device pairing**: Single-use `#pair=` enrollment grants that exchange for revocable per-device tokens (`od1.`) optionally sealed in browser IndexedDB (`DeviceVault`) with a WebCrypto AES-GCM + PBKDF2 PIN.
+- **Shared sessions & multi-node clustering**: Read-only `Viewer` and single-`Writer` attachment modes with writer takeover, expiring/revocable share tokens, segmented append-only session logs with asciicast export, optional Postgres lease directory (`SessionDirectory`) with fencing tokens, and Prometheus metrics (`/metrics`, `/ready`).
 
 ---
 
-## Workspace Architecture
+## Architecture
 
-```mermaid
-flowchart TD
-    subgraph Browser ["Web Client (web/)"]
-        Xterm["@xterm/xterm (WebGL + Fit)"]
-        Client["Protocol Client (MessagePack)"]
-    end
+### Data Pipeline
 
-    subgraph Gateway ["Oxidite Gateway (oxidited)"]
-        direction TB
-        Server["Axum Server & Security Middleware"]
-        Auth["Argon2 UserStore & ShareStore"]
-        Metrics["Prometheus Exporter (/metrics, /ready)"]
-        Actor["Session Actor (Single Owner)"]
-        VT["oxidite-vt (Parser & Screen State)"]
-        Replay["ReplayBuffer (Ring Buffer 8 MiB)"]
-        Log["SessionLog (Segmented & Compaction)"]
-    end
-
-    subgraph Cluster ["Distributed Cluster & Target"]
-        Directory["SessionDirectory (Postgres / Leases / Fencing)"]
-        SSH["oxidite-ssh (russh + ConnectionPool)"]
-        Target["Remote Host (tmux + Shell)"]
-    end
-
-    Client <-->|WebSocket Binary Frames| Server
-    Server --> Auth
-    Server --> Metrics
-    Server --> Actor
-    Actor --> VT
-    Actor --> Replay
-    Actor --> Log
-    Actor <--> SSH
-    SSH <--> Target
-    Server <--> Directory
+```text
+Backend (LocalPtyBackend | SshBackend)
+  -> bounded mpsc event channel
+SessionActor (single Tokio task owner per session)
+  ├── oxidite-vt Parser & Terminal (screen state, modes, repaint snapshots)
+  ├── ReplayBuffer (8 MiB ring buffer indexed by byte offset)
+  └── Client fan-out with per-client ack watermarks
+Axum Gateway (crates/oxidite-server / oxidited)
+  ├── WebSocket (/ws): binary MessagePack protocol (oxidite-proto)
+  ├── HTTP APIs: /api/sessions, /api/devices/*, /api/git/*, /api/fs/*, /api/project/scan, /api/complete
+  ├── Observability: /health, /ready, /metrics
+  └── Static assets: web/dist
 ```
 
-### Crate Boundaries
+### Repository Structure
 
-- **`crates/oxidite-vt`**: Parser, terminal state machine, grid, damage tracking, and screen repaint snapshot serializer. Zero network or GPU dependencies.
-- **`crates/oxidite-pty`**: Cross-platform blocking PTY abstraction powered by `portable-pty`.
-- **`crates/oxidite-theme`**: Color themes and token definitions serializable to JSON/MessagePack.
-- **`crates/oxidite-proto`**: Wire protocol types, MessagePack binary framing, error codes, and presence definitions.
-- **`crates/oxidite-session`**: Async `Backend` trait, `LocalPtyBackend`, `SessionActor`, replay buffer, durability log, and flow control.
-- **`crates/oxidite-ssh`**: `russh` connection manager, TOFU host-key store, keepalive failure detection, connection pooling, and tmux reattach.
-- **`crates/oxidite-directory`**: Distributed `SessionDirectory` trait with TTL leases, fencing tokens, and partition simulation.
-- **`crates/oxidite-server`**: Axum web server and WebSocket gateway binary (`oxidited`), Argon2 auth, rate limiter, share tokens, and Prometheus metrics.
-- **`web/`**: Browser client built with TypeScript, Vite, `@xterm/xterm`, and `@msgpack/msgpack`.
+| Path | Role |
+|---|---|
+| `crates/oxidite-vt` | Pure VT parser (`vte`), grid, scrollback, terminal state machine, and ANSI repaint snapshot serializer. |
+| `crates/oxidite-pty` | Cross-platform `portable-pty` wrapper, shell validation, PowerShell resolution fallback, and process/CWD inspection. |
+| `crates/oxidite-proto` | Wire protocol (`ClientMsg`, `ServerMsg`, `SessionState`) and MessagePack serialization. |
+| `crates/oxidite-session` | Async `Backend` trait, `LocalPtyBackend`, `SessionActor`, `SessionManager`, `ReplayBuffer`, and durable session log. |
+| `crates/oxidite-ssh` | `russh` client wrapper, TOFU `KnownHostsStore`, keepalive watchdog, exponential reconnect, pooling, and `tmux` handling. |
+| `crates/oxidite-directory` | `SessionDirectory` trait with in-memory and distributed lease/fencing implementations. |
+| `crates/oxidite-server` | `oxidited` binary: Axum HTTP/WS router, device SQLite store, origin policy, TLS listener, Git/FS/project APIs, metrics. |
+| `crates/oxidite-theme` | Terminal color preset definitions and TOML loader (`themes/*.toml`). |
+| `web/` | TypeScript + Vite browser client (`@xterm/xterm`, `@xterm/addon-fit`, `@xterm/addon-webgl`, `@msgpack/msgpack`). |
+| `deploy/` | `Dockerfile` and `docker-compose.yml` (two gateway nodes, PostgreSQL directory, test `sshd`). |
+| `scripts/` | Local development (`dev.ps1`), Windows Tailscale setup (`setup-personal-tailscale.ps1`), target cleanup (`trim-target.ps1`). |
+| `docs/` | Contracts, guarantees, threat model, architecture plans, and phase notes. |
 
 ---
 
-## Quick Start (Docker Cluster)
+## Startup Instructions
 
-Spin up the full distributed cluster with two gateway nodes, a PostgreSQL lease directory, and a containerized SSH target:
+### Prerequisites
+- Rust toolchain (`cargo` / `rustc`, stable edition 2024)
+- [Bun](https://bun.sh) (recommended) or Node.js (`npm`) for building `web/`
+- Optional: Docker & Docker Compose for multi-node cluster testing
+
+### Run Locally (Production Assets)
+
+1. Build the frontend bundle:
+   ```bash
+   cd web
+   bun install
+   bun run build
+   cd ..
+   ```
+2. Start the gateway server:
+   ```bash
+   cargo run --release -p oxidite-server --bin oxidited
+   ```
+3. `oxidited` binds to `http://127.0.0.1:3030` and prints a startup bearer token in the console. Open `http://127.0.0.1:3030` in your browser and paste that token into the unlock prompt.
+
+### Run in Development Mode (Hot Reload)
+
+On Windows PowerShell (builds debug `oxidited`, starts it on port `3030`, and launches Vite HMR in front of it):
+```bash
+cd web && bun run dev:all
+```
+
+Or manually across two terminals:
+```bash
+# Terminal 1
+cargo run -p oxidite-server --bin oxidited
+
+# Terminal 2
+cd web && bun run dev
+```
+Open Vite's dev URL (default `http://localhost:5173`), which proxies `/ws` and `/api` to `127.0.0.1:3030`.
+
+### Run Multi-Node Cluster via Docker Compose
 
 ```bash
 docker compose -f deploy/docker-compose.yml up -d
 ```
-
-- **Gateway 1**: `http://localhost:3030` (Node: `gateway-node-1`)
-- **Gateway 2**: `http://localhost:3031` (Node: `gateway-node-2`)
+- **Gateway 1**: `http://localhost:3030` (`gateway-node-1`)
+- **Gateway 2**: `http://localhost:3031` (`gateway-node-2`)
 - **PostgreSQL**: `localhost:5432`
-- **SSH Target**: `localhost:2222` (`developer` / `hunter2`)
+- **Test SSH Target**: `localhost:2222` (`developer` / `hunter2`)
 
-Open `http://localhost:3030`, enter token `dev-secret-token-12345`, and spawn your session.
-
-See [docs/runbooks/demo.md](docs/runbooks/demo.md) for the Golden Demo step-by-step walkthrough.
+Default dev token in `deploy/docker-compose.yml`: `dev-secret-token-12345`. Walk through [docs/runbooks/demo.md](docs/runbooks/demo.md) to verify failover and recovery.
 
 ---
 
-## Running Locally
+## Pairing a Phone or Second Device with Tailscale
 
-### 1. Build the Web Frontend
-```bash
-cd web
-bun install # or npm install
-bun run build
-cd ..
-```
+Oxidite is built to stay bound to loopback (`127.0.0.1:3030`) on your machine while Tailscale Serve terminates HTTPS inside your private tailnet (never exposed via public Tailscale Funnel).
 
-### 2. Run the Gateway Server
-```bash
-cargo run --bin oxidited
-```
-The server will print a generated access token and listen on `http://127.0.0.1:3030`.
+### Option A: Automated Windows Setup (`scripts/setup-personal-tailscale.ps1`)
+
+1. Sign into the same Tailscale account on your Windows host and your phone, and enable **MagicDNS** and **HTTPS Certificates** in the Tailscale Admin Console (`DNS` tab).
+2. Run in an **Administrator PowerShell** window:
+   ```powershell
+   Set-Location C:\Work\Projects\Oxidite
+   .\scripts\setup-personal-tailscale.ps1
+   ```
+   This script:
+   - Installs Tailscale if missing and detects your machine's `https://<machine>.<tailnet>.ts.net` origin.
+   - Builds `web/dist` and `target\release\oxidited.exe`.
+   - Secures `%USERPROFILE%\.oxidite` NTFS ACLs to your user account and `SYSTEM`.
+   - Configures `tailscale serve --bg 3030` (explicitly resetting any accidental Funnel config so exposure stays tailnet-only).
+   - Registers and starts the `OxiditeGateway` Windows Scheduled Task with `OXIDITE_ALLOWED_ORIGINS=https://<machine>.<tailnet>.ts.net`.
+
+> Whenever you update Oxidite later on Windows, rebuild the release binary cleanly:
+> ```powershell
+> Stop-ScheduledTask -TaskName OxiditeGateway
+> cargo build --release --offline --locked -p oxidite-server --bin oxidited
+> Start-ScheduledTask -TaskName OxiditeGateway
+> ```
+
+### Option B: Manual Setup (Linux / macOS / Windows)
+
+1. Expose loopback port `3030` to your tailnet over HTTPS:
+   ```bash
+   tailscale serve --bg 3030
+   ```
+2. Check your exact Tailscale URL (`tailscale status --json`) and start `oxidited` with that origin allowlisted:
+   ```bash
+   OXIDITE_ALLOWED_ORIGINS="https://<your-machine>.<your-tailnet>.ts.net" cargo run --release -p oxidite-server --bin oxidited
+   ```
+   (Loopback bind remains `127.0.0.1:3030` because Tailscale terminates TLS locally on the host.)
+
+### Pairing Your Phone Browser
+
+1. Open `https://<your-machine>.<your-tailnet>.ts.net` on your laptop browser and unlock with your startup gateway token (from `%USERPROFILE%\.oxidite\logs` if running via Scheduled Task, or stdout).
+2. Click **Devices** in the left sidebar (`#devs`) and generate a single-use pairing grant (`eg_...` / `#pair=` link).
+3. Send or open that `#pair=` link on your phone (signed into the same tailnet):
+   - Oxidite pre-fills the grant in the **Pair or unlock gateway** dialog.
+   - Enter a device name (for example `Phone`) and an optional 6+ character **Local Vault PIN**.
+   - On submit, the phone exchanges the one-time grant for its own revocable device token (`od1.`) and seals it in IndexedDB using WebCrypto AES-GCM so your phone never needs the master startup token.
+4. To revoke a lost phone at any time, open **Devices** on your laptop and click **Revoke** — existing WebSockets for that device are terminated immediately.
 
 ---
 
-## Failure Semantics & Guarantees
+## Using Oxidite Day-to-Day
 
-Oxidite documents failure behavior honestly. Every row is proven by automated tests:
-
-| Failure Mode | Immediate Behavior | Recovery Mechanism | Guarantees |
-|---|---|---|---|
-| **Browser tab closes / network drops** | Session enters `Detached` state. PTY and shell process remain running unhindered. | Browser reconnects and sends `Attach` with `last_offset`. | If `last_offset` is inside replay buffer (8 MiB), missing bytes stream immediately. If outside buffer, full repaint `Snapshot` restores the screen without gaps or duplicates. |
-| **Gateway-to-target TCP drops (with tmux)** | SSH channel is severed. Remote shell survives inside detached tmux session. | SSH manager enters `Reconnecting`, backs off with full jitter, reconnects, reattaches to `tmux new-session -A -s oxidite-<id>`, and sends repaint `Snapshot`. | Zero loss of remote process state. Full screen redrawn accurately on reconnection. |
-| **Gateway-to-target TCP drops (no tmux)** | Remote shell receives `SIGHUP` and terminates. | Session actor enters `Failed { reason }`. | Clean exit surfaced immediately to attached clients. No silent hangs. |
-| **Gateway node crashes (SSH + tmux)** | TCP connection drops, in-memory state lost. Directory lease expires. | Peer gateway node adopts the orphan via lease stealing, re-establishes SSH + tmux session, generates new snapshot. | Remote processes persist; client resumes with transparent failover. |
-| **Gateway node crashes (Local PTY)** | Shell process and operating system PTY handle terminate with host process. | Session marked `Failed`. | Documented platform limitation: local processes cannot outlive the host gateway operating system. |
-| **Network partition between node and directory** | Gateway node fails to renew TTL lease before expiry. | Node refuses incoming writes carrying stale fencing tokens (`FencingMismatch`). | Split-brain prevention: exactly one node ever holds the active fencing token. |
-| **Slow or stalled client** | Unacknowledged byte count exceeds high watermark (1 MiB). | Session actor applies backpressure to backend reader. Resumes once unacked bytes drop below low watermark (256 KiB). For viewer mode, slow viewers resync from a snapshot. | Bounded memory usage: server memory never grows unbounded regardless of client speed. |
-
-See [docs/guarantees.md](docs/guarantees.md) for full guarantees.
-See [docs/threat-model.md](docs/threat-model.md) for the threat model and security analysis.
+- **Starting shells**: Click `+` (or use the `new` banner command) to open a Local Shell, `SystemPowerShell` (Windows), or remote SSH session. On narrow mobile screens, tap the top-left sidebar toggle (`#sb`) to switch between Workspaces, Worktree, and Paired Devices.
+- **Working in Command Blocks vs. Raw Mode**:
+  - In **Blocks mode** (default for prompts), type commands in the bottom composer with history (`Up`/`Down`), `Shift+Enter` for multiline commands, and `Tab` for path/git/command completions.
+  - Interactive programs (`vim`, `less`, `htop`, agent CLIs) automatically switch the active tab into **Raw terminal mode** where keystrokes go straight to the PTY. Toggle manually anytime with `Ctrl+Shift+L`.
+- **Phone keyboard controls**: Use the touch bar above the keyboard for `Esc`, `Tab`, arrows, sticky `Ctrl` (`Ctrl` then `c` sends `^C`), and Scroll Lock when reading long scrollback without opening the soft keyboard.
+- **Browsing files & Git changes**:
+  - Switch the left icon rail to **Worktree** to expand directories and click any file to view it in `#filepane` (`Rendered` / `Raw` switch appears automatically for Markdown files).
+  - Use the right **Changes / History** pane (`#cg`) to inspect diffs, switch branches, stage hunks/files, commit, and `Pull` / `Push` against your remote.
+- **Sharing a session**: Call `/api/sessions/:id/share` or use a share URL (`mode: "viewer"` or `"writer"`) to let another browser observe output or take over write control.
 
 ---
 
 ## Testing & Verification
 
-Run the full workspace test suite:
+Run the full Rust formatting, lint, benchmark, and test checks:
+
 ```bash
-cargo test --workspace
+cargo fmt --all -- --check
+cargo check --offline --locked --benches
+cargo clippy --offline --locked --workspace --all-targets -- -D warnings
+cargo test --offline --locked --workspace --all-targets
 ```
 
-Run chaos tests (network partition, node crash, connection drop):
+Run frontend unit tests and type-check/production build:
+
 ```bash
-cargo test --package oxidite-directory --test multi_node
-cargo test --test connection_drop
+cd web
+bun test
+bun run build
 ```
 
-Run clippy and format checks:
+Run chaos & multi-node failover tests specifically:
+
 ```bash
-cargo clippy --workspace -- -D warnings
-cargo fmt --check
+cargo test -p oxidite-directory --test multi_node
+cargo test -p oxidite-ssh --test connection_drop
 ```
+
+See [docs/guarantees.md](docs/guarantees.md) for verified failure semantics and [docs/threat-model.md](docs/threat-model.md) for the security model.
 
 ---
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+MIT — see [LICENSE](LICENSE).
