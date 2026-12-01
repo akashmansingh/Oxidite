@@ -525,3 +525,136 @@ async fn test_early_exit_attach_reports_exit_code_not_not_found() {
         "expected ErrorCode::SessionExited instead of SessionNotFound"
     );
 }
+
+#[tokio::test]
+async fn test_detach_and_resume_accepts_commands() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = "test-token-detach-resume".to_string();
+    let state = AppState {
+        manager: SessionManager::new(),
+        token: token.clone(),
+        static_dir: "web/dist".into(),
+        known_hosts: oxidite_ssh::KnownHostsStore::new(),
+        security: oxidite_server::security::SecurityConfig::default(),
+        auth: oxidite_server::auth::UserStore::new(),
+        shares: oxidite_server::share::ShareStore::new(),
+        rate_limiter: oxidite_server::security::RateLimiter::new(),
+        metrics: oxidite_server::metrics::MetricsCollector::new(),
+        node_id: "node-test-1".into(),
+        directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
+        devices: oxidite_server::devices::DeviceStore::default(),
+        device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
+    };
+
+    tokio::spawn(async move {
+        axum::serve(listener, create_app(state)).await.unwrap();
+    });
+
+    let url = format!("ws://{addr}/ws");
+    let (mut ws1, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    ws1.send(Message::Binary(
+        pack_client_msg(&ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token: token.clone(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = ws1.next().await.unwrap().unwrap();
+
+    ws1.send(Message::Binary(
+        pack_client_msg(&ClientMsg::Create {
+            backend: oxidite_proto::BackendSpec::LocalPty {
+                shell: None,
+                cwd: None,
+            },
+            size: oxidite_proto::TermSize { rows: 24, cols: 80 },
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let sid = match unpack_server_msg(&ws1.next().await.unwrap().unwrap().into_data()).unwrap() {
+        ServerMsg::Created { session } => session,
+        other => panic!("expected Created, got {other:?}"),
+    };
+
+    ws1.send(Message::Binary(
+        pack_client_msg(&ClientMsg::Attach {
+            session: sid,
+            last_offset: None,
+            mode: AttachMode::Writer,
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = ws1.next().await.unwrap().unwrap(); // Attached
+
+    // Suspend/detach
+    ws1.send(Message::Binary(
+        pack_client_msg(&ClientMsg::Detach).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    drop(ws1);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // Resume on a new WebSocket
+    let (mut ws2, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    ws2.send(Message::Binary(
+        pack_client_msg(&ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token,
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = ws2.next().await.unwrap().unwrap();
+    ws2.send(Message::Binary(
+        pack_client_msg(&ClientMsg::Attach {
+            session: sid,
+            last_offset: None,
+            mode: AttachMode::Writer,
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    ws2.send(Message::Binary(
+        pack_client_msg(&ClientMsg::Input(b"echo RESUME_WORKS_42\r\n".to_vec()))
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut out = Vec::new();
+    for _ in 0..30 {
+        if let Ok(Some(Ok(Message::Binary(data)))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), ws2.next()).await
+            && let Ok(ServerMsg::Output { bytes, .. }) = unpack_server_msg(&data)
+        {
+            out.extend_from_slice(&bytes);
+            if String::from_utf8_lossy(&out).contains("RESUME_WORKS_42") {
+                break;
+            }
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&out).contains("RESUME_WORKS_42"),
+        "expected resumed session to run commands, got {:?}",
+        String::from_utf8_lossy(&out)
+    );
+}
