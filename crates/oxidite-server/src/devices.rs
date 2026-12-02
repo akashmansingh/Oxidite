@@ -213,6 +213,14 @@ impl DeviceStore {
         Ok(store)
     }
 
+    /// Returns the shared Postgres pool when running in multi-node Postgres mode.
+    pub fn pg_pool(&self) -> Option<&PgPool> {
+        match &self.backend {
+            Backend::Postgres(pool) => Some(pool),
+            Backend::Sqlite(_) => None,
+        }
+    }
+
     /// Flushes the SQLite WAL cleanly during graceful shutdown (no-op for Postgres).
     pub async fn checkpoint_wal(&self) {
         if let Backend::Sqlite(pool) = &self.backend {
