@@ -37,7 +37,7 @@ jobs:
 
       - name: Install WiX CLI
         shell: pwsh
-        run: dotnet tool install --global wix
+        run: dotnet tool install --global wix --version 5.0.2
 
       - name: Build Single-File Binary, MSI & WinGet Manifests
         shell: pwsh
