@@ -27,7 +27,9 @@ import {
   classifyGatewayStatus,
   computeRefreshDelayMs,
   defaultDeviceLabel,
+  hasSettingsHash,
   parsePairGrantFromHash,
+  parseSessionFromHash,
 } from "./auth-helpers";
 
 // Gateway endpoints this UI expects:
@@ -105,8 +107,11 @@ const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", text = ""):
 };
 const note = (n: HTMLElement, text: string): void => n.replaceChildren(el("p", "note", text));
 const enc = new TextEncoder();
+const CONSOLE_TOKEN_KEY = "oxidite.console_token";
 // Credentials stay strictly in memory (or encrypted in IndexedDB via DeviceVault when a PIN is set).
 let token = "";
+let pendingSessionId: string | null = parseSessionFromHash(location.hash);
+let pendingSettingsOpen = hasSettingsHash(location.hash);
 let authPrompted = false;
 let localShellAvailable = true;
 let powershellAvailable = false;
@@ -807,6 +812,25 @@ function applyShellAvailabilityUi(): void {
 
 // Names are pruned only for sessions the server once listed, so a stale in-flight list cannot erase a new one.
 const seen = new Set<string>();
+function resolveSessionLabel(s: Sess): string {
+  if (s.active_agent || s.cwd) {
+    return formatTabLabel(
+      {
+        cwd: s.cwd,
+        homeDir: s.home_dir,
+        active_agent: s.active_agent,
+        agent_label: s.agent_label,
+        shell_kind: s.shell_kind,
+      },
+      false,
+    ).text;
+  }
+  const savedNm = names[s.id];
+  if (savedNm && savedNm !== "local shell") return savedNm;
+  if (s.label && s.label !== "local shell") return s.label;
+  return s.id.slice(0, 8);
+}
+
 let primed = false;
 async function refresh(): Promise<void> {
   if (!token) {
@@ -895,20 +919,7 @@ async function refresh(): Promise<void> {
             const row = el("div", "sess-row");
             const b = el("button", "sess"),
               n = stateName(s.state),
-              savedNm = names[s.id],
-              nm =
-                s.active_agent || s.cwd
-                  ? formatTabLabel(
-                      {
-                        cwd: s.cwd,
-                        homeDir: s.home_dir,
-                        active_agent: s.active_agent,
-                        agent_label: s.agent_label,
-                        shell_kind: s.shell_kind,
-                      },
-                      false,
-                    ).text
-                  : (savedNm && savedNm !== "local shell" ? savedNm : s.label && s.label !== "local shell" ? s.label : s.id.slice(0, 8));
+              nm = resolveSessionLabel(s);
             b.dataset.s = n;
             b.setAttribute("aria-current", String(cur !== null && cur.id === s.id));
             const openTabRef = tabs.find((t) => t.id === s.id);
@@ -951,6 +962,24 @@ async function refresh(): Promise<void> {
       }
       paint();
       void probeShellCapabilities();
+      if (pendingSettingsOpen) {
+        pendingSettingsOpen = false;
+        openSettings();
+      }
+      if (pendingSessionId) {
+        const targetId = pendingSessionId;
+        pendingSessionId = null;
+        const targetSess = list.find((s) => s.id === targetId);
+        if (targetSess) {
+          const existing = tabs.find((t) => t.id === targetSess.id);
+          if (existing) {
+            select(existing);
+          } else {
+            const nm = resolveSessionLabel(targetSess);
+            openTab({ id: targetSess.id }, nm, nm);
+          }
+        }
+      }
       if (cur?.id) {
         if (activeCwdChanged) {
           $("#dtitle").textContent = "";
@@ -1929,6 +1958,9 @@ const devicesDlg = $<HTMLDialogElement>("#devicesdlg");
 
 function applyAuthenticatedToken(newToken: string): void {
   token = newToken;
+  if (sessionStorage.getItem(CONSOLE_TOKEN_KEY) !== null) {
+    sessionStorage.setItem(CONSOLE_TOKEN_KEY, newToken);
+  }
   authPrompted = false;
   for (const t of tabs) {
     t.conn.setToken(newToken);
@@ -2184,6 +2216,11 @@ $("#devs").onclick = () => {
   void loadDevicesList();
 };
 
+$("#console-btn").onclick = () => {
+  if (token) sessionStorage.setItem(CONSOLE_TOKEN_KEY, token);
+  location.assign("/console");
+};
+
 $("#pair-new-btn").onclick = async () => {
   const devErr = $("#dev-err");
   devErr.hidden = true;
@@ -2216,6 +2253,24 @@ async function initAuth(): Promise<void> {
     history.replaceState(null, "", location.pathname + location.search);
     openGate("Pairing link detected. Give this device a name and optional PIN.", pairGrant);
     return;
+  }
+  if (pendingSessionId || pendingSettingsOpen) {
+    history.replaceState(null, "", location.pathname + location.search);
+  }
+  const consoleTok = sessionStorage.getItem(CONSOLE_TOKEN_KEY);
+  if (consoleTok) {
+    try {
+      const verifyRes = await fetch("/api/sessions", {
+        headers: { Authorization: `Bearer ${consoleTok}` },
+      });
+      if (verifyRes.ok) {
+        applyAuthenticatedToken(consoleTok);
+        return;
+      }
+    } catch {
+      // Fall through to standard unlock flow.
+    }
+    sessionStorage.removeItem(CONSOLE_TOKEN_KEY);
   }
   await promptUnlock();
 }

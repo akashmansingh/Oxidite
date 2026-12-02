@@ -9,6 +9,20 @@ export function parsePairGrantFromHash(hash: string): string | null {
   return pair ? pair : null;
 }
 
+/** Extracts a direct session id from `#session=...` in the URL hash. */
+export function parseSessionFromHash(hash: string): string | null {
+  const clean = hash.startsWith("#") ? hash.slice(1) : hash;
+  if (!clean) return null;
+  const sess = new URLSearchParams(clean).get("session")?.trim();
+  return sess ? sess : null;
+}
+
+/** Returns true when `#settings` was requested in the URL hash. */
+export function hasSettingsHash(hash: string): boolean {
+  const clean = hash.startsWith("#") ? hash.slice(1) : hash;
+  return clean === "settings" || new URLSearchParams(clean).has("settings");
+}
+
 /** Builds a fragment-based pairing URL so the single-use grant stays out of HTTP logs. */
 export function buildPairShareUrl(origin: string, pathname: string, grant: string): string {
   const cleanPath = pathname || "/";

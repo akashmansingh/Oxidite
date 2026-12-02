@@ -5,7 +5,9 @@ import {
   classifyGatewayStatus,
   computeRefreshDelayMs,
   defaultDeviceLabel,
+  hasSettingsHash,
   parsePairGrantFromHash,
+  parseSessionFromHash,
 } from "./auth-helpers";
 
 describe("auth-helpers", () => {
@@ -47,5 +49,13 @@ describe("auth-helpers", () => {
     expect(computeRefreshDelayMs(1)).toBe(2000);
     expect(computeRefreshDelayMs(2)).toBe(4000);
     expect(computeRefreshDelayMs(10)).toBe(15_000);
+  });
+
+  test("parses #session= and #settings hash intents", () => {
+    expect(parseSessionFromHash("")).toBeNull();
+    expect(parseSessionFromHash("#settings")).toBeNull();
+    expect(parseSessionFromHash("#session=abc-123")).toBe("abc-123");
+    expect(hasSettingsHash("#settings")).toBe(true);
+    expect(hasSettingsHash("#session=abc-123")).toBe(false);
   });
 });
