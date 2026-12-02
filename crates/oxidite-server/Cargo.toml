@@ -36,7 +36,7 @@ thiserror = "2.0"
 bytes = "1.7"
 rand = "0.8"
 futures-util = "0.3"
-mime_guess = "2.0"
+rust-embed = { version = "8.14", features = ["compression"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "uuid"] }
 sha2 = "0.11"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }

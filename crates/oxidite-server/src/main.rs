@@ -73,6 +73,11 @@ async fn main() -> Result<()> {
         let directory = oxidite_directory::PostgresDirectory::from_pool(pool)
             .await
             .map_err(|e| anyhow::anyhow!("failed to initialize Postgres session directory: {e}"))?;
+        if let Some(pg_pool) = devices.pg_pool() {
+            oxidite_server::cluster_adoption::ensure_migrated(pg_pool)
+                .await
+                .map_err(|e| anyhow::anyhow!("failed to migrate cluster adoption schema: {e}"))?;
+        }
         tracing::info!(node_id = %node_id, "Using shared Postgres for device auth and session directory");
         (devices, std::sync::Arc::new(directory))
     } else {
@@ -208,9 +213,43 @@ async fn main() -> Result<()> {
     let lease_keeper = oxidite_server::lease_keeper::spawn(
         state.manager.clone(),
         directory,
-        node_id,
+        node_id.clone(),
         oxidite_server::lease_keeper::SESSION_LEASE_TTL,
     );
+
+    let adoption_stop = std::sync::Arc::new(tokio::sync::Notify::new());
+    let adoption_task = if let Some(pg_pool) = devices.pg_pool().cloned() {
+        let hb_node = node_id.clone();
+        let stop_rx = adoption_stop.clone();
+        let peer_url = std::env::var("OXIDITE_SELF_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("http://{addr}"));
+        Some(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(
+                oxidite_server::cluster_adoption::DEFAULT_NODE_HEARTBEAT_SECS,
+            ));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = stop_rx.notified() => break,
+                    _ = tick.tick() => {
+                        let _ = oxidite_server::cluster_adoption::heartbeat_node(
+                            &pg_pool,
+                            &hb_node,
+                            &peer_url,
+                            env!("CARGO_PKG_VERSION"),
+                        )
+                        .await;
+                        let _ = oxidite_server::cluster_adoption::reap_dead_non_adoptable_sessions(&pg_pool).await;
+                        let _ = oxidite_server::cluster_adoption::find_orphaned_adoptable_batch(&pg_pool, 10).await;
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     let app = create_app(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -228,6 +267,10 @@ async fn main() -> Result<()> {
         .await?;
     }
 
+    adoption_stop.notify_one();
+    if let Some(h) = adoption_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+    }
     lease_keeper.shutdown().await;
     devices.checkpoint_wal().await;
     Ok(())

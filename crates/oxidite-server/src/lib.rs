@@ -4,9 +4,11 @@
 
 pub mod auth;
 pub mod cluster;
+pub mod cluster_adoption;
 pub mod complete_api;
 pub mod device_connections;
 pub mod devices;
+pub mod embedded_web;
 pub mod git_api;
 pub mod git_network;
 pub mod lease_keeper;
@@ -27,7 +29,7 @@ use axum::{
     },
     http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -131,6 +133,14 @@ pub struct SessionInfo {
     pub agent_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shell_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_local: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adoptable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_status: Option<cluster_adoption::NodeHealth>,
 }
 
 fn short_cwd_hash(path: &std::path::Path) -> String {
@@ -218,7 +228,7 @@ pub fn create_app(state: AppState) -> Router {
         .route("/api/git/push", post(git_api::git_push_handler))
         .route("/api/complete", get(complete_api::complete_handler))
         .route("/ws", get(ws_handler))
-        .fallback(static_handler)
+        .fallback(embedded_web::serve_embedded_web)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             route_metrics_middleware,
@@ -888,6 +898,8 @@ async fn list_sessions(
                 .ok()
                 .flatten();
 
+                let active_agent = agent.map(|a| a.id().to_string());
+                let agent_label = agent.map(|a| a.label().to_string());
                 list.push(SessionInfo {
                     id: id.to_string(),
                     state: sess_state,
@@ -896,77 +908,70 @@ async fn list_sessions(
                     cwd,
                     cwd_id,
                     home_dir: home_dir.clone(),
-                    active_agent: agent.map(|a| a.id().to_string()),
-                    agent_label: agent.map(|a| a.label().to_string()),
+                    active_agent,
+                    agent_label,
                     shell_kind: shell_kind.map(String::from),
+                    owner_node_id: Some(state.node_id.clone()),
+                    is_local: Some(true),
+                    adoptable: None,
+                    node_status: Some(cluster_adoption::NodeHealth::Online),
                 });
             }
         }
     }
-    Ok(Json(list))
-}
 
-async fn static_handler(State(state): State<AppState>, uri: axum::http::Uri) -> Response {
-    let path = uri.path().trim_start_matches('/');
-    let static_dir = std::path::Path::new(&state.static_dir);
-    let target = if path.is_empty() {
-        static_dir.join("index.html")
-    } else {
-        match routing::resolve_static_path(static_dir, path) {
-            Some(target) => target,
-            None => return StatusCode::BAD_REQUEST.into_response(),
+    if let Some(pg_pool) = state.devices.pg_pool() {
+        let mut overlays = std::collections::HashMap::new();
+        for item in &list {
+            overlays.insert(
+                item.id.clone(),
+                cluster_adoption::LocalSessionOverlay {
+                    cwd: item.cwd.clone(),
+                    active_agent: item.active_agent.clone(),
+                    agent_label: item.agent_label.clone(),
+                },
+            );
         }
-    };
-
-    if target.exists()
-        && target.is_file()
-        && let (Ok(canon_dir), Ok(canon_target)) = (
-            tokio::fs::canonicalize(static_dir).await,
-            tokio::fs::canonicalize(&target).await,
+        if let Ok(cluster_rows) = cluster_adoption::list_cluster_sessions(
+            pg_pool,
+            &state.node_id,
+            Some(&user_id),
+            user_id == "admin",
+            &overlays,
         )
-    {
-        if !canon_target.starts_with(&canon_dir) {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        let mime = mime_guess::from_path(&canon_target).first_or_octet_stream();
-        match tokio::fs::read(&canon_target).await {
-            Ok(content) => {
-                return (
-                    [
-                        (header::CONTENT_TYPE, mime.as_ref()),
-                        (
-                            header::CACHE_CONTROL,
-                            routing::cache_control(routing::classify_request_path(uri.path())),
-                        ),
-                    ],
-                    content,
-                )
-                    .into_response();
+        .await
+        {
+            for cr in cluster_rows {
+                if let Some(local) = list.iter_mut().find(|s| s.id == cr.id) {
+                    local.adoptable = Some(cr.adoptable);
+                    local.node_status = Some(cr.node_status);
+                } else if !cr.is_local {
+                    list.push(SessionInfo {
+                        id: cr.id.clone(),
+                        state: if matches!(cr.node_status, cluster_adoption::NodeHealth::Orphaned) {
+                            SessionState::Detached
+                        } else {
+                            SessionState::Running
+                        },
+                        label: Some(format!("session-{}", &cr.id[..cr.id.len().min(8)])),
+                        workspace: Some(cr.owner_node_id.clone()),
+                        cwd: cr.cwd,
+                        cwd_id: None,
+                        home_dir: None,
+                        active_agent: cr.active_agent,
+                        agent_label: cr.agent_label,
+                        shell_kind: None,
+                        owner_node_id: Some(cr.owner_node_id),
+                        is_local: Some(false),
+                        adoptable: Some(cr.adoptable),
+                        node_status: Some(cr.node_status),
+                    });
+                }
             }
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     }
 
-    let index_path = static_dir.join("index.html");
-    if index_path.exists()
-        && let (Ok(canon_dir), Ok(canon_index)) = (
-            tokio::fs::canonicalize(static_dir).await,
-            tokio::fs::canonicalize(&index_path).await,
-        )
-        && canon_index.starts_with(&canon_dir)
-        && let Ok(content) = tokio::fs::read(&canon_index).await
-    {
-        return (
-            [(
-                header::CACHE_CONTROL,
-                routing::cache_control(routing::RouteClass::Html),
-            )],
-            Html(content),
-        )
-            .into_response();
-    }
-
-    StatusCode::NOT_FOUND.into_response()
+    Ok(Json(list))
 }
 
 async fn ws_handler(
@@ -1131,6 +1136,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
     let mut remote: Option<cluster::RemoteLink> = None;
     let mut next_link_id: u64 = 0;
     let (remote_lost_tx, mut remote_lost_rx) = mpsc::channel::<u64>(4);
+    let mut pending_ssh_meta: Option<(SessionId, String, u16, String, bool)> = None;
     let mut ssh_hostkey_reply: Option<oneshot::Sender<bool>> = None;
     let mut ssh_auth_reply: Option<oneshot::Sender<Vec<String>>> = None;
     let (ssh_prompt_tx, mut ssh_prompt_rx) = mpsc::channel::<oxidite_ssh::SshPrompt>(8);
@@ -1252,6 +1258,27 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                                 .claim(sid, state.node_id.clone(), lease_keeper::SESSION_LEASE_TTL)
                                 .await;
                             state.auth.set_session_owner(sid, &user_id);
+                            if let Some(pg_pool) = state.devices.pg_pool() {
+                                let ssh_meta = pending_ssh_meta
+                                    .take()
+                                    .filter(|(msid, ..)| *msid == sid);
+                                if let Some((_, host, port, user, uses_tmux)) = ssh_meta {
+                                    let tmux_name = format!("oxidite-{sid}");
+                                    let _ = cluster_adoption::register_session(
+                                        pg_pool,
+                                        &sid.to_string(),
+                                        &state.node_id,
+                                        &user_id,
+                                        uses_tmux,
+                                        Some(&host),
+                                        Some(port),
+                                        Some(&user),
+                                        uses_tmux.then_some(tmux_name.as_str()),
+                                        None,
+                                    )
+                                    .await;
+                                }
+                            }
                             AuditLogger::record(AuditEvent::SessionCreated {
                                 session_id: &sid.to_string(),
                                 backend_kind: "ssh",
@@ -1515,7 +1542,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                             .create(
                                 oxidite_proto::BackendSpec::LocalPty {
                                     shell,
-                                    cwd: cwd_for_pty,
+                                    cwd: cwd_for_pty.clone(),
                                 },
                                 size,
                             )
@@ -1534,6 +1561,22 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                                     )
                                     .await;
                                 state.auth.set_session_owner(sid, &user_id);
+                                if let Some(pg_pool) = state.devices.pg_pool() {
+                                    let cwd_s = cwd_for_pty.as_deref();
+                                    let _ = cluster_adoption::register_session(
+                                        pg_pool,
+                                        &sid.to_string(),
+                                        &state.node_id,
+                                        &user_id,
+                                        false,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        cwd_s,
+                                    )
+                                    .await;
+                                }
                                 AuditLogger::record(AuditEvent::SessionCreated {
                                     session_id: &sid.to_string(),
                                     backend_kind: "local_pty",
@@ -1579,6 +1622,13 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
 
                         let sid = oxidite_proto::SessionId::new_v4();
                         pending_ssh_sid = Some(sid);
+                        pending_ssh_meta = Some((
+                            sid,
+                            host.clone(),
+                            port,
+                            user.clone(),
+                            matches!(multiplexer, oxidite_proto::Multiplexer::Tmux),
+                        ));
                         ssh_hostkey_reply = None;
                         ssh_auth_reply = None;
 
