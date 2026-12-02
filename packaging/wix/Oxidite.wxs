@@ -1,0 +1,40 @@
+<!--
+  WiX Toolset v5/v6/v7 MSI definition for single-file oxidited.exe.
+  Build with:
+    wix build packaging/wix/Oxidite.wxs -d Version=0.2.0 -d BinPath=target/release/oxidited.exe -o dist/oxidite-0.2.0-x64.msi
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Oxidite"
+      Manufacturer="Akash Mansingh"
+      Version="$(var.Version)"
+      UpgradeCode="9F3B2E14-7A8D-4C2B-9E61-4F2C81A0B5E2"
+      Scope="perUser">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Oxidite is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="Oxidite">
+        <Directory Id="BinFolder" Name="bin" />
+      </Directory>
+    </StandardDirectory>
+
+    <Component Id="OxiditedExecutable" Directory="BinFolder" Guid="3D7A5B91-21E4-4F08-A89C-7E6B12D4F901">
+      <File Id="OxiditedExe" Source="$(var.BinPath)" KeyPath="yes" />
+      <!-- Adds %LOCALAPPDATA%\Oxidite\bin to the user's PATH cleanly without UAC elevation -->
+      <Environment
+          Id="OxiditePathEnv"
+          Name="PATH"
+          Value="[BinFolder]"
+          Permanent="no"
+          Part="last"
+          Action="set"
+          System="no" />
+    </Component>
+
+    <Feature Id="MainFeature" Title="Oxidite Terminal Gateway" Level="1">
+      <ComponentRef Id="OxiditedExecutable" />
+    </Feature>
+  </Package>
+</Wix>

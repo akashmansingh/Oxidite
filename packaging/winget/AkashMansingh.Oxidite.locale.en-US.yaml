@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: AkashMansingh.Oxidite
+PackageVersion: __VERSION__
+PackageLocale: en-US
+Publisher: Akash Mansingh
+PublisherUrl: https://github.com/akashmansingh/Oxidite
+PublisherSupportUrl: https://github.com/akashmansingh/Oxidite/issues
+PackageName: Oxidite
+PackageUrl: https://github.com/akashmansingh/Oxidite
+License: MIT
+LicenseUrl: https://github.com/akashmansingh/Oxidite/blob/main/LICENSE
+ShortDescription: Always-on Rust terminal gateway with embedded web UI, multi-node session bridging, and mobile UX.
+Tags:
+  - terminal
+  - pty
+  - rust
+  - ssh
+  - tailscale
+  - remote-terminal
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

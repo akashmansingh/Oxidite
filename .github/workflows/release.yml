@@ -3,30 +3,63 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.2.0)"
+        required: true
 
 permissions:
   contents: write
 
 jobs:
-  build-release:
-    name: Build Release (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: linux-x86_64
-            bin: oxidited
-          - os: windows-latest
-            target: windows-x86_64
-            bin: oxidited.exe
-    runs-on: ${{ matrix.os }}
+  build-windows:
+    name: Build Windows Release (Single-file EXE + MSI + WinGet)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Determine Version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.version }}"
+          } else {
+            "${{ github.ref_name }}".TrimStart("v")
+          }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+
+      - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+
+      - name: Install WiX CLI
+        shell: pwsh
+        run: dotnet tool install --global wix
+
+      - name: Build Single-File Binary, MSI & WinGet Manifests
+        shell: pwsh
+        run: ./scripts/build-release.ps1 -Version "${{ steps.ver.outputs.version }}" -BuildMsi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            dist/v${{ steps.ver.outputs.version }}/oxidited-windows-x64.exe
+            dist/v${{ steps.ver.outputs.version }}/oxidite-${{ steps.ver.outputs.version }}-x64.msi
+            dist/v${{ steps.ver.outputs.version }}/SHA256SUMS.txt
+            dist/v${{ steps.ver.outputs.version }}/winget/*.yaml
+
+  build-linux:
+    name: Build Linux Release (linux-x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build web assets
         working-directory: web
@@ -37,35 +70,22 @@ jobs:
       - name: Build oxidited release binary
         run: cargo build --release --locked -p oxidite-server --bin oxidited
 
-      - name: Package release archive (Linux)
-        if: runner.os == 'Linux'
+      - name: Package Linux archive
         run: |
-          mkdir -p dist/oxidite-${{ github.ref_name }}-${{ matrix.target }}/web
-          cp target/release/oxidited dist/oxidite-${{ github.ref_name }}-${{ matrix.target }}/
-          cp -r web/dist dist/oxidite-${{ github.ref_name }}-${{ matrix.target }}/web/
-          cp README.md CHANGELOG.md dist/oxidite-${{ github.ref_name }}-${{ matrix.target }}/
-          tar -C dist -czf oxidite-${{ github.ref_name }}-${{ matrix.target }}.tar.gz oxidite-${{ github.ref_name }}-${{ matrix.target }}
-
-      - name: Package release archive (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $dir = "dist/oxidite-${{ github.ref_name }}-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path "$dir/web" | Out-Null
-          Copy-Item "target/release/oxidited.exe" "$dir/"
-          Copy-Item -Recurse "web/dist" "$dir/web/dist"
-          Copy-Item "README.md", "CHANGELOG.md" "$dir/"
-          Compress-Archive -Path $dir -DestinationPath "oxidite-${{ github.ref_name }}-${{ matrix.target }}.zip"
+          ver="${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}"
+          mkdir -p "dist/oxidite-${ver}-linux-x86_64"
+          cp target/release/oxidited "dist/oxidite-${ver}-linux-x86_64/"
+          cp README.md CHANGELOG.md "dist/oxidite-${ver}-linux-x86_64/"
+          tar -C dist -czf "oxidite-${ver}-linux-x86_64.tar.gz" "oxidite-${ver}-linux-x86_64"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
-          path: |
-            oxidite-*.tar.gz
-            oxidite-*.zip
+          name: linux-release
+          path: oxidite-*.tar.gz
 
   publish:
-    needs: build-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -75,6 +95,4 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            artifacts/*.tar.gz
-            artifacts/*.zip
+          files: artifacts/**/*

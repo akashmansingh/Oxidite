@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+PackageIdentifier: AkashMansingh.Oxidite
+PackageVersion: __VERSION__
+InstallerType: portable
+Commands:
+  - oxidited
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/akashmansingh/Oxidite/releases/download/v__VERSION__/oxidited-windows-x64.exe
+    InstallerSha256: __SHA256__
+ManifestType: installer
+ManifestVersion: 1.10.0
