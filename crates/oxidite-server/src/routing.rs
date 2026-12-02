@@ -38,7 +38,7 @@ pub fn classify_request_path(path: &str) -> RouteClass {
         RouteClass::Api
     } else if matches!(path, "/metrics" | "/health" | "/ready" | "/ws") {
         RouteClass::Metrics
-    } else if path == "/" || path.ends_with(".html") {
+    } else if path == "/" || path == "/console" || path == "/console/" || path.ends_with(".html") {
         RouteClass::Html
     } else if is_fingerprinted_asset(path) {
         RouteClass::FingerprintedAsset

@@ -40,6 +40,8 @@ pub async fn serve_embedded_web(method: Method, uri: Uri, headers: HeaderMap) ->
 
     let requested = if raw_path.is_empty() {
         "index.html"
+    } else if raw_path == "console" || raw_path == "console/" {
+        "console.html"
     } else {
         if sanitize_relative_path(raw_path).is_none() {
             return status_response(StatusCode::BAD_REQUEST);
@@ -183,7 +185,7 @@ fn looks_like_file_asset(path: &str) -> bool {
 fn cache_control_for(path: &str) -> &'static str {
     if path.starts_with("assets/") {
         "public, max-age=31536000, immutable"
-    } else if path == "index.html" || path.ends_with(".webmanifest") {
+    } else if path == "index.html" || path == "console.html" || path.ends_with(".webmanifest") {
         "no-cache"
     } else {
         "public, max-age=3600"
@@ -242,6 +244,7 @@ mod tests {
             "public, max-age=31536000, immutable"
         );
         assert_eq!(cache_control_for("index.html"), "no-cache");
+        assert_eq!(cache_control_for("console.html"), "no-cache");
         assert_eq!(cache_control_for("manifest.webmanifest"), "no-cache");
         assert!(looks_like_file_asset("logos/codex.svg"));
         assert!(!looks_like_file_asset("sessions/abc123"));

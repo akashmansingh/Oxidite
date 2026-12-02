@@ -540,6 +540,46 @@ pub async fn list_cluster_sessions(
     Ok(out)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterNodeInfo {
+    pub node_id: String,
+    pub peer_url: String,
+    pub healthy: bool,
+    pub is_self: bool,
+}
+
+/// Lists known gateway nodes from `cluster_nodes` with liveness status.
+pub async fn list_cluster_nodes(
+    pool: &PgPool,
+    self_node_id: &str,
+) -> Result<Vec<ClusterNodeInfo>, sqlx::Error> {
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            node_id,
+            peer_url,
+            (last_heartbeat_at >= NOW() - ($1 * INTERVAL '1 second')) AS healthy
+        FROM cluster_nodes
+        ORDER BY node_id ASC
+        "#,
+    )
+    .bind(DEFAULT_NODE_STALE_SECS)
+    .fetch_all(pool)
+    .await?;
+
+    let mut nodes = Vec::with_capacity(rows.len());
+    for r in rows {
+        let nid: String = r.try_get("node_id")?;
+        nodes.push(ClusterNodeInfo {
+            is_self: nid == self_node_id,
+            node_id: nid,
+            peer_url: r.try_get("peer_url")?,
+            healthy: r.try_get("healthy")?,
+        });
+    }
+    Ok(nodes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

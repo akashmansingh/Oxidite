@@ -202,6 +202,9 @@ pub fn create_app(state: AppState) -> Router {
         .route("/metrics", get(metrics::prometheus_metrics_handler))
         .route("/api/login", post(login_handler))
         .route("/api/sessions", get(list_sessions))
+        .route("/api/sessions/:id/suspend", post(suspend_session_handler))
+        .route("/api/sessions/:id", delete(kill_session_handler))
+        .route("/api/nodes", get(list_nodes_handler))
         .route("/api/sessions/:id/share", post(create_share_handler))
         .route("/api/shares/:token", delete(revoke_share_handler))
         .route("/api/devices/enroll", post(enroll_device_handler))
@@ -972,6 +975,108 @@ async fn list_sessions(
     }
 
     Ok(Json(list))
+}
+
+async fn authorize_session_rest(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, StatusCode> {
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok());
+    let Some(h) = auth_header else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    let token = h.strip_prefix("Bearer ").unwrap_or(h).trim();
+    if let Ok(principal) = state.devices.authenticate(token).await {
+        Ok(principal.user_id)
+    } else if let Some(uid) = state.auth.validate_token(token) {
+        Ok(uid)
+    } else if token == state.token && !token.is_empty() {
+        Ok("admin".to_string())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+async fn suspend_session_handler(
+    State(state): State<AppState>,
+    Path(session_id_str): Path<String>,
+    headers: HeaderMap,
+) -> StatusCode {
+    let Ok(user_id) = authorize_session_rest(&state, &headers).await else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    let Ok(sid) = session_id_str.parse::<SessionId>() else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if user_id != "admin" && !state.auth.is_session_owner(sid, &user_id) {
+        return StatusCode::FORBIDDEN;
+    }
+    if let Some(handle) = state.manager.get(sid) {
+        let _ = handle.tx.send(ActorCmd::Detach { client_id: None }).await;
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn kill_session_handler(
+    State(state): State<AppState>,
+    Path(session_id_str): Path<String>,
+    headers: HeaderMap,
+) -> StatusCode {
+    let Ok(user_id) = authorize_session_rest(&state, &headers).await else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    let Ok(sid) = session_id_str.parse::<SessionId>() else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if user_id != "admin" && !state.auth.is_session_owner(sid, &user_id) {
+        return StatusCode::FORBIDDEN;
+    }
+    if let Some(handle) = state.manager.get(sid) {
+        let _ = handle.tx.send(ActorCmd::Kill).await;
+        state.manager.remove(sid);
+        let _ = state
+            .directory
+            .release(oxidite_directory::Lease {
+                session: sid,
+                node: state.node_id.clone(),
+                fencing_token: 0,
+                expires_at: std::time::Instant::now(),
+            })
+            .await;
+        if let Some(pg_pool) = state.devices.pg_pool() {
+            let _ =
+                cluster_adoption::mark_session_exited(pg_pool, &sid.to_string(), &state.node_id)
+                    .await;
+        }
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn list_nodes_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<cluster_adoption::ClusterNodeInfo>>, StatusCode> {
+    if authorize_session_rest(&state, &headers).await.is_err() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if let Some(pg_pool) = state.devices.pg_pool() {
+        match cluster_adoption::list_cluster_nodes(pg_pool, &state.node_id).await {
+            Ok(nodes) if !nodes.is_empty() => return Ok(Json(nodes)),
+            _ => {}
+        }
+    }
+    Ok(Json(vec![cluster_adoption::ClusterNodeInfo {
+        node_id: state.node_id.clone(),
+        peer_url: "local".to_string(),
+        healthy: true,
+        is_self: true,
+    }]))
 }
 
 async fn ws_handler(
