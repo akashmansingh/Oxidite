@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2.0.0",
+  "productName": "Oxidite Console",
+  "version": "0.1.0",
+  "identifier": "io.oxidite.console",
+  "build": {
+    "frontendDist": "http://127.0.0.1:3030/console"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "../../web/public/icons/icon-192.png",
+      "../../web/public/favicon.ico"
+    ]
+  }
+}

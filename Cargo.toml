@@ -8,6 +8,7 @@ members = [
     "crates/oxidite-ssh",
     "crates/oxidite-directory",
     "crates/oxidite-server",
+    "crates/oxidite-console",
 ]
 resolver = "2"
 

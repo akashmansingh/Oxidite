@@ -1,0 +1,18 @@
+[package]
+name = "oxidite-console"
+version = "0.1.0"
+edition = "2024"
+description = "Oxidite Console desktop launcher backed by system WebView2 via Tauri v2"
+license = "MIT"
+
+[dependencies]
+oxidite-server = { path = "../oxidite-server" }
+tauri = { version = "2", default-features = false, features = ["wry"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "net", "time", "sync"] }
+anyhow = "1.0"
+serde_json = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[build-dependencies]
+tauri-build = { version = "2", default-features = false, features = [] }
