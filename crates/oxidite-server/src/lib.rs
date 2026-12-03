@@ -16,6 +16,7 @@ pub mod metrics;
 pub mod origin_guard;
 pub mod project_scan;
 pub mod routing;
+pub mod runner;
 pub mod security;
 pub mod settings;
 pub mod share;
