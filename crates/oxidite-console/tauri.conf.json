@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "io.oxidite.console",
   "build": {
-    "frontendDist": "http://127.0.0.1:3030/console"
+    "frontendDist": "../../web/dist"
   },
   "app": {
     "windows": [],

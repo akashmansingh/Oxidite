@@ -73,6 +73,11 @@ impl SecurityConfig {
                 if Self::is_loopback_origin(o) {
                     return true;
                 }
+                if !self.is_non_loopback()
+                    && (o == "http://tauri.localhost" || o == "tauri://localhost")
+                {
+                    return true;
+                }
                 if let Some(h) = host.map(str::trim).filter(|h| !h.is_empty()) {
                     if let Some(origin_authority) = Self::origin_authority(o) {
                         return origin_authority.eq_ignore_ascii_case(h);

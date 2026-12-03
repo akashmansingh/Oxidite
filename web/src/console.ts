@@ -21,6 +21,29 @@ import {
 const CONSOLE_TOKEN_KEY = "oxidite.console_token";
 const CONSOLE_THEME_KEY = "oxidite-console-theme";
 
+interface TauriInternals {
+  invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+}
+
+interface TauriConsoleStatus {
+  running: boolean;
+  managed: boolean;
+  origin: string;
+  token: string | null;
+  auto_start_gateway: boolean;
+  windows_startup_enabled: boolean | null;
+}
+
+const tauriApi: TauriInternals | null =
+  (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ ?? null;
+
+let gatewayOrigin = location.origin.startsWith("http://tauri.") || location.protocol === "tauri:" ? "http://127.0.0.1:3030" : location.origin;
+let desktopStatus: TauriConsoleStatus | null = null;
+
+function gwUrl(path: string): string {
+  return tauriApi ? `${gatewayOrigin}${path}` : path;
+}
+
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", text = ""): HTMLElementTagNameMap[K] => {
@@ -86,6 +109,16 @@ function storeToken(nextToken: string): void {
 }
 
 function openTerminalUrl(href: string): void {
+  if (tauriApi) {
+    const target = new URL(href, gatewayOrigin);
+    if (token) {
+      target.hash = target.hash
+        ? `${target.hash}&tok=${encodeURIComponent(token)}`
+        : `#tok=${encodeURIComponent(token)}`;
+    }
+    void tauriApi.invoke("open_in_browser", { url: target.toString() });
+    return;
+  }
   if (token) sessionStorage.setItem(CONSOLE_TOKEN_KEY, token);
   location.assign(href);
 }
@@ -139,7 +172,7 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (token) headers.set("Authorization", `Bearer ${token}`);
   if (init?.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-  const res = await fetch(path, { ...init, headers, cache: "no-store" });
+  const res = await fetch(gwUrl(path), { ...init, headers, cache: "no-store" });
   if (!res.ok) throw new RestError(res.status, `HTTP ${res.status}`);
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
@@ -162,8 +195,9 @@ function disconnectControlWs(): void {
 function syncControlWs(): void {
   disconnectControlWs();
   if (!masterConnected || !token) return;
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  const parsed = new URL(gatewayOrigin);
+  const proto = parsed.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${parsed.host}/ws`);
   ws.binaryType = "arraybuffer";
   controlWs = ws;
   ws.onopen = () => {
@@ -565,10 +599,10 @@ async function runDiagnostics(): Promise<void> {
   out.className = "out";
   try {
     const t0 = performance.now();
-    const h = await fetch("/health", { cache: "no-store" });
+    const h = await fetch(gwUrl("/health"), { cache: "no-store" });
     const hMs = Math.round(performance.now() - t0);
     const t1 = performance.now();
-    const r = await fetch("/ready", { cache: "no-store" });
+    const r = await fetch(gwUrl("/ready"), { cache: "no-store" });
     const rMs = Math.round(performance.now() - t1);
     const wsNote = controlWs?.readyState === WebSocket.OPEN ? "ws open" : "ws closed";
     out.textContent = `/health ${h.status} (${hMs} ms) · /ready ${r.status} (${rMs} ms) · ${wsNote}`;
@@ -589,7 +623,7 @@ async function refreshAll(): Promise<void> {
   if (activeRefresh) return activeRefresh;
   activeRefresh = (async () => {
     try {
-      const healthRes = await fetch("/health", { cache: "no-store" });
+      const healthRes = await fetch(gwUrl("/health"), { cache: "no-store" });
       gatewayOnline = healthRes.ok;
       if (!healthRes.ok) {
         gatewayError = `Health check HTTP ${healthRes.status}`;
@@ -649,11 +683,121 @@ $<HTMLInputElement>("q").oninput = () => {
   renderDetail();
 };
 
-$<HTMLButtonElement>("master").onclick = () => {
+function renderStartupControls(): void {
+  const wrap = $("startup-wrap");
+  if (!tauriApi || !desktopStatus) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  const status = desktopStatus;
+
+  const autoBtn = el(
+    "button",
+    status.auto_start_gateway ? "btn pri" : "btn",
+    status.auto_start_gateway ? "Auto-start gateway: ON" : "Auto-start gateway: OFF",
+  );
+  autoBtn.type = "button";
+  autoBtn.onclick = async () => {
+    autoBtn.disabled = true;
+    try {
+      desktopStatus = await tauriApi.invoke<TauriConsoleStatus>("set_autostart_gateway", {
+        enabled: !status.auto_start_gateway,
+      });
+      renderStartupControls();
+    } finally {
+      autoBtn.disabled = false;
+    }
+  };
+
+  const buttons: HTMLElement[] = [autoBtn];
+  if (status.windows_startup_enabled !== null) {
+    const winOn = status.windows_startup_enabled;
+    const winBtn = el(
+      "button",
+      winOn ? "btn pri" : "btn",
+      winOn ? "Windows logon startup: ON" : "Windows logon startup: OFF",
+    );
+    winBtn.type = "button";
+    winBtn.onclick = async () => {
+      winBtn.disabled = true;
+      try {
+        desktopStatus = await tauriApi.invoke<TauriConsoleStatus>("set_windows_startup", {
+          enabled: !winOn,
+        });
+        renderStartupControls();
+      } finally {
+        winBtn.disabled = false;
+      }
+    };
+    buttons.push(winBtn);
+  }
+
+  const note = el(
+    "div",
+    "pair",
+    "Console runs as master control. Turn the top-left switch ON to start Oxidite, or open terminals in your browser.",
+  );
+  $("startup-ctl").replaceChildren(...buttons, note);
+}
+
+$<HTMLButtonElement>("master").onclick = async () => {
+  if (tauriApi) {
+    const masterBtn = $<HTMLButtonElement>("master");
+    masterBtn.disabled = true;
+    try {
+      if (!masterConnected) {
+        const st = await tauriApi.invoke<TauriConsoleStatus>("start_gateway");
+        desktopStatus = st;
+        gatewayOrigin = st.origin;
+        if (st.token) storeToken(st.token);
+        masterConnected = st.running;
+        syncControlWs();
+        await refreshAll();
+      } else {
+        disconnectControlWs();
+        const st = await tauriApi.invoke<TauriConsoleStatus>("stop_gateway");
+        desktopStatus = st;
+        masterConnected = st.running;
+        if (!masterConnected) {
+          gatewayOnline = false;
+          devices = [];
+          sessions = [];
+          nodes = [];
+        }
+        renderHeader();
+        renderList();
+        renderDetail();
+      }
+    } finally {
+      masterBtn.disabled = false;
+      renderStartupControls();
+    }
+    return;
+  }
+
   masterConnected = !masterConnected;
   if (masterConnected) {
     syncControlWs();
-    void refreshAll();
+    async function initConsole(): Promise<void> {
+  if (tauriApi) {
+    const st = await tauriApi.invoke<TauriConsoleStatus>("get_console_status");
+    desktopStatus = st;
+    gatewayOrigin = st.origin;
+    if (st.token) storeToken(st.token);
+    masterConnected = st.running;
+    renderStartupControls();
+    if (!masterConnected) {
+      renderHeader();
+      renderList();
+      renderDetail();
+      return;
+    }
+  }
+  await refreshAll();
+}
+
+void initConsole();
   } else {
     disconnectControlWs();
     renderHeader();
@@ -700,10 +844,46 @@ $<HTMLFormElement>("tokbar").onsubmit = async (ev) => {
   await refreshAll();
 };
 
-void refreshAll();
+async function initConsole(): Promise<void> {
+  if (tauriApi) {
+    const st = await tauriApi.invoke<TauriConsoleStatus>("get_console_status");
+    desktopStatus = st;
+    gatewayOrigin = st.origin;
+    if (st.token) storeToken(st.token);
+    masterConnected = st.running;
+    renderStartupControls();
+    if (!masterConnected) {
+      renderHeader();
+      renderList();
+      renderDetail();
+      return;
+    }
+  }
+  await refreshAll();
+}
+
+void initConsole();
 pollTimer = window.setInterval(() => {
   if (masterConnected && !authRequired && document.visibilityState === "visible") {
-    void refreshAll();
+    async function initConsole(): Promise<void> {
+  if (tauriApi) {
+    const st = await tauriApi.invoke<TauriConsoleStatus>("get_console_status");
+    desktopStatus = st;
+    gatewayOrigin = st.origin;
+    if (st.token) storeToken(st.token);
+    masterConnected = st.running;
+    renderStartupControls();
+    if (!masterConnected) {
+      renderHeader();
+      renderList();
+      renderDetail();
+      return;
+    }
+  }
+  await refreshAll();
+}
+
+void initConsole();
   }
 }, 4000);
 

@@ -2254,7 +2254,11 @@ async function initAuth(): Promise<void> {
     openGate("Pairing link detected. Give this device a name and optional PIN.", pairGrant);
     return;
   }
-  if (pendingSessionId || pendingSettingsOpen) {
+  const hashTok = new URLSearchParams(location.hash.startsWith("#") ? location.hash.slice(1) : location.hash).get("tok")?.trim();
+  if (hashTok) {
+    sessionStorage.setItem(CONSOLE_TOKEN_KEY, hashTok);
+  }
+  if (pendingSessionId || pendingSettingsOpen || hashTok) {
     history.replaceState(null, "", location.pathname + location.search);
   }
   const consoleTok = sessionStorage.getItem(CONSOLE_TOKEN_KEY);
