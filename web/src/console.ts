@@ -4,6 +4,7 @@ import {
   buildTerminalSessionHref,
   classifySessionState,
   formatEpochSecs,
+  formatRelativeEpochSecs,
   formatSessionDisplayName,
   parseConsoleTokenFromHash,
   pickQuickSession,
@@ -220,10 +221,10 @@ function renderHeader(): void {
   const quick = pickQuickSession(sessions);
   if (quick) {
     $("quick-title").textContent = formatSessionDisplayName(quick);
-    $("quick-sub").textContent = classifySessionState(quick.state).label;
+    $("quick-sub").textContent = "Active session";
   } else {
-    $("quick-title").textContent = "Local Terminal";
-    $("quick-sub").textContent = sessions.length > 0 ? "Open workspace" : "Start a new shell";
+    $("quick-title").textContent = "Local Shell";
+    $("quick-sub").textContent = sessions.length > 0 ? "Active session" : "Start a new shell";
   }
 }
 
@@ -379,24 +380,24 @@ function renderDeviceDetail(d: DeviceInfo): void {
 
   $("d-title").textContent = d.label || d.device_id;
   $("d-dot").className = dotClass(d.revoked ? "bad" : "ok");
-  $("d-state").textContent = d.revoked ? "Revoked" : "Paired";
+  $("d-state").textContent = d.revoked ? "Revoked" : "Connected";
 
+  const seenRow = makeCopyRow(formatRelativeEpochSecs(d.last_seen_at_secs), "Last seen");
+  seenRow.title = formatEpochSecs(d.last_seen_at_secs);
   $("d-info").replaceChildren(
     makeCopyRow(location.origin, "Gateway URL"),
+    makeCopyRow(selfNodeName(), "Node ID (owner_node_id)"),
     makeCopyRow(d.device_id, "Device ID"),
-    makeCopyRow(d.user_id, "Owner"),
-    makeCopyRow(formatEpochSecs(d.created_at_secs), "Paired at"),
-    makeCopyRow(formatEpochSecs(d.last_seen_at_secs), "Last seen"),
+    seenRow,
   );
 
   $("d-ctl-lbl").textContent = "Device controls";
   const ctl = $("d-ctl");
-  const pairOut = el("div", "pair");
-  pairOut.hidden = true;
+  const pairOut = el("div", "pair", "Links are single-use and expire after the first connection.");
 
   const copyLinkBtn = el("button", "btn", "Copy pairing link");
   copyLinkBtn.type = "button";
-  copyLinkBtn.hidden = true;
+  copyLinkBtn.disabled = true;
   let lastShareUrl = "";
   copyLinkBtn.onclick = () => {
     if (lastShareUrl) void navigator.clipboard?.writeText(lastShareUrl);
@@ -413,12 +414,10 @@ function renderDeviceDetail(d: DeviceInfo): void {
       );
       lastShareUrl = granted.share_url || `${location.origin}/#pair=${encodeURIComponent(granted.grant)}`;
       pairOut.textContent = `${lastShareUrl} (expires in ${Math.max(1, Math.round(granted.expires_in_secs / 60))}m)`;
-      pairOut.hidden = false;
-      copyLinkBtn.hidden = false;
+      copyLinkBtn.disabled = false;
     } catch (err) {
       pairOut.textContent = err instanceof Error ? err.message : "Could not generate pairing link.";
-      pairOut.hidden = false;
-      copyLinkBtn.hidden = true;
+      copyLinkBtn.disabled = true;
     } finally {
       genBtn.disabled = false;
     }
@@ -443,7 +442,7 @@ function renderDeviceDetail(d: DeviceInfo): void {
 function renderSessionDetail(s: SessionInfo): void {
   const pres = classifySessionState(s.state);
   const openBtn = $<HTMLButtonElement>("d-open");
-  openBtn.textContent = "↗ Connect";
+  openBtn.textContent = "↗ Open Terminal";
   openBtn.onclick = () => openTerminalUrl(buildTerminalSessionHref(s.id));
 
   $("d-title").textContent = formatSessionDisplayName(s);
@@ -451,15 +450,17 @@ function renderSessionDetail(s: SessionInfo): void {
   $("d-state").textContent = pres.label;
 
   const ownerLabel = s.owner_node_id || selfNodeName();
-  const nodeCaption = s.node_status ? `Owner Node (${s.node_status})` : s.is_local ? "Owner Node (local)" : "Owner Node";
+  const nodeCaption = s.node_status ? `Node ID (${s.node_status})` : "Node ID (owner_node_id)";
   const rows: HTMLElement[] = [
-    makeCopyRow(s.id, "Session ID"),
-    makeCopyRow(`${location.origin}${buildTerminalSessionHref(s.id)}`, "Session URL"),
+    makeCopyRow(location.origin, "Gateway URL"),
     makeCopyRow(ownerLabel, nodeCaption),
-    makeCopyRow(s.cwd || s.workspace || "—", "Working directory"),
+    makeCopyRow(s.id, "Session ID"),
   ];
   if (s.agent_label || s.active_agent) {
     rows.push(makeCopyRow(s.agent_label || s.active_agent || "", "Active agent"));
+  }
+  if (s.cwd || s.workspace) {
+    rows.push(makeCopyRow(s.cwd || s.workspace || "", "Working directory"));
   }
   $("d-info").replaceChildren(...rows);
 
@@ -570,10 +571,10 @@ async function runDiagnostics(): Promise<void> {
     const r = await fetch("/ready", { cache: "no-store" });
     const rMs = Math.round(performance.now() - t1);
     const wsNote = controlWs?.readyState === WebSocket.OPEN ? "ws open" : "ws closed";
-    out.textContent = `/health ${h.status} (${hMs} ms) • /ready ${r.status} (${rMs} ms) • ${wsNote}`;
+    out.textContent = `/health ${h.status} (${hMs} ms) · /ready ${r.status} (${rMs} ms) · ${wsNote}`;
     out.className = h.ok && r.ok ? "out good" : "out err";
   } catch {
-    out.textContent = "Gateway health check failed.";
+    out.textContent = "Unreachable · check that the gateway is running";
     out.className = "out err";
   }
 }

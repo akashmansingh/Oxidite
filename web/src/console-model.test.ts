@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   buildTerminalSessionHref,
   classifySessionState,
+  formatRelativeEpochSecs,
   formatSessionDisplayName,
   parseConsoleTokenFromHash,
   pickQuickSession,
@@ -66,5 +67,14 @@ describe("console-model", () => {
     expect(pickQuickSession([exited])).toBeNull();
     expect(buildTerminalSessionHref(running.id)).toBe("/#session=33333333-3333-3333-3333-333333333333");
     expect(buildTerminalSessionHref(null)).toBe("/");
+  });
+
+  test("formats relative last-seen timestamps", () => {
+    const now = 1_700_000_000_000;
+    expect(formatRelativeEpochSecs(null, now)).toBe("Never");
+    expect(formatRelativeEpochSecs(1_700_000_000 - 20, now)).toBe("Just now");
+    expect(formatRelativeEpochSecs(1_700_000_000 - 120, now)).toBe("2 min ago");
+    expect(formatRelativeEpochSecs(1_700_000_000 - 7200, now)).toBe("2 hr ago");
+    expect(formatRelativeEpochSecs(1_700_000_000 - 172_800, now)).toBe("2 d ago");
   });
 });

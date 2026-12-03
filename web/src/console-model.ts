@@ -134,6 +134,21 @@ export function formatEpochSecs(epochSecs: number | null): string {
   return new Date(epochSecs * 1000).toLocaleString();
 }
 
+/** Formats an epoch timestamp in seconds into a concise relative age string. */
+export function formatRelativeEpochSecs(epochSecs: number | null, nowMs = Date.now()): string {
+  if (epochSecs === null || !Number.isFinite(epochSecs) || epochSecs <= 0) {
+    return "Never";
+  }
+  const diffSecs = Math.max(0, Math.floor(nowMs / 1000 - epochSecs));
+  if (diffSecs < 60) return "Just now";
+  const mins = Math.floor(diffSecs / 60);
+  if (mins < 60) return `${mins} min ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs} hr ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days} d ago`;
+}
+
 export function buildTerminalSessionHref(sessionId: string | null): string {
   return sessionId ? `/#session=${encodeURIComponent(sessionId)}` : "/";
 }

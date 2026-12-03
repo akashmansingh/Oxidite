@@ -23,8 +23,8 @@
   <div class="body">
     <aside class="side">
       <div class="quick">
-        <i class="glyph" aria-hidden="true">OX</i>
-        <div><b id="quick-title">Local Terminal</b><span id="quick-sub">Gateway shell</span></div>
+        <i class="glyph" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M3.5 4.5 7.5 8l-4 3.5M8.5 11.5h4"/></svg></i>
+        <div><b id="quick-title">Local Shell</b><span id="quick-sub">Active session</span></div>
         <button class="go" id="open-term" type="button" title="Open Terminal" aria-label="Open Terminal"><svg viewBox="0 0 16 16"><path d="M4.5 3.2v9.6L12.7 8z"/></svg></button>
       </div>
       <nav class="nav" aria-label="Console sections">
@@ -45,14 +45,14 @@
         <button class="btn pri" type="submit">Connect</button>
       </form>
       <div id="detail" hidden>
-        <div class="head"><h2 id="d-title"></h2><button class="btn pri" id="d-open" type="button" title="Open in terminal">↗ Open Terminal</button></div>
+        <div class="head"><h2 id="d-title"></h2><button class="btn" id="d-open" type="button" title="Open in terminal">↗ Open Terminal</button></div>
         <div class="status"><i class="dot" id="d-dot"></i><span id="d-state"></span></div>
-        <h3>Connection details</h3><div class="card" id="d-info"></div>
+        <h3>Connection</h3><div class="card" id="d-info"></div>
         <h3 id="d-ctl-lbl">Controls</h3><div class="card ctl" id="d-ctl"></div>
-        <h3>Diagnostics &amp; ping</h3>
+        <h3>Latency</h3>
         <div class="card pingrow">
-          <button class="btn" id="ping-btn" type="button">Ping gateway</button>
-          <span class="out" id="ping-out" role="status">Click to check /health and /ready RTT</span>
+          <button class="btn pri" id="ping-btn" type="button">Ping</button>
+          <span class="out" id="ping-out" role="status">Ready to measure</span>
         </div>
       </div>
       <div class="empty" id="empty">Loading gateway state…</div>
