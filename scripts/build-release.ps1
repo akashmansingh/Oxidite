@@ -11,7 +11,11 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^\d+\.\d+\.\d+$')]
     [string]$Version,
-    [switch]$BuildMsi
+    [switch]$BuildMsi,
+    [string]$CertThumbprint = $env:OXIDITE_SIGN_THUMBPRINT,
+    [string]$PfxPath = $env:OXIDITE_SIGN_PFX_PATH,
+    [string]$PfxPassword = $env:OXIDITE_SIGN_PFX_PASSWORD,
+    [string]$TimestampUrl = "http://timestamp.digicert.com"
 )
 
 $ErrorActionPreference = "Stop"
@@ -63,6 +67,40 @@ $ConsoleBuilt = Join-Path $RepoRoot "target\release\oxidite-console.exe"
 $WebView2LoaderBuilt = Join-Path $RepoRoot "target\release\WebView2Loader.dll"
 if (-not (Test-Path $GatewayBuilt)) { throw "Missing built binary: $GatewayBuilt" }
 if (-not (Test-Path $ConsoleBuilt)) { throw "Missing built binary: $ConsoleBuilt" }
+
+function Invoke-AuthenticodeSign {
+    param([string]$FilePath)
+    if ([string]::IsNullOrWhiteSpace($CertThumbprint) -and [string]::IsNullOrWhiteSpace($PfxPath)) {
+        return
+    }
+    $signTool = (Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+    if (-not $signTool) {
+        $sdkTool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+        $signTool = $sdkTool
+    }
+    if (-not $signTool) {
+        throw "Code signing requested but signtool.exe was not found. Install the Windows 10/11 SDK."
+    }
+    $argsList = @("sign", "/fd", "SHA256", "/tr", $TimestampUrl, "/td", "SHA256")
+    if (-not [string]::IsNullOrWhiteSpace($PfxPath)) {
+        $argsList += @("/f", $PfxPath)
+        if (-not [string]::IsNullOrWhiteSpace($PfxPassword)) {
+            $argsList += @("/p", $PfxPassword)
+        }
+    } else {
+        $argsList += @("/sha1", $CertThumbprint.Trim())
+    }
+    $argsList += $FilePath
+    & $signTool @argsList
+    if ($LASTEXITCODE -ne 0) { throw "signtool failed for $FilePath (exit $LASTEXITCODE)" }
+    $sig = Get-AuthenticodeSignature -FilePath $FilePath
+    Write-Host "    Signed $(Split-Path -Leaf $FilePath): $($sig.Status)" -ForegroundColor Cyan
+}
+
+if (Test-Path $WebView2LoaderBuilt) { Invoke-AuthenticodeSign -FilePath $WebView2LoaderBuilt }
+Invoke-AuthenticodeSign -FilePath $GatewayBuilt
+Invoke-AuthenticodeSign -FilePath $ConsoleBuilt
 
 # 3. Copy standalone .exe release artifacts, compute SHA-256, and stamp WinGet 1.10.0 manifests
 Write-Host "[3/4] Packaging standalone executables, checksums, and WinGet manifests..." -ForegroundColor Cyan
@@ -118,12 +156,17 @@ if ($BuildMsi) {
     & wix @WixArgs
     if ($LASTEXITCODE -ne 0) { throw "WiX MSI build failed" }
 
+    Invoke-AuthenticodeSign -FilePath $MsiOut
     $msiSha = (Get-FileHash -Path $MsiOut -Algorithm SHA256).Hash
     $msiName = Split-Path -Leaf $MsiOut
     Add-Content -Path $ChecksumFile -Value "$msiSha  $msiName" -Encoding UTF8
     Write-Host "    $msiName — $msiSha" -ForegroundColor Green
 } else {
     Write-Host "[4/4] Skipping MSI build (pass -BuildMsi to include WiX MSI)." -ForegroundColor DarkGray
+}
+
+if ([string]::IsNullOrWhiteSpace($CertThumbprint) -and [string]::IsNullOrWhiteSpace($PfxPath)) {
+    Write-Warning "Artifacts are unsigned (no -CertThumbprint / -PfxPath provided). If downloaded over a network, run 'Unblock-File' on the .msi/.exe or sign with an Authenticode cert for SmartScreen."
 }
 
 Write-Host "`nRelease bundle ready in $DistDir" -ForegroundColor Green
