@@ -1,68 +1,168 @@
 <!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Oxidite Console</title>
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <link rel="stylesheet" href="/src/console.css">
-</head>
-<body>
-<div class="app">
-  <header class="top">
-    <button class="tgl" id="master" role="switch" aria-checked="true" aria-label="Gateway connection toggle"></button>
-    <div class="net"><b id="gw-name">oxidite-gateway</b><span id="gw-state">Connecting…</span></div>
-    <span class="grow"></span>
-    <div class="tools">
-      <button class="tool" id="copy-gw" type="button" title="Copy gateway URL" aria-label="Copy gateway URL"><svg viewBox="0 0 20 20"><rect x="7" y="7" width="9" height="9" rx="1.5"/><path d="M5 13H4.5A1.5 1.5 0 0 1 3 11.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5V5"/></svg></button>
-      <button class="tool" id="diag" type="button" title="Run diagnostics" aria-label="Run diagnostics"><svg viewBox="0 0 20 20"><circle cx="10" cy="11" r="4"/><path d="M10 7V4.5M7 5l1.5 2M13 5l-1.5 2M4 11h2M14 11h2M5 15l1.5-2M15 15l-1.5-2"/></svg></button>
-      <button class="tool" id="settings" type="button" title="Terminal settings" aria-label="Terminal settings"><svg viewBox="0 0 20 20"><path d="M3 6h6m4 0h4M3 10h2m4 0h8M3 14h8m4 0h2"/><circle cx="11" cy="6" r="1.7"/><circle cx="7" cy="10" r="1.7"/><circle cx="13" cy="14" r="1.7"/></svg></button>
-      <button class="tool" id="theme" type="button" title="Toggle light or dark theme" aria-label="Toggle light or dark theme"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="4"/><path d="M10 2v2m0 12v2M2 10h2m12 0h2M4.3 4.3l1.4 1.4m8.6 8.6 1.4 1.4m0-11.4-1.4 1.4m-8.6 8.6-1.4 1.4"/></svg></button>
-    </div>
-  </header>
-  <div class="body">
-    <aside class="side">
-      <div class="quick">
-        <i class="glyph" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M3.5 4.5 7.5 8l-4 3.5M8.5 11.5h4"/></svg></i>
-        <div><b id="quick-title">Local Shell</b><span id="quick-sub">Active session</span></div>
-        <button class="go" id="open-term" type="button" title="Open Terminal" aria-label="Open Terminal"><svg viewBox="0 0 16 16"><path d="M4.5 3.2v9.6L12.7 8z"/></svg></button>
-      </div>
-      <nav class="nav" aria-label="Console sections">
-        <button type="button" data-tab="devices" aria-current="page"><svg viewBox="0 0 20 20"><rect x="3" y="4" width="14" height="10" rx="1.5"/><path d="M7 17h6m-3-3v3"/></svg>Devices</button>
-        <button type="button" data-tab="sessions"><svg viewBox="0 0 20 20"><rect x="3" y="4" width="14" height="12" rx="1.5"/><path d="M6.5 8.5 9 10.5 6.5 12.5M10.5 12.5h3"/></svg>Sessions</button>
-        <button type="button" data-tab="nodes"><svg viewBox="0 0 20 20"><circle cx="10" cy="5" r="2"/><circle cx="5" cy="15" r="2"/><circle cx="15" cy="15" r="2"/><path d="M8.8 6.8 6.2 13.2M11.2 6.8l2.6 6.4M7 15h6"/></svg>Cluster Nodes</button>
-      </nav>
-    </aside>
-    <section class="col list" aria-label="Items list">
-      <h1 id="list-title">Devices</h1>
-      <label class="search"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="M13 13l4 4"/></svg><input id="q" type="search" placeholder="Search..." aria-label="Search"></label>
-      <div class="scroll" id="rows"></div>
-    </section>
-    <main class="col detail">
-      <form class="tokbar" id="tokbar" hidden>
-        <span class="tok-msg">Gateway token required to manage devices and sessions:</span>
-        <input id="tok-input" type="password" placeholder="Paste startup or device token (od1…)" autocomplete="off">
-        <button class="btn pri" type="submit">Connect</button>
-      </form>
-      <div id="detail" hidden>
-        <div class="head"><h2 id="d-title"></h2><button class="btn" id="d-open" type="button" title="Open in terminal">↗ Open Terminal</button></div>
-        <div class="status"><i class="dot" id="d-dot"></i><span id="d-state"></span></div>
-        <h3>Connection</h3><div class="card" id="d-info"></div>
-        <h3 id="d-ctl-lbl">Controls</h3><div class="card ctl" id="d-ctl"></div>
-        <h3>Latency</h3>
-        <div class="card pingrow">
-          <button class="btn pri" id="ping-btn" type="button">Ping</button>
-          <span class="out" id="ping-out" role="status">Ready to measure</span>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Oxidite Console</title>
+    <link rel="stylesheet" href="/src/console.css" />
+  </head>
+  <body>
+    <div id="app" class="console-app">
+      <!-- Top Header Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button
+            id="gw-power"
+            class="power-switch"
+            type="button"
+            role="switch"
+            aria-checked="false"
+            aria-label="Toggle Oxidite gateway"
+            title="Start or stop oxidited gateway"
+          >
+            <span class="power-thumb"></span>
+          </button>
+          <div class="gateway-ident">
+            <div id="gw-title" class="gateway-title">oxidite-gateway</div>
+            <div id="gw-status" class="gateway-status is-disconnected">Disconnected</div>
+          </div>
         </div>
+
+        <div class="topbar-actions">
+          <button
+            id="copy-gw"
+            class="icon-btn"
+            type="button"
+            title="Copy remote gateway URL"
+            aria-label="Copy remote gateway URL"
+          ></button>
+          <span id="copy-feedback" class="copy-feedback" role="status" aria-live="polite"></span>
+          <button
+            id="diag"
+            class="icon-btn"
+            type="button"
+            title="Run diagnostics and troubleshooter"
+            aria-label="Run diagnostics and troubleshooter"
+          ></button>
+          <button
+            id="theme"
+            class="icon-btn"
+            type="button"
+            title="Switch theme"
+            aria-label="Switch theme"
+          ></button>
+        </div>
+      </header>
+
+      <!-- Main 3-Pane Body -->
+      <div class="workspace">
+        <!-- Left Navigation Sidebar -->
+        <aside class="sidebar">
+          <div id="quick-launch" class="quick-launch-card" role="button" tabindex="0">
+            <div class="ql-icon" id="ql-icon" aria-hidden="true"></div>
+            <div class="ql-text">
+              <div class="ql-title">Launch Remote Instance</div>
+              <div class="ql-sub">Open in browser</div>
+            </div>
+            <button
+              id="ql-play"
+              class="ql-play-btn"
+              type="button"
+              title="Open remote instance in browser"
+              aria-label="Open remote instance in browser"
+            ></button>
+          </div>
+
+          <nav class="nav-list" aria-label="Console sections">
+            <button id="nav-devices" class="nav-item" type="button" data-tab="devices">
+              <span class="nav-icon" id="nav-icon-devices" aria-hidden="true"></span>
+              <span class="nav-label">Devices</span>
+              <span class="nav-count" id="nav-count-devices"></span>
+            </button>
+            <button id="nav-sessions" class="nav-item is-active" type="button" data-tab="sessions">
+              <span class="nav-icon" id="nav-icon-sessions" aria-hidden="true"></span>
+              <span class="nav-label">Sessions</span>
+              <span class="nav-count" id="nav-count-sessions"></span>
+            </button>
+            <button id="nav-nodes" class="nav-item" type="button" data-tab="nodes">
+              <span class="nav-icon" id="nav-icon-nodes" aria-hidden="true"></span>
+              <span class="nav-label">Cluster Nodes</span>
+              <span class="nav-count" id="nav-count-nodes"></span>
+            </button>
+            <button id="nav-diagnostics" class="nav-item" type="button" data-tab="diagnostics">
+              <span class="nav-icon" id="nav-icon-diagnostics" aria-hidden="true"></span>
+              <span class="nav-label">Troubleshooter</span>
+              <span class="nav-count" id="nav-count-diagnostics"></span>
+            </button>
+          </nav>
+
+          <div class="sidebar-footer">
+            <div class="startup-card">
+              <div class="startup-row">
+                <div class="startup-meta">
+                  <div class="startup-label">Windows logon startup</div>
+                  <div id="startup-state-text" class="startup-sub">Checking...</div>
+                </div>
+                <button
+                  id="startup-toggle"
+                  class="startup-pill"
+                  type="button"
+                  aria-pressed="false"
+                  disabled
+                >
+                  OFF
+                </button>
+              </div>
+              <div id="startup-error" class="startup-error" hidden></div>
+              <button id="startup-register" class="btn-subtle btn-xs" type="button" hidden>
+                Register OxiditeGateway Task
+              </button>
+            </div>
+
+            <button id="btn-prereqs" class="btn-subtle btn-full" type="button">
+              Setup Prerequisites
+            </button>
+          </div>
+        </aside>
+
+        <!-- Middle Master List Column -->
+        <section class="list-pane" aria-label="Resource list">
+          <div class="list-header">
+            <h1 id="list-title" class="list-title">Sessions</h1>
+            <button id="list-refresh" class="icon-btn-sm" type="button" title="Refresh" aria-label="Refresh"></button>
+          </div>
+          <div class="search-wrap">
+            <span class="search-icon" id="search-icon" aria-hidden="true"></span>
+            <input
+              id="search-input"
+              class="search-input"
+              type="search"
+              placeholder="Search..."
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+          <div id="item-list" class="item-list" role="listbox" aria-label="Items"></div>
+        </section>
+
+        <!-- Right Detail & Troubleshooter Pane -->
+        <main id="detail-pane" class="detail-pane" aria-live="polite"></main>
       </div>
-      <div class="empty" id="empty">Loading gateway state…</div>
-      <div id="startup-wrap" hidden>
-        <h3>Startup &amp; background</h3>
-        <div class="card ctl" id="startup-ctl"></div>
+    </div>
+
+    <!-- Prerequisites Confirmation Modal (Hidden by default, populated via pure DOM APIs) -->
+    <div id="prereq-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="prereq-modal-title" hidden>
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="prereq-modal-title" class="modal-title">Setup Prerequisites</h2>
+          <button id="prereq-close" class="icon-btn-sm" type="button" aria-label="Close modal"></button>
+        </div>
+        <div id="prereq-body" class="modal-body"></div>
+        <div id="prereq-footer" class="modal-footer"></div>
       </div>
-    </main>
-  </div>
-</div>
-<script type="module" src="/src/console.ts"></script>
-</body>
+    </div>
+
+    <script type="module" src="/src/console.ts"></script>
+  </body>
 </html>

@@ -1,893 +1,1656 @@
-import "./console.css";
-import { PROTOCOL_VERSION, pack, parse } from "./protocol";
 import {
-  buildTerminalSessionHref,
-  classifySessionState,
-  formatEpochSecs,
-  formatRelativeEpochSecs,
-  formatSessionDisplayName,
-  parseConsoleTokenFromHash,
-  pickQuickSession,
-  resolveConsoleTheme,
-  toggleConsoleTheme,
-  type ClusterNodeInfo,
+  buildBrowserLaunchUrl,
+  createInitialState,
+  filterDevices,
+  filterNodes,
+  filterSessions,
+  formatRelativeTime,
+  getDeviceDisplayName,
+  getSessionDisplayName,
+  httpToWsUrl,
+  isSessionRunning,
+  nextTheme,
+  normalizeDevicesPayload,
+  normalizeSessionsPayload,
+  resolveGatewayTitle,
+  resolvePreferredCopyUrl,
+  sanitizeGatewayUrl,
+  saveTheme,
+  type CheckSeverity,
+  type ConsoleConfigInfo,
   type ConsoleTab,
-  type ConsoleTheme,
-  type DeviceInfo,
-  type DotStatus,
-  type SessionInfo,
+  type DeviceGrantResponse,
+  type DeviceRecord,
+  type DiagnosticCheck,
+  type DiagnosticsReport,
+  type FixActionResult,
+  type NodeRecord,
+  type PrerequisitesReport,
+  type SessionRecord,
+  type StartupTaskState,
 } from "./console-model";
+import { pack, parse, PROTOCOL_VERSION } from "./protocol";
 
-const CONSOLE_TOKEN_KEY = "oxidite.console_token";
-const CONSOLE_THEME_KEY = "oxidite-console-theme";
-
+// ---------------------------------------------------------------------------
+// Tauri v2 IPC Bridge (works with withGlobalTauri: true and in plain browser)
+// ---------------------------------------------------------------------------
 interface TauriInternals {
-  invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
 }
 
-interface TauriConsoleStatus {
-  running: boolean;
-  managed: boolean;
-  origin: string;
-  token: string | null;
-  auto_start_gateway: boolean;
-  windows_startup_enabled: boolean | null;
+interface TauriGlobal {
+  core?: {
+    invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  };
 }
 
-const tauriApi: TauriInternals | null =
-  (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ ?? null;
-
-let gatewayOrigin = location.origin.startsWith("http://tauri.") || location.protocol === "tauri:" ? "http://127.0.0.1:3030" : location.origin;
-let desktopStatus: TauriConsoleStatus | null = null;
-
-function gwUrl(path: string): string {
-  return tauriApi ? `${gatewayOrigin}${path}` : path;
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: TauriInternals;
+    __TAURI__?: TauriGlobal;
+  }
 }
 
-const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
+function hasTauriIpc(): boolean {
+  return Boolean(window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke);
+}
 
-const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", text = ""): HTMLElementTagNameMap[K] => {
-  const node = document.createElement(tag);
-  if (cls) node.className = cls;
-  if (text) node.textContent = text;
-  return node;
+async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const fn = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
+  if (!fn) {
+    throw new Error(`Tauri IPC unavailable for command '${cmd}'`);
+  }
+  return fn<T>(cmd, args);
+}
+
+// ---------------------------------------------------------------------------
+// Pure DOM SVG Icon Factory (createElementNS only)
+// ---------------------------------------------------------------------------
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+type SvgSpec =
+  | { tag: "path"; d: string; fill?: string }
+  | { tag: "rect"; x: string; y: string; width: string; height: string; rx?: string }
+  | { tag: "circle"; cx: string; cy: string; r: string; fill?: string }
+  | { tag: "line"; x1: string; y1: string; x2: string; y2: string }
+  | { tag: "polyline"; points: string }
+  | { tag: "polygon"; points: string; fill?: string };
+
+function makeSvg(size: number, shapes: readonly SvgSpec[]): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+
+  for (const s of shapes) {
+    const el = document.createElementNS(SVG_NS, s.tag);
+    if (s.tag === "path") {
+      el.setAttribute("d", s.d);
+      if (s.fill) el.setAttribute("fill", s.fill);
+    } else if (s.tag === "rect") {
+      el.setAttribute("x", s.x);
+      el.setAttribute("y", s.y);
+      el.setAttribute("width", s.width);
+      el.setAttribute("height", s.height);
+      if (s.rx) el.setAttribute("rx", s.rx);
+    } else if (s.tag === "circle") {
+      el.setAttribute("cx", s.cx);
+      el.setAttribute("cy", s.cy);
+      el.setAttribute("r", s.r);
+      if (s.fill) el.setAttribute("fill", s.fill);
+    } else if (s.tag === "line") {
+      el.setAttribute("x1", s.x1);
+      el.setAttribute("y1", s.y1);
+      el.setAttribute("x2", s.x2);
+      el.setAttribute("y2", s.y2);
+    } else if (s.tag === "polyline") {
+      el.setAttribute("points", s.points);
+    } else if (s.tag === "polygon") {
+      el.setAttribute("points", s.points);
+      if (s.fill) el.setAttribute("fill", s.fill);
+    }
+    svg.append(el);
+  }
+  return svg;
+}
+
+const ICONS = {
+  copy: () =>
+    makeSvg(16, [
+      { tag: "rect", x: "9", y: "9", width: "13", height: "13", rx: "2" },
+      { tag: "path", d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" },
+    ]),
+  pulse: () =>
+    makeSvg(16, [{ tag: "polyline", points: "22 12 18 12 15 21 9 3 6 12 2 12" }]),
+  sun: () =>
+    makeSvg(16, [
+      { tag: "circle", cx: "12", cy: "12", r: "4" },
+      { tag: "line", x1: "12", y1: "2", x2: "12", y2: "4" },
+      { tag: "line", x1: "12", y1: "20", x2: "12", y2: "22" },
+      { tag: "line", x1: "4.93", y1: "4.93", x2: "6.34", y2: "6.34" },
+      { tag: "line", x1: "17.66", y1: "17.66", x2: "19.07", y2: "19.07" },
+      { tag: "line", x1: "2", y1: "12", x2: "4", y2: "12" },
+      { tag: "line", x1: "20", y1: "12", x2: "22", y2: "12" },
+      { tag: "line", x1: "6.34", y1: "17.66", x2: "4.93", y2: "19.07" },
+      { tag: "line", x1: "19.07", y1: "4.93", x2: "17.66", y2: "6.34" },
+    ]),
+  moon: () =>
+    makeSvg(16, [{ tag: "path", d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" }]),
+  terminal: () =>
+    makeSvg(16, [
+      { tag: "polyline", points: "4 17 10 11 4 5" },
+      { tag: "line", x1: "12", y1: "19", x2: "20", y2: "19" },
+    ]),
+  globe: () =>
+    makeSvg(15, [
+      { tag: "circle", cx: "12", cy: "12", r: "10" },
+      { tag: "line", x1: "2", y1: "12", x2: "22", y2: "12" },
+      { tag: "path", d: "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" },
+    ]),
+  play: () =>
+    makeSvg(12, [{ tag: "polygon", points: "6 4 20 12 6 20 6 4", fill: "currentColor" }]),
+  devices: () =>
+    makeSvg(16, [
+      { tag: "rect", x: "2", y: "4", width: "14", height: "11", rx: "2" },
+      { tag: "line", x1: "6", y1: "19", x2: "12", y2: "19" },
+      { tag: "rect", x: "16", y: "9", width: "6", height: "11", rx: "1.5" },
+    ]),
+  nodes: () =>
+    makeSvg(16, [
+      { tag: "circle", cx: "12", cy: "5", r: "2.5" },
+      { tag: "circle", cx: "5", cy: "19", r: "2.5" },
+      { tag: "circle", cx: "19", cy: "19", r: "2.5" },
+      { tag: "line", x1: "10.8", y1: "7.2", x2: "6.2", y2: "16.8" },
+      { tag: "line", x1: "13.2", y1: "7.2", x2: "17.8", y2: "16.8" },
+      { tag: "line", x1: "7.5", y1: "19", x2: "16.5", y2: "19" },
+    ]),
+  search: () =>
+    makeSvg(14, [
+      { tag: "circle", cx: "11", cy: "11", r: "7" },
+      { tag: "line", x1: "21", y1: "21", x2: "16.65", y2: "16.65" },
+    ]),
+  refresh: () =>
+    makeSvg(15, [
+      { tag: "polyline", points: "23 4 23 10 17 10" },
+      { tag: "path", d: "M20.49 15a9 9 0 1 1-2.12-9.36L23 10" },
+    ]),
+  close: () =>
+    makeSvg(15, [
+      { tag: "line", x1: "18", y1: "6", x2: "6", y2: "18" },
+      { tag: "line", x1: "6", y1: "6", x2: "18", y2: "18" },
+    ]),
 };
 
-let theme: ConsoleTheme = resolveConsoleTheme(
-  localStorage.getItem(CONSOLE_THEME_KEY),
-  typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches,
-);
-document.documentElement.dataset.theme = theme;
-
-let token = "";
-const hashToken = parseConsoleTokenFromHash(location.hash);
-if (hashToken) {
-  token = hashToken;
-  sessionStorage.setItem(CONSOLE_TOKEN_KEY, hashToken);
-  history.replaceState(null, "", location.pathname + location.search);
-} else {
-  token = sessionStorage.getItem(CONSOLE_TOKEN_KEY) ?? "";
+// ---------------------------------------------------------------------------
+// DOM Helpers
+// ---------------------------------------------------------------------------
+function byId<T extends HTMLElement>(id: string): T {
+  const el = document.getElementById(id);
+  if (!el) throw new Error(`Missing required element #${id}`);
+  return el as T;
 }
 
-type SelectedItem =
-  | { kind: "device"; data: DeviceInfo }
-  | { kind: "session"; data: SessionInfo }
-  | { kind: "node"; data: ClusterNodeInfo };
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
 
-let tab: ConsoleTab = "devices";
-let selectedId: string | null = null;
-let masterConnected = true;
-let authRequired = false;
-let authRejected = false;
-let gatewayOnline = false;
-let gatewayError = "";
-let devices: DeviceInfo[] = [];
-let sessions: SessionInfo[] = [];
-let nodes: ClusterNodeInfo[] = [];
-let controlWs: WebSocket | null = null;
-let wsHeartbeat: number | undefined;
-let pollTimer: number | undefined;
-let activeRefresh: Promise<void> | null = null;
+function statusDot(severity: CheckSeverity | "idle"): HTMLSpanElement {
+  const cls =
+    severity === "ok"
+      ? "status-dot is-ok"
+      : severity === "warn"
+        ? "status-dot is-warn"
+        : severity === "error"
+          ? "status-dot is-err"
+          : "status-dot";
+  return el("span", cls);
+}
 
-function dotClass(status: DotStatus): string {
-  switch (status) {
-    case "ok":
-      return "dot ok";
-    case "warn":
-      return "dot warn";
-    case "bad":
-      return "dot bad";
-    default:
-      return "dot";
+// ---------------------------------------------------------------------------
+// Application State & Element References
+// ---------------------------------------------------------------------------
+const state = createInitialState();
+
+const gwPowerBtn = byId<HTMLButtonElement>("gw-power");
+const gwTitleEl = byId<HTMLDivElement>("gw-title");
+const gwStatusEl = byId<HTMLDivElement>("gw-status");
+const copyGwBtn = byId<HTMLButtonElement>("copy-gw");
+const copyFeedbackEl = byId<HTMLSpanElement>("copy-feedback");
+const diagBtn = byId<HTMLButtonElement>("diag");
+const themeBtn = byId<HTMLButtonElement>("theme");
+const quickLaunchCard = byId<HTMLDivElement>("quick-launch");
+const qlIconEl = byId<HTMLDivElement>("ql-icon");
+const qlPlayBtn = byId<HTMLButtonElement>("ql-play");
+const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".nav-item"));
+const navCountDevices = byId<HTMLSpanElement>("nav-count-devices");
+const navCountSessions = byId<HTMLSpanElement>("nav-count-sessions");
+const navCountNodes = byId<HTMLSpanElement>("nav-count-nodes");
+const navCountDiagnostics = byId<HTMLSpanElement>("nav-count-diagnostics");
+const startupStateText = byId<HTMLDivElement>("startup-state-text");
+const startupToggleBtn = byId<HTMLButtonElement>("startup-toggle");
+const startupErrorEl = byId<HTMLDivElement>("startup-error");
+const startupRegisterBtn = byId<HTMLButtonElement>("startup-register");
+const prereqsBtn = byId<HTMLButtonElement>("btn-prereqs");
+const listTitleEl = byId<HTMLHeadingElement>("list-title");
+const listRefreshBtn = byId<HTMLButtonElement>("list-refresh");
+const searchInput = byId<HTMLInputElement>("search-input");
+const itemListEl = byId<HTMLDivElement>("item-list");
+const detailPaneEl = byId<HTMLElement>("detail-pane");
+const prereqModal = byId<HTMLDivElement>("prereq-modal");
+const prereqCloseBtn = byId<HTMLButtonElement>("prereq-close");
+const prereqBody = byId<HTMLDivElement>("prereq-body");
+const prereqFooter = byId<HTMLDivElement>("prereq-footer");
+
+let copyFeedbackTimer: number | null = null;
+
+// ---------------------------------------------------------------------------
+// Backend HTTP Helpers
+// ---------------------------------------------------------------------------
+function authHeaders(): HeadersInit {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (state.authToken) {
+    headers["Authorization"] = `Bearer ${state.authToken}`;
+  }
+  return headers;
+}
+
+async function apiFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const url = `${sanitizeGatewayUrl(state.gatewayUrl)}${path}`;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(url, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        ...authHeaders(),
+        ...(init?.headers ?? {}),
+      },
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`HTTP ${res.status}${text ? `: ${text.slice(0, 140)}` : ""}`);
+    }
+    if (res.status === 204) {
+      return undefined as T;
+    }
+    return (await res.json()) as T;
+  } finally {
+    window.clearTimeout(timer);
   }
 }
 
-function storeToken(nextToken: string): void {
-  token = nextToken.trim();
-  if (token) sessionStorage.setItem(CONSOLE_TOKEN_KEY, token);
-  else sessionStorage.removeItem(CONSOLE_TOKEN_KEY);
+async function checkGatewayHealth(): Promise<boolean> {
+  const base = sanitizeGatewayUrl(state.gatewayUrl);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 2500);
+  try {
+    const res = await fetch(`${base}/health`, { signal: controller.signal });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
-function openTerminalUrl(href: string): void {
-  if (tauriApi) {
-    const target = new URL(href, gatewayOrigin);
-    if (token) {
-      target.hash = target.hash
-        ? `${target.hash}&tok=${encodeURIComponent(token)}`
-        : `#tok=${encodeURIComponent(token)}`;
-    }
-    void tauriApi.invoke("open_in_browser", { url: target.toString() });
+function unwrapArray<T>(payload: unknown, key: string): T[] {
+  if (Array.isArray(payload)) return payload as T[];
+  if (payload && typeof payload === "object") {
+    const nested = (payload as Record<string, unknown>)[key];
+    if (Array.isArray(nested)) return nested as T[];
+  }
+  return [];
+}
+
+// ---------------------------------------------------------------------------
+// Data Refresh & Actions
+// ---------------------------------------------------------------------------
+async function refreshGatewayData(): Promise<void> {
+  const healthy = await checkGatewayHealth();
+  state.gatewayRunning = healthy;
+
+  if (!healthy) {
+    state.devices = [];
+    state.sessions = [];
+    state.nodes = [];
+    state.gatewayTitle = "oxidite-gateway";
+    state.lastFetchError = "Gateway unreachable — start oxidited or run diagnostics.";
+    renderAll();
     return;
   }
-  if (token) sessionStorage.setItem(CONSOLE_TOKEN_KEY, token);
-  location.assign(href);
-}
 
-function makeCopyRow(value: string, caption: string): HTMLElement {
-  const row = el("div", "row");
-  row.tabIndex = 0;
-  row.setAttribute("role", "button");
-  row.setAttribute("aria-label", `Copy ${caption}: ${value}`);
-  row.append(el("b", "", value), el("span", "", caption));
-  const copy = (): void => {
-    void navigator.clipboard?.writeText(value);
-    row.classList.add("copied");
-    window.setTimeout(() => row.classList.remove("copied"), 1100);
-  };
-  row.onclick = copy;
-  row.onkeydown = (ev) => {
-    if (ev.key === "Enter" || ev.key === " ") {
-      ev.preventDefault();
-      copy();
-    }
-  };
-  return row;
-}
+  state.lastFetchError = null;
+  const [devicesRes, sessionsRes, nodesRes] = await Promise.allSettled([
+    apiFetchJson<unknown>("/api/devices"),
+    apiFetchJson<unknown>("/api/sessions"),
+    apiFetchJson<unknown>("/api/nodes"),
+  ]);
 
-function makeItemRow(id: string, name: string, subtitle: string, dot: DotStatus, onClick: () => void): HTMLButtonElement {
-  const btn = el("button", "item");
-  btn.type = "button";
-  btn.setAttribute("aria-selected", String(id === selectedId));
-  const top = el("span", "n");
-  top.append(el("i", dotClass(dot)), document.createTextNode(name));
-  btn.append(top, el("span", "s", subtitle));
-  btn.onclick = onClick;
-  return btn;
-}
-
-function makeGroupHeader(title: string): HTMLElement {
-  return el("div", "grp", title);
-}
-
-class RestError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
+  if (devicesRes.status === "fulfilled") {
+    state.devices = normalizeDevicesPayload(devicesRes.value);
   }
-}
-
-async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers);
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  if (init?.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-  const res = await fetch(gwUrl(path), { ...init, headers, cache: "no-store" });
-  if (!res.ok) throw new RestError(res.status, `HTTP ${res.status}`);
-  if (res.status === 204) return undefined as T;
-  return (await res.json()) as T;
-}
-
-function disconnectControlWs(): void {
-  if (wsHeartbeat !== undefined) {
-    clearInterval(wsHeartbeat);
-    wsHeartbeat = undefined;
+  if (sessionsRes.status === "fulfilled") {
+    state.sessions = normalizeSessionsPayload(sessionsRes.value);
   }
-  if (controlWs) {
-    controlWs.onclose = null;
-    controlWs.onerror = null;
-    controlWs.onmessage = null;
-    controlWs.close();
-    controlWs = null;
+  if (nodesRes.status === "fulfilled") {
+    state.nodes = unwrapArray<NodeRecord>(nodesRes.value, "nodes");
   }
+
+  state.gatewayTitle = resolveGatewayTitle(state.nodes);
+
+  // Keep selections valid against live data
+  if (!state.sessions.some((s) => s.id === state.selectedSessionId)) {
+    state.selectedSessionId = state.sessions[0]?.id ?? null;
+  }
+  if (!state.devices.some((d) => d.id === state.selectedDeviceId)) {
+    state.selectedDeviceId = state.devices[0]?.id ?? null;
+  }
+  if (!state.nodes.some((n) => n.node_id === state.selectedNodeId)) {
+    state.selectedNodeId = state.nodes[0]?.node_id ?? null;
+  }
+
+  renderAll();
 }
 
-function syncControlWs(): void {
-  disconnectControlWs();
-  if (!masterConnected || !token) return;
-  const parsed = new URL(gatewayOrigin);
-  const proto = parsed.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${parsed.host}/ws`);
-  ws.binaryType = "arraybuffer";
-  controlWs = ws;
-  ws.onopen = () => {
-    ws.send(pack("Hello", { protocol_version: PROTOCOL_VERSION, token }));
-    wsHeartbeat = window.setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(pack("Ping", { nonce: Date.now() }));
-      }
-    }, 15_000);
-  };
-  ws.onmessage = (ev) => {
-    if (!(ev.data instanceof ArrayBuffer)) return;
-    const msg = parse(ev.data);
-    if (msg.t === "Ping" && typeof msg.nonce === "number" && ws.readyState === WebSocket.OPEN) {
-      ws.send(pack("Pong", { nonce: msg.nonce }));
-    } else if (msg.t === "Error" && msg.code === "Unauthorized") {
-      authRequired = true;
-      renderHeader();
+async function openRemoteInBrowser(sessionId: string | null): Promise<void> {
+  const token = state.authToken;
+  const baseUrl = resolvePreferredCopyUrl(state);
+  const targetUrl = buildBrowserLaunchUrl(baseUrl, sessionId, token);
+
+  if (hasTauriIpc()) {
+    try {
+      await invokeTauri<void>("open_in_browser", { url: targetUrl });
+      return;
+    } catch (err) {
+      state.lastFetchError = `Failed to open browser: ${String(err)}`;
       renderDetail();
+      return;
     }
-  };
-  ws.onclose = () => {
-    if (wsHeartbeat !== undefined) {
-      clearInterval(wsHeartbeat);
-      wsHeartbeat = undefined;
-    }
-    if (controlWs === ws) controlWs = null;
-  };
+  }
+  window.open(targetUrl, "_blank", "noopener,noreferrer");
 }
 
-function selfNodeName(): string {
-  const selfNode = nodes.find((n) => n.is_self);
-  return selfNode?.node_id || location.host || "oxidite-gateway";
+async function copyRemoteGatewayUrl(): Promise<void> {
+  const urlToCopy = resolvePreferredCopyUrl(state);
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(urlToCopy);
+    } else if (hasTauriIpc()) {
+      await invokeTauri<void>("copy_to_clipboard", { text: urlToCopy });
+    } else {
+      throw new Error("Clipboard API unavailable");
+    }
+    showCopyFeedback("Copied");
+  } catch {
+    showCopyFeedback("Copy failed");
+  }
+}
+
+function showCopyFeedback(msg: string): void {
+  copyFeedbackEl.textContent = msg;
+  if (copyFeedbackTimer !== null) {
+    window.clearTimeout(copyFeedbackTimer);
+  }
+  copyFeedbackTimer = window.setTimeout(() => {
+    copyFeedbackEl.textContent = "";
+    copyFeedbackTimer = null;
+  }, 1800);
+}
+
+async function toggleGatewayPower(): Promise<void> {
+  if (!hasTauriIpc() || state.gatewayBusy) return;
+  state.gatewayBusy = true;
+  renderHeader();
+  try {
+    if (state.gatewayRunning) {
+      await invokeTauri<FixActionResult>("stop_gateway");
+    } else {
+      await invokeTauri<FixActionResult>("start_gateway");
+      try {
+        const cfg = await invokeTauri<ConsoleConfigInfo>("get_console_config");
+        state.gatewayUrl = sanitizeGatewayUrl(cfg.gateway_url);
+        state.remoteUrl = cfg.remote_url;
+        if (cfg.default_token) state.authToken = cfg.default_token;
+      } catch {
+        // Ignore config refresh failure
+      }
+    }
+    await refreshGatewayData();
+    if (state.activeTab === "diagnostics") {
+      await runDiagnostics();
+    }
+  } catch (err) {
+    state.lastFetchError = String(err);
+  } finally {
+    state.gatewayBusy = false;
+    renderAll();
+  }
+}
+
+async function measureLatency(): Promise<void> {
+  if (state.latencyBusy) return;
+  state.latencyBusy = true;
+  state.latency = null;
+  renderDetail();
+
+  try {
+    const wsResult = await probeWebSocketPing();
+    state.latency = wsResult;
+  } catch {
+    // Fall back to HTTP /health RTT when WS auth/upgrade is unavailable
+    const started = performance.now();
+    const ok = await checkGatewayHealth();
+    const elapsed = Math.round(performance.now() - started);
+    state.latency = ok
+      ? { ok: true, rtt_ms: elapsed, transport: "http", message: `${elapsed} ms (HTTP /health)` }
+      : {
+          ok: false,
+          rtt_ms: null,
+          transport: "http",
+          message: "Unreachable · check that the gateway is running",
+        };
+  } finally {
+    state.latencyBusy = false;
+    renderDetail();
+  }
+}
+
+function probeWebSocketPing(): Promise<{
+  ok: boolean;
+  rtt_ms: number | null;
+  transport: "ws";
+  message: string;
+}> {
+  return new Promise((resolve, reject) => {
+    const wsUrl = httpToWsUrl(state.gatewayUrl, "/ws");
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = "arraybuffer";
+
+    let pingSentAt = 0;
+    const timeout = window.setTimeout(() => {
+      ws.close();
+      reject(new Error("WebSocket ping timed out"));
+    }, 3000);
+
+    ws.addEventListener("open", () => {
+      ws.send(
+        pack("Hello", {
+          protocol_version: PROTOCOL_VERSION,
+          token: state.authToken ?? "",
+        }),
+      );
+      pingSentAt = performance.now();
+      ws.send(pack("Ping", { nonce: Math.floor(Date.now()) }));
+    });
+
+    ws.addEventListener("message", (ev) => {
+      if (pingSentAt === 0 || !(ev.data instanceof ArrayBuffer)) return;
+      const parsed = parse(ev.data);
+      if (parsed.t !== "Pong") return;
+      const rtt = Math.max(1, Math.round(performance.now() - pingSentAt));
+      window.clearTimeout(timeout);
+      ws.close();
+      resolve({ ok: true, rtt_ms: rtt, transport: "ws", message: `${rtt} ms (WebSocket /ws)` });
+    });
+
+    ws.addEventListener("error", () => {
+      window.clearTimeout(timeout);
+      reject(new Error("WebSocket error"));
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics & Self-Healing Troubleshooter IPC
+// ---------------------------------------------------------------------------
+async function runDiagnostics(): Promise<void> {
+  if (state.diagnosticsRunning) return;
+  state.diagnosticsRunning = true;
+  renderAll();
+
+  try {
+    if (hasTauriIpc()) {
+      const report = await invokeTauri<DiagnosticsReport>("run_diagnostics");
+      state.diagnostics = report;
+      state.gatewayUrl = sanitizeGatewayUrl(report.gateway_url);
+      state.gatewayRunning = report.gateway_running;
+      state.remoteUrl = report.remote_url;
+    } else {
+      const ok = await checkGatewayHealth();
+      state.gatewayRunning = ok;
+      state.diagnostics = {
+        gateway_url: sanitizeGatewayUrl(state.gatewayUrl),
+        gateway_running: ok,
+        remote_url: state.remoteUrl,
+        checks: [
+          {
+            id: "gateway",
+            title: "Oxidite Gateway",
+            status: ok ? "ok" : "error",
+            summary: ok ? "Gateway /health responded 200 OK" : "Gateway /health unreachable",
+            detail: "Full OS diagnostics (Tailscale, Serve, WebView2) require the Tauri desktop app.",
+            fix_id: null,
+            fix_label: null,
+          },
+        ],
+      };
+    }
+  } catch (err) {
+    state.lastFixLog = `Diagnostics error: ${String(err)}`;
+  } finally {
+    state.diagnosticsRunning = false;
+    renderAll();
+  }
+}
+
+async function runDiagnosticFix(fixId: string): Promise<void> {
+  if (!hasTauriIpc() || state.fixingIssueId !== null) return;
+
+  // Explicit user confirmation before running winget installs
+  if (fixId === "install_tailscale" || fixId === "install_webview2") {
+    const label =
+      fixId === "install_tailscale"
+        ? "Tailscale (Tailscale.Tailscale)"
+        : "Microsoft Edge WebView2 Runtime (Microsoft.EdgeWebView2Runtime)";
+    const confirmed = window.confirm(
+      `Install ${label} via winget?\n\nOxidite Console will run winget with your user permissions.`
+    );
+    if (!confirmed) return;
+  }
+
+  state.fixingIssueId = fixId;
+  state.lastFixLog = `Running fix '${fixId}'...`;
+  renderDetail();
+
+  try {
+    const res = await invokeTauri<FixActionResult>("fix_diagnostic_issue", { issueId: fixId });
+    state.lastFixLog = `${res.ok ? "[OK]" : "[ERROR]"} ${res.message}${res.output ? `\n${res.output}` : ""}`;
+  } catch (err) {
+    state.lastFixLog = `[ERROR] ${String(err)}`;
+  } finally {
+    state.fixingIssueId = null;
+    await runDiagnostics();
+    await refreshGatewayData();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Windows Logon Startup Scheduled Task (Reliable Real-State Read/Toggle)
+// ---------------------------------------------------------------------------
+async function refreshStartupTaskState(): Promise<void> {
+  if (!hasTauriIpc()) {
+    state.startupTask = {
+      task_name: "OxiditeGateway",
+      exists: false,
+      enabled: false,
+      raw_state: "Desktop Only",
+      error: null,
+    };
+    renderStartupCard();
+    return;
+  }
+
+  try {
+    state.startupTask = await invokeTauri<StartupTaskState>("get_startup_task_state");
+  } catch (err) {
+    state.startupTask = {
+      task_name: "OxiditeGateway",
+      exists: false,
+      enabled: false,
+      raw_state: "Error",
+      error: String(err),
+    };
+  }
+  renderStartupCard();
+}
+
+async function toggleStartupTask(): Promise<void> {
+  if (!hasTauriIpc() || state.startupBusy) return;
+  const current = state.startupTask;
+  if (!current) return;
+
+  state.startupBusy = true;
+  renderStartupCard();
+
+  try {
+    const nextEnabled = !current.enabled;
+    state.startupTask = await invokeTauri<StartupTaskState>("set_startup_task_enabled", {
+      enabled: nextEnabled,
+    });
+  } catch (err) {
+    state.startupTask = {
+      ...current,
+      error: String(err),
+    };
+  } finally {
+    state.startupBusy = false;
+    renderStartupCard();
+  }
+}
+
+async function registerStartupTask(): Promise<void> {
+  if (!hasTauriIpc() || state.startupBusy) return;
+  state.startupBusy = true;
+  renderStartupCard();
+  try {
+    state.startupTask = await invokeTauri<StartupTaskState>("register_startup_task");
+  } catch (err) {
+    state.startupTask = {
+      task_name: "OxiditeGateway",
+      exists: false,
+      enabled: false,
+      raw_state: "Error",
+      error: String(err),
+    };
+  } finally {
+    state.startupBusy = false;
+    renderStartupCard();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// First-Launch & On-Demand Prerequisites Modal
+// ---------------------------------------------------------------------------
+async function openPrerequisitesModal(onlyIfMissing: boolean): Promise<void> {
+  if (!hasTauriIpc()) return;
+  try {
+    const report = await invokeTauri<PrerequisitesReport>("check_prerequisites");
+    const missing = report.items.filter((i) => !i.installed);
+    if (onlyIfMissing && missing.length === 0) {
+      return;
+    }
+    renderPrerequisitesModal(report);
+    prereqModal.hidden = false;
+  } catch {
+    // Non-fatal on startup
+  }
+}
+
+function closePrerequisitesModal(): void {
+  prereqModal.hidden = true;
+  try {
+    window.localStorage.setItem("oxidite-prereq-prompted", "1");
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function renderPrerequisitesModal(report: PrerequisitesReport, installLog?: string): void {
+  const missing = report.items.filter((i) => !i.installed);
+  const bodyChildren: Node[] = [];
+
+  const intro = el(
+    "p",
+    "helper-note",
+    missing.length > 0
+      ? "The following runtime prerequisites are missing. Confirm below to install them via winget using your Windows user permissions."
+      : "All required runtime prerequisites are installed and detected."
+  );
+  bodyChildren.push(intro);
+
+  for (const item of report.items) {
+    const row = el("div", "prereq-item");
+    const info = el("div");
+    const title = el("div", "diag-title", item.name);
+    const sub = el(
+      "div",
+      "diag-summary",
+      item.installed ? `Installed (${item.version ?? "detected"})` : "Not installed"
+    );
+    info.append(title, sub);
+    if (!item.installed) {
+      info.append(el("div", "prereq-cmd", item.winget_command));
+    }
+
+    const badge = el("span", item.installed ? "badge is-ok" : "badge is-warn", item.installed ? "OK" : "Missing");
+    row.append(info, badge);
+    bodyChildren.push(row);
+  }
+
+  if (!report.winget_available && missing.length > 0) {
+    bodyChildren.push(
+      el(
+        "div",
+        "startup-error",
+        "winget was not found in PATH. Install App Installer from Microsoft Store or install prerequisites manually."
+      )
+    );
+  }
+
+  if (installLog) {
+    bodyChildren.push(el("pre", "diag-log", installLog));
+  }
+
+  prereqBody.replaceChildren(...bodyChildren);
+
+  const footerBtns: Node[] = [];
+  const closeBtn = el("button", "btn", "Close");
+  closeBtn.type = "button";
+  closeBtn.addEventListener("click", closePrerequisitesModal);
+  footerBtns.push(closeBtn);
+
+  if (missing.length > 0 && report.winget_available) {
+    const installBtn = el("button", "btn-primary", `Install Missing (${missing.length}) via winget`);
+    installBtn.type = "button";
+    installBtn.addEventListener("click", async () => {
+      installBtn.disabled = true;
+      installBtn.textContent = "Installing...";
+      try {
+        const res = await invokeTauri<FixActionResult>("install_prerequisites", {
+          targets: missing.map((m) => m.id),
+        });
+        const refreshed = await invokeTauri<PrerequisitesReport>("check_prerequisites");
+        renderPrerequisitesModal(
+          refreshed,
+          `${res.ok ? "[OK]" : "[ERROR]"} ${res.message}\n${res.output}`
+        );
+        await runDiagnostics();
+      } catch (err) {
+        renderPrerequisitesModal(report, `[ERROR] ${String(err)}`);
+      }
+    });
+    footerBtns.push(installBtn);
+  }
+
+  prereqFooter.replaceChildren(...footerBtns);
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+function applyTheme(): void {
+  document.documentElement.setAttribute("data-theme", state.theme);
+  // Dark theme -> Sun icon (switch to Light); Light theme -> Crescent Moon icon (switch to Dark)
+  if (state.theme === "dark") {
+    themeBtn.replaceChildren(ICONS.sun());
+    themeBtn.title = "Switch to Light theme";
+    themeBtn.setAttribute("aria-label", "Switch to Light theme");
+  } else {
+    themeBtn.replaceChildren(ICONS.moon());
+    themeBtn.title = "Switch to Dark theme";
+    themeBtn.setAttribute("aria-label", "Switch to Dark theme");
+  }
 }
 
 function renderHeader(): void {
-  const master = $<HTMLButtonElement>("master");
-  master.setAttribute("aria-checked", String(masterConnected));
-  $("gw-name").textContent = selfNodeName();
-  const stateEl = $("gw-state");
-  if (!masterConnected) {
-    stateEl.textContent = "Disconnected";
-    stateEl.className = "";
-  } else if (authRequired) {
-    stateEl.textContent = "Unauthorized — token required";
-    stateEl.className = "";
-  } else if (gatewayOnline) {
-    stateEl.textContent = "Connected";
-    stateEl.className = "ok";
-  } else {
-    stateEl.textContent = gatewayError || "Unreachable";
-    stateEl.className = "";
-  }
+  gwTitleEl.textContent = state.gatewayTitle;
+  gwStatusEl.textContent = state.gatewayBusy
+    ? state.gatewayRunning
+      ? "Stopping..."
+      : "Starting..."
+    : state.gatewayRunning
+      ? "Gateway running"
+      : "Disconnected";
 
-  const quick = pickQuickSession(sessions);
-  if (quick) {
-    $("quick-title").textContent = formatSessionDisplayName(quick);
-    $("quick-sub").textContent = "Active session";
-  } else {
-    $("quick-title").textContent = "Local Shell";
-    $("quick-sub").textContent = sessions.length > 0 ? "Active session" : "Start a new shell";
-  }
+  gwStatusEl.className = state.gatewayRunning
+    ? "gateway-status is-running"
+    : "gateway-status is-disconnected";
+
+  gwPowerBtn.setAttribute("aria-checked", String(state.gatewayRunning));
+  gwPowerBtn.disabled = state.gatewayBusy || !hasTauriIpc();
+
+  const copyTarget = resolvePreferredCopyUrl(state);
+  copyGwBtn.title = `Copy ${state.remoteUrl ? "remote Tailscale" : "gateway"} URL (${copyTarget})`;
+  diagBtn.classList.toggle("is-active", state.activeTab === "diagnostics");
 }
 
-function currentItems(): SelectedItem[] {
-  const query = $<HTMLInputElement>("q").value.trim().toLowerCase();
-  if (tab === "devices") {
-    return devices
-      .filter((d) => !query || `${d.label} ${d.device_id} ${d.user_id}`.toLowerCase().includes(query))
-      .map((data) => ({ kind: "device" as const, data }));
+function renderSidebar(): void {
+  for (const btn of navButtons) {
+    const tab = btn.dataset.tab as ConsoleTab | undefined;
+    btn.classList.toggle("is-active", tab === state.activeTab);
   }
-  if (tab === "sessions") {
-    return sessions
-      .filter((s) => {
-        const hay = `${formatSessionDisplayName(s)} ${s.id} ${s.cwd ?? ""} ${s.owner_node_id ?? ""} ${s.active_agent ?? ""}`;
-        return !query || hay.toLowerCase().includes(query);
-      })
-      .map((data) => ({ kind: "session" as const, data }));
-  }
-  return nodes
-    .filter((n) => !query || `${n.node_id} ${n.peer_url}`.toLowerCase().includes(query))
-    .map((data) => ({ kind: "node" as const, data }));
+
+  navCountDevices.textContent = state.devices.length > 0 ? String(state.devices.length) : "";
+  navCountSessions.textContent = state.sessions.length > 0 ? String(state.sessions.length) : "";
+  navCountNodes.textContent = state.nodes.length > 0 ? String(state.nodes.length) : "";
+
+  const issueCount =
+    state.diagnostics?.checks.filter((c) => c.status !== "ok").length ?? 0;
+  navCountDiagnostics.textContent = issueCount > 0 ? String(issueCount) : "";
 }
 
-function itemId(item: SelectedItem): string {
-  if (item.kind === "device") return item.data.device_id;
-  if (item.kind === "session") return item.data.id;
-  return item.data.node_id;
+function renderStartupCard(): void {
+  const st = state.startupTask;
+  if (!st) {
+    startupStateText.textContent = "Checking...";
+    startupToggleBtn.textContent = "...";
+    startupToggleBtn.disabled = true;
+    startupErrorEl.hidden = true;
+    startupRegisterBtn.hidden = true;
+    return;
+  }
+
+  startupStateText.textContent = state.startupBusy
+    ? "Updating..."
+    : st.exists
+      ? `Task: ${st.raw_state}`
+      : "Task not registered";
+
+  startupToggleBtn.textContent = st.enabled ? "ON" : "OFF";
+  startupToggleBtn.setAttribute("aria-pressed", String(st.enabled));
+  startupToggleBtn.disabled = state.startupBusy || !hasTauriIpc() || !st.exists;
+
+  if (st.error) {
+    startupErrorEl.textContent = st.error;
+    startupErrorEl.hidden = false;
+  } else {
+    startupErrorEl.textContent = "";
+    startupErrorEl.hidden = true;
+  }
+
+  startupRegisterBtn.hidden = !hasTauriIpc() || st.exists;
+  startupRegisterBtn.disabled = state.startupBusy;
 }
 
 function renderList(): void {
-  const rows = $("rows");
   const titles: Record<ConsoleTab, string> = {
     devices: "Devices",
     sessions: "Sessions",
     nodes: "Cluster Nodes",
+    diagnostics: "Troubleshooter",
   };
-  $("list-title").textContent = titles[tab];
+  listTitleEl.textContent = titles[state.activeTab];
 
-  if (!masterConnected) {
-    rows.replaceChildren(el("div", "empty", "Gateway connection paused. Toggle the switch above to reconnect."));
-    return;
-  }
-  if (authRequired) {
-    rows.replaceChildren(el("div", "empty", "Enter your gateway or device token on the right to view records."));
-    return;
-  }
+  const rows: Node[] = [];
 
-  const items = currentItems();
-  if (items.length === 0) {
-    const emptyMsg =
-      gatewayOnline
-        ? `No ${titles[tab].toLowerCase()} match.`
-        : "Gateway unreachable. Check that oxidited is running.";
-    rows.replaceChildren(el("div", "empty", emptyMsg));
-    return;
-  }
+  if (state.activeTab === "sessions") {
+    const filtered = filterSessions(state.sessions, state.searchQuery);
+    if (filtered.length === 0) {
+      rows.push(renderEmptyList("No active sessions found."));
+    } else {
+      for (const s of filtered) {
+        const running = isSessionRunning(s);
+        const btn = el("button", "list-item");
+        btn.type = "button";
+        if (s.id === state.selectedSessionId) btn.classList.add("is-selected");
+        btn.append(statusDot(running ? "ok" : "idle"));
 
-  const firstItem = items[0];
-  if (firstItem && !items.some((x) => itemId(x) === selectedId)) {
-    selectedId = itemId(firstItem);
-  }
-
-  const frag = document.createDocumentFragment();
-  if (tab === "devices") {
-    const active = items.filter((x) => x.kind === "device" && !x.data.revoked);
-    const revoked = items.filter((x) => x.kind === "device" && x.data.revoked);
-    if (active.length) {
-      frag.append(makeGroupHeader("Paired devices"));
-      for (const item of active) {
-        if (item.kind !== "device") continue;
-        const d = item.data;
-        const sub = `${d.device_id.slice(0, 8)} • ${d.user_id}`;
-        frag.append(
-          makeItemRow(d.device_id, d.label || d.device_id.slice(0, 8), sub, "ok", () => {
-            selectedId = d.device_id;
-            renderList();
-            renderDetail();
-          }),
+        const body = el("div", "item-body");
+        body.append(
+          el("div", "item-title", getSessionDisplayName(s)),
+          el("div", "item-sub", s.cwd?.trim() || s.id)
         );
+        btn.append(body);
+        btn.addEventListener("click", () => {
+          state.selectedSessionId = s.id;
+          renderList();
+          renderDetail();
+        });
+        rows.push(btn);
       }
     }
-    if (revoked.length) {
-      frag.append(makeGroupHeader("Revoked"));
-      for (const item of revoked) {
-        if (item.kind !== "device") continue;
-        const d = item.data;
-        frag.append(
-          makeItemRow(d.device_id, d.label || d.device_id.slice(0, 8), `${d.device_id.slice(0, 8)} • Revoked`, "bad", () => {
-            selectedId = d.device_id;
-            renderList();
-            renderDetail();
-          }),
+  } else if (state.activeTab === "devices") {
+    const filtered = filterDevices(state.devices, state.searchQuery);
+    if (filtered.length === 0) {
+      rows.push(renderEmptyList("No paired devices found."));
+    } else {
+      for (const d of filtered) {
+        const btn = el("button", "list-item");
+        btn.type = "button";
+        if (d.id === state.selectedDeviceId) btn.classList.add("is-selected");
+        const sev: CheckSeverity | "idle" = d.revoked ? "error" : d.connected ? "ok" : "idle";
+        btn.append(statusDot(sev));
+
+        const body = el("div", "item-body");
+        body.append(
+          el("div", "item-title", getDeviceDisplayName(d)),
+          el("div", "item-sub", d.id)
         );
+        btn.append(body);
+        btn.addEventListener("click", () => {
+          state.selectedDeviceId = d.id;
+          state.pairingLink = null;
+          state.pairingError = null;
+          renderList();
+          renderDetail();
+        });
+        rows.push(btn);
       }
     }
-  } else if (tab === "sessions") {
-    const live = items.filter((x) => x.kind === "session" && classifySessionState(x.data.state).isOpenable);
-    const finished = items.filter((x) => x.kind === "session" && !classifySessionState(x.data.state).isOpenable);
-    if (live.length) {
-      frag.append(makeGroupHeader("Live & detached sessions"));
-      for (const item of live) {
-        if (item.kind !== "session") continue;
-        const s = item.data;
-        const pres = classifySessionState(s.state);
-        const where = s.cwd || s.owner_node_id || s.id.slice(0, 8);
-        frag.append(
-          makeItemRow(s.id, formatSessionDisplayName(s), `${pres.label} • ${where}`, pres.dot, () => {
-            selectedId = s.id;
-            renderList();
-            renderDetail();
-          }),
+  } else if (state.activeTab === "nodes") {
+    const filtered = filterNodes(state.nodes, state.searchQuery);
+    if (filtered.length === 0) {
+      rows.push(renderEmptyList("No cluster nodes reported."));
+    } else {
+      for (const n of filtered) {
+        const btn = el("button", "list-item");
+        btn.type = "button";
+        if (n.node_id === state.selectedNodeId) btn.classList.add("is-selected");
+        btn.append(statusDot(n.healthy ? "ok" : "error"));
+
+        const body = el("div", "item-body");
+        body.append(
+          el("div", "item-title", n.is_self ? `${n.node_id} (self)` : n.node_id),
+          el("div", "item-sub", n.peer_url)
         );
-      }
-    }
-    if (finished.length) {
-      frag.append(makeGroupHeader("Exited & failed"));
-      for (const item of finished) {
-        if (item.kind !== "session") continue;
-        const s = item.data;
-        const pres = classifySessionState(s.state);
-        frag.append(
-          makeItemRow(s.id, formatSessionDisplayName(s), pres.label, pres.dot, () => {
-            selectedId = s.id;
-            renderList();
-            renderDetail();
-          }),
-        );
+        btn.append(body);
+        btn.addEventListener("click", () => {
+          state.selectedNodeId = n.node_id;
+          renderList();
+          renderDetail();
+        });
+        rows.push(btn);
       }
     }
   } else {
-    frag.append(makeGroupHeader("Gateway cluster"));
-    for (const item of items) {
-      if (item.kind !== "node") continue;
-      const n = item.data;
-      const sub = `${n.peer_url}${n.is_self ? " • local" : ""}`;
-      frag.append(
-        makeItemRow(n.node_id, n.node_id, sub, n.healthy ? "ok" : "bad", () => {
-          selectedId = n.node_id;
-          renderList();
-          renderDetail();
-        }),
+    const checks = state.diagnostics?.checks ?? [];
+    if (checks.length === 0) {
+      rows.push(
+        renderEmptyList(
+          state.diagnosticsRunning ? "Running system checks..." : "Click Refresh to run checks."
+        )
       );
+    } else {
+      for (const c of checks) {
+        const btn = el("button", "list-item");
+        btn.type = "button";
+        btn.append(statusDot(c.status));
+        const body = el("div", "item-body");
+        body.append(el("div", "item-title", c.title), el("div", "item-sub", c.summary));
+        btn.append(body);
+        btn.addEventListener("click", () => {
+          const card = document.getElementById(`diag-card-${c.id}`);
+          card?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
+        rows.push(btn);
+      }
     }
   }
 
-  rows.replaceChildren(frag);
+  itemListEl.replaceChildren(...rows);
 }
 
-function renderDeviceDetail(d: DeviceInfo): void {
-  const openBtn = $<HTMLButtonElement>("d-open");
-  openBtn.textContent = "↗ Open Terminal";
-  openBtn.onclick = () => openTerminalUrl(buildTerminalSessionHref(pickQuickSession(sessions)?.id ?? null));
-
-  $("d-title").textContent = d.label || d.device_id;
-  $("d-dot").className = dotClass(d.revoked ? "bad" : "ok");
-  $("d-state").textContent = d.revoked ? "Revoked" : "Connected";
-
-  const seenRow = makeCopyRow(formatRelativeEpochSecs(d.last_seen_at_secs), "Last seen");
-  seenRow.title = formatEpochSecs(d.last_seen_at_secs);
-  $("d-info").replaceChildren(
-    makeCopyRow(location.origin, "Gateway URL"),
-    makeCopyRow(selfNodeName(), "Node ID (owner_node_id)"),
-    makeCopyRow(d.device_id, "Device ID"),
-    seenRow,
-  );
-
-  $("d-ctl-lbl").textContent = "Device controls";
-  const ctl = $("d-ctl");
-  const pairOut = el("div", "pair", "Links are single-use and expire after the first connection.");
-
-  const copyLinkBtn = el("button", "btn", "Copy pairing link");
-  copyLinkBtn.type = "button";
-  copyLinkBtn.disabled = true;
-  let lastShareUrl = "";
-  copyLinkBtn.onclick = () => {
-    if (lastShareUrl) void navigator.clipboard?.writeText(lastShareUrl);
-  };
-
-  const genBtn = el("button", "btn pri", "Generate pairing link");
-  genBtn.type = "button";
-  genBtn.onclick = async () => {
-    genBtn.disabled = true;
-    try {
-      const granted = await apiJson<{ grant: string; share_url: string | null; expires_in_secs: number }>(
-        "/api/devices/grant",
-        { method: "POST", body: JSON.stringify({ ttl_secs: 300 }) },
-      );
-      lastShareUrl = granted.share_url || `${location.origin}/#pair=${encodeURIComponent(granted.grant)}`;
-      pairOut.textContent = `${lastShareUrl} (expires in ${Math.max(1, Math.round(granted.expires_in_secs / 60))}m)`;
-      copyLinkBtn.disabled = false;
-    } catch (err) {
-      pairOut.textContent = err instanceof Error ? err.message : "Could not generate pairing link.";
-      copyLinkBtn.disabled = true;
-    } finally {
-      genBtn.disabled = false;
+function renderEmptyList(message: string): HTMLDivElement {
+  const wrap = el("div", "list-empty");
+  wrap.append(el("div", undefined, message));
+  if (!state.gatewayRunning) {
+    wrap.append(el("div", undefined, "Gateway is currently stopped or unreachable."));
+    if (hasTauriIpc()) {
+      const startBtn = el("button", "btn-primary", "Start Gateway");
+      startBtn.type = "button";
+      startBtn.addEventListener("click", () => {
+        void toggleGatewayPower();
+      });
+      wrap.append(startBtn);
     }
-  };
-
-  const revokeBtn = el("button", "btn danger", d.revoked ? "Revoked" : "Revoke device");
-  revokeBtn.type = "button";
-  revokeBtn.disabled = d.revoked;
-  revokeBtn.onclick = async () => {
-    revokeBtn.disabled = true;
-    try {
-      await apiJson<void>(`/api/devices/${encodeURIComponent(d.device_id)}`, { method: "DELETE" });
-      await refreshAll();
-    } catch {
-      revokeBtn.disabled = false;
-    }
-  };
-
-  ctl.replaceChildren(genBtn, copyLinkBtn, revokeBtn, pairOut);
-}
-
-function renderSessionDetail(s: SessionInfo): void {
-  const pres = classifySessionState(s.state);
-  const openBtn = $<HTMLButtonElement>("d-open");
-  openBtn.textContent = "↗ Open Terminal";
-  openBtn.onclick = () => openTerminalUrl(buildTerminalSessionHref(s.id));
-
-  $("d-title").textContent = formatSessionDisplayName(s);
-  $("d-dot").className = dotClass(pres.dot);
-  $("d-state").textContent = pres.label;
-
-  const ownerLabel = s.owner_node_id || selfNodeName();
-  const nodeCaption = s.node_status ? `Node ID (${s.node_status})` : "Node ID (owner_node_id)";
-  const rows: HTMLElement[] = [
-    makeCopyRow(location.origin, "Gateway URL"),
-    makeCopyRow(ownerLabel, nodeCaption),
-    makeCopyRow(s.id, "Session ID"),
-  ];
-  if (s.agent_label || s.active_agent) {
-    rows.push(makeCopyRow(s.agent_label || s.active_agent || "", "Active agent"));
+    const diagLink = el("button", "btn", "Open Troubleshooter");
+    diagLink.type = "button";
+    diagLink.addEventListener("click", () => {
+      state.activeTab = "diagnostics";
+      void runDiagnostics();
+    });
+    wrap.append(diagLink);
   }
-  if (s.cwd || s.workspace) {
-    rows.push(makeCopyRow(s.cwd || s.workspace || "", "Working directory"));
-  }
-  $("d-info").replaceChildren(...rows);
-
-  $("d-ctl-lbl").textContent = "Session controls";
-  const connectBtn = el("button", "btn pri", "Connect");
-  connectBtn.type = "button";
-  connectBtn.disabled = !pres.isOpenable;
-  connectBtn.onclick = () => openTerminalUrl(buildTerminalSessionHref(s.id));
-
-  const suspendBtn = el("button", "btn", "Suspend");
-  suspendBtn.type = "button";
-  suspendBtn.disabled = !pres.isSuspendable;
-  suspendBtn.onclick = async () => {
-    suspendBtn.disabled = true;
-    try {
-      await apiJson<void>(`/api/sessions/${encodeURIComponent(s.id)}/suspend`, { method: "POST" });
-      await refreshAll();
-    } catch {
-      suspendBtn.disabled = false;
-    }
-  };
-
-  const killBtn = el("button", "btn danger", "Kill session");
-  killBtn.type = "button";
-  killBtn.onclick = async () => {
-    killBtn.disabled = true;
-    try {
-      await apiJson<void>(`/api/sessions/${encodeURIComponent(s.id)}`, { method: "DELETE" });
-      await refreshAll();
-    } catch {
-      killBtn.disabled = false;
-    }
-  };
-
-  $("d-ctl").replaceChildren(connectBtn, suspendBtn, killBtn);
-}
-
-function renderNodeDetail(n: ClusterNodeInfo): void {
-  const openBtn = $<HTMLButtonElement>("d-open");
-  openBtn.textContent = "↗ Open Terminal";
-  openBtn.onclick = () => openTerminalUrl("/");
-
-  $("d-title").textContent = n.node_id;
-  $("d-dot").className = dotClass(n.healthy ? "ok" : "bad");
-  $("d-state").textContent = n.healthy ? (n.is_self ? "Online (local gateway)" : "Online") : "Unhealthy / Stale";
-
-  const hostedCount = sessions.filter((s) => (s.owner_node_id ?? selfNodeName()) === n.node_id).length;
-  $("d-info").replaceChildren(
-    makeCopyRow(n.node_id, n.is_self ? "Local Gateway Node" : "Peer Node"),
-    makeCopyRow(n.peer_url, "Peer URL"),
-    makeCopyRow(String(hostedCount), "Hosted sessions"),
-  );
-
-  $("d-ctl-lbl").textContent = "Node controls";
-  const viewSessionsBtn = el("button", "btn pri", "View node sessions");
-  viewSessionsBtn.type = "button";
-  viewSessionsBtn.onclick = () => {
-    tab = "sessions";
-    syncNavButtons();
-    $<HTMLInputElement>("q").value = n.node_id;
-    renderList();
-    renderDetail();
-  };
-
-  const copyPeerBtn = el("button", "btn", "Copy peer URL");
-  copyPeerBtn.type = "button";
-  copyPeerBtn.onclick = () => void navigator.clipboard?.writeText(n.peer_url);
-
-  $("d-ctl").replaceChildren(viewSessionsBtn, copyPeerBtn);
+  return wrap;
 }
 
 function renderDetail(): void {
-  $("tokbar").hidden = !authRequired;
-  const items = masterConnected && !authRequired ? currentItems() : [];
-  const selected = items.find((x) => itemId(x) === selectedId) ?? null;
+  if (state.activeTab === "diagnostics") {
+    renderDiagnosticsDetail();
+    return;
+  }
 
-  $("detail").hidden = !selected;
-  $("empty").hidden = !!selected;
-  if (!selected) {
-    if (!masterConnected) {
-      $("empty").textContent = "Disconnected from gateway monitoring. Toggle the switch in the top-left to reconnect.";
-    } else if (authRequired) {
-      $("empty").textContent = authRejected
-        ? "Token rejected. Paste a valid startup or device token above."
-        : "Paste a valid startup token or device token above to inspect and control this gateway.";
-    } else if (!gatewayOnline) {
-      $("empty").textContent = gatewayError || "Cannot reach gateway API endpoints.";
-    } else {
-      $("empty").textContent = "Select a device, session, or cluster node to inspect.";
+  if (state.activeTab === "sessions") {
+    const selected = state.sessions.find((s) => s.id === state.selectedSessionId) ?? null;
+    if (!selected) {
+      renderNoSelectionDetail("Sessions", "Select a running session or launch a remote instance in your browser.");
+      return;
     }
+    renderSessionDetail(selected);
     return;
   }
 
-  if (selected.kind === "device") renderDeviceDetail(selected.data);
-  else if (selected.kind === "session") renderSessionDetail(selected.data);
-  else renderNodeDetail(selected.data);
-}
-
-async function runDiagnostics(): Promise<void> {
-  const out = $("ping-out");
-  out.textContent = "Checking /health and /ready…";
-  out.className = "out";
-  try {
-    const t0 = performance.now();
-    const h = await fetch(gwUrl("/health"), { cache: "no-store" });
-    const hMs = Math.round(performance.now() - t0);
-    const t1 = performance.now();
-    const r = await fetch(gwUrl("/ready"), { cache: "no-store" });
-    const rMs = Math.round(performance.now() - t1);
-    const wsNote = controlWs?.readyState === WebSocket.OPEN ? "ws open" : "ws closed";
-    out.textContent = `/health ${h.status} (${hMs} ms) · /ready ${r.status} (${rMs} ms) · ${wsNote}`;
-    out.className = h.ok && r.ok ? "out good" : "out err";
-  } catch {
-    out.textContent = "Unreachable · check that the gateway is running";
-    out.className = "out err";
-  }
-}
-
-async function refreshAll(): Promise<void> {
-  if (!masterConnected) {
-    renderHeader();
-    renderList();
-    renderDetail();
+  if (state.activeTab === "devices") {
+    const selected = state.devices.find((d) => d.id === state.selectedDeviceId) ?? null;
+    if (!selected) {
+      renderDeviceEmptyOrPairingDetail();
+      return;
+    }
+    renderDeviceDetail(selected);
     return;
   }
-  if (activeRefresh) return activeRefresh;
-  activeRefresh = (async () => {
+
+  const selectedNode = state.nodes.find((n) => n.node_id === state.selectedNodeId) ?? null;
+  if (!selectedNode) {
+    renderNoSelectionDetail("Cluster Nodes", "Connect to a running gateway to inspect cluster peers from /api/nodes.");
+    return;
+  }
+  renderNodeDetail(selectedNode);
+}
+
+function buildDetailHeader(
+  titleText: string,
+  statusText: string,
+  severity: CheckSeverity | "idle",
+  sessionIdForOpen: string | null
+): HTMLDivElement {
+  const header = el("div", "detail-header");
+  const left = el("div");
+  left.append(el("h2", "detail-title", titleText));
+
+  const statusLine = el("div", "detail-status-line");
+  statusLine.append(statusDot(severity), el("span", undefined, statusText));
+  left.append(statusLine);
+
+  const openBtn = el("button", "btn", "↗ Open Terminal");
+  openBtn.type = "button";
+  openBtn.addEventListener("click", () => {
+    void openRemoteInBrowser(sessionIdForOpen);
+  });
+
+  header.append(left, openBtn);
+  return header;
+}
+
+function buildKvCard(rows: ReadonlyArray<[string, string]>): HTMLDivElement {
+  const card = el("div", "card kv-card");
+  for (const [label, value] of rows) {
+    const row = el("div", "kv-row");
+    row.append(el("div", "kv-value", value), el("div", "kv-key", label));
+    card.append(row);
+  }
+  return card;
+}
+
+function buildLatencySection(): HTMLDivElement {
+  const sec = el("div", "section-block");
+  sec.append(el("h3", "section-label", "Latency"));
+  const card = el("div", "card");
+  const row = el("div", "btn-row");
+
+  const pingBtn = el("button", "btn-primary", state.latencyBusy ? "Pinging..." : "Ping");
+  pingBtn.type = "button";
+  pingBtn.disabled = state.latencyBusy;
+  pingBtn.addEventListener("click", () => {
+    void measureLatency();
+  });
+
+  const msg = el(
+    "span",
+    state.latency
+      ? state.latency.ok
+        ? "latency-msg is-ok"
+        : "latency-msg is-err"
+      : "latency-msg",
+    state.latency ? state.latency.message : "Ready to measure"
+  );
+
+  row.append(pingBtn, msg);
+
+  if (state.latency && !state.latency.ok) {
+    const fixBtn = el("button", "btn btn-xs", "Troubleshoot");
+    fixBtn.type = "button";
+    fixBtn.addEventListener("click", () => {
+      state.activeTab = "diagnostics";
+      void runDiagnostics();
+    });
+    row.append(fixBtn);
+  }
+
+  card.append(row);
+  sec.append(card);
+  return sec;
+}
+
+function renderSessionDetail(s: SessionRecord): void {
+  const running = isSessionRunning(s);
+  const children: Node[] = [];
+
+  children.push(
+    buildDetailHeader(
+      getSessionDisplayName(s),
+      running ? "Running" : s.suspended ? "Suspended" : (s.status ?? "Stopped"),
+      running ? "ok" : "idle",
+      s.id
+    )
+  );
+
+  const connSec = el("div", "section-block");
+  connSec.append(el("h3", "section-label", "Connection"));
+  const kvRows: Array<[string, string]> = [
+    ["Gateway URL", sanitizeGatewayUrl(state.gatewayUrl)],
+  ];
+  if (state.remoteUrl) {
+    kvRows.push(["Remote Tailscale URL", state.remoteUrl]);
+  }
+  kvRows.push(
+    ["Node ID (owner_node_id)", s.owner_node_id || state.gatewayTitle],
+    ["Session ID", s.id],
+    ["Active agent", s.agent_label || s.active_agent || "None"]
+  );
+  connSec.append(buildKvCard(kvRows));
+  children.push(connSec);
+
+  // Session Controls
+  const ctrlSec = el("div", "section-block");
+  ctrlSec.append(el("h3", "section-label", "Session controls"));
+  const ctrlCard = el("div", "card");
+  const btnRow = el("div", "btn-row");
+
+  const connectBtn = el("button", "btn-primary", "Connect");
+  connectBtn.type = "button";
+  connectBtn.addEventListener("click", () => {
+    void openRemoteInBrowser(s.id);
+  });
+
+  const suspendBtn = el("button", "btn", "Suspend");
+  suspendBtn.type = "button";
+  suspendBtn.addEventListener("click", async () => {
+    suspendBtn.disabled = true;
     try {
-      const healthRes = await fetch(gwUrl("/health"), { cache: "no-store" });
-      gatewayOnline = healthRes.ok;
-      if (!healthRes.ok) {
-        gatewayError = `Health check HTTP ${healthRes.status}`;
-      }
-      const [devs, sess, nodeList] = await Promise.all([
-        apiJson<DeviceInfo[]>("/api/devices"),
-        apiJson<SessionInfo[]>("/api/sessions"),
-        apiJson<ClusterNodeInfo[]>("/api/nodes"),
-      ]);
-      devices = devs;
-      sessions = sess;
-      nodes = nodeList;
-      authRequired = false;
-      authRejected = false;
-      gatewayOnline = true;
-      gatewayError = "";
-      if (!controlWs && token) syncControlWs();
+      await apiFetchJson<void>(`/api/sessions/${encodeURIComponent(s.id)}/suspend`, {
+        method: "POST",
+      });
+      await refreshGatewayData();
     } catch (err) {
-      if (err instanceof RestError && (err.status === 401 || err.status === 403)) {
-        authRequired = true;
-        authRejected = token.length > 0;
-        gatewayOnline = true;
-        gatewayError = "";
-      } else {
-        gatewayOnline = false;
-        gatewayError = err instanceof Error ? err.message : "Gateway unreachable";
-      }
-    } finally {
-      activeRefresh = null;
-      renderHeader();
-      renderList();
+      state.lastFetchError = `Suspend failed: ${String(err)}`;
       renderDetail();
     }
-  })();
-  return activeRefresh;
-}
+  });
 
-function syncNavButtons(): void {
-  for (const btn of document.querySelectorAll<HTMLButtonElement>(".nav button[data-tab]")) {
-    btn.setAttribute("aria-current", String(btn.dataset.tab === tab));
-  }
-}
-
-for (const btn of document.querySelectorAll<HTMLButtonElement>(".nav button[data-tab]")) {
-  btn.onclick = () => {
-    const next = btn.dataset.tab as ConsoleTab | undefined;
-    if (!next) return;
-    tab = next;
-    syncNavButtons();
-    renderList();
-    renderDetail();
-  };
-}
-
-$<HTMLInputElement>("q").oninput = () => {
-  renderList();
-  renderDetail();
-};
-
-function renderStartupControls(): void {
-  const wrap = $("startup-wrap");
-  if (!tauriApi || !desktopStatus) {
-    wrap.hidden = true;
-    return;
-  }
-  wrap.hidden = false;
-  const status = desktopStatus;
-
-  const autoBtn = el(
-    "button",
-    status.auto_start_gateway ? "btn pri" : "btn",
-    status.auto_start_gateway ? "Auto-start gateway: ON" : "Auto-start gateway: OFF",
-  );
-  autoBtn.type = "button";
-  autoBtn.onclick = async () => {
-    autoBtn.disabled = true;
+  const killBtn = el("button", "btn-danger", "Kill session");
+  killBtn.type = "button";
+  killBtn.addEventListener("click", async () => {
+    if (!window.confirm(`Kill session '${getSessionDisplayName(s)}' (${s.id})?`)) return;
+    killBtn.disabled = true;
     try {
-      desktopStatus = await tauriApi.invoke<TauriConsoleStatus>("set_autostart_gateway", {
-        enabled: !status.auto_start_gateway,
+      await apiFetchJson<void>(`/api/sessions/${encodeURIComponent(s.id)}`, {
+        method: "DELETE",
       });
-      renderStartupControls();
-    } finally {
-      autoBtn.disabled = false;
+      await refreshGatewayData();
+    } catch (err) {
+      state.lastFetchError = `Kill failed: ${String(err)}`;
+      renderDetail();
     }
-  };
+  });
 
-  const buttons: HTMLElement[] = [autoBtn];
-  if (status.windows_startup_enabled !== null) {
-    const winOn = status.windows_startup_enabled;
-    const winBtn = el(
-      "button",
-      winOn ? "btn pri" : "btn",
-      winOn ? "Windows logon startup: ON" : "Windows logon startup: OFF",
-    );
-    winBtn.type = "button";
-    winBtn.onclick = async () => {
-      winBtn.disabled = true;
-      try {
-        desktopStatus = await tauriApi.invoke<TauriConsoleStatus>("set_windows_startup", {
-          enabled: !winOn,
-        });
-        renderStartupControls();
-      } finally {
-        winBtn.disabled = false;
-      }
-    };
-    buttons.push(winBtn);
+  btnRow.append(connectBtn, suspendBtn, killBtn);
+  ctrlCard.append(btnRow);
+  if (state.lastFetchError) {
+    ctrlCard.append(el("p", "startup-error", state.lastFetchError));
   }
+  ctrlSec.append(ctrlCard);
+  children.push(ctrlSec);
 
-  const note = el(
-    "div",
-    "pair",
-    "Console runs as master control. Turn the top-left switch ON to start Oxidite, or open terminals in your browser.",
-  );
-  $("startup-ctl").replaceChildren(...buttons, note);
+  children.push(buildLatencySection());
+  detailPaneEl.replaceChildren(...children);
 }
 
-$<HTMLButtonElement>("master").onclick = async () => {
-  if (tauriApi) {
-    const masterBtn = $<HTMLButtonElement>("master");
-    masterBtn.disabled = true;
+function renderDeviceDetail(d: DeviceRecord): void {
+  const children: Node[] = [];
+  const sev: CheckSeverity | "idle" = d.revoked ? "error" : d.connected ? "ok" : "idle";
+  const statusLabel = d.revoked ? "Revoked" : d.connected ? "Connected" : "Offline";
+
+  children.push(buildDetailHeader(getDeviceDisplayName(d), statusLabel, sev, null));
+
+  const connSec = el("div", "section-block");
+  connSec.append(el("h3", "section-label", "Connection"));
+  const kvRows: Array<[string, string]> = [
+    ["Gateway URL", sanitizeGatewayUrl(state.gatewayUrl)],
+  ];
+  if (state.remoteUrl) {
+    kvRows.push(["Remote Tailscale URL", state.remoteUrl]);
+  }
+  kvRows.push(
+    ["Node ID (owner_node_id)", state.gatewayTitle],
+    ["Device ID", d.id],
+    ["Last seen", formatRelativeTime(d.last_seen ?? d.created_at)]
+  );
+  connSec.append(buildKvCard(kvRows));
+  children.push(connSec);
+
+  children.push(buildDeviceControlsSection(d));
+  children.push(buildLatencySection());
+  detailPaneEl.replaceChildren(...children);
+}
+
+function renderDeviceEmptyOrPairingDetail(): void {
+  const children: Node[] = [
+    buildDetailHeader(
+      "Devices",
+      state.gatewayRunning ? "Gateway running" : "Disconnected",
+      state.gatewayRunning ? "ok" : "error",
+      null
+    ),
+    buildDeviceControlsSection(null),
+    buildLatencySection(),
+  ];
+  detailPaneEl.replaceChildren(...children);
+}
+
+function buildDeviceControlsSection(device: DeviceRecord | null): HTMLDivElement {
+  const sec = el("div", "section-block");
+  sec.append(el("h3", "section-label", "Device controls"));
+  const card = el("div", "card");
+  const row = el("div", "btn-row");
+
+  const genBtn = el("button", "btn-primary", "Generate pairing link");
+  genBtn.type = "button";
+  genBtn.disabled = !state.gatewayRunning;
+  genBtn.addEventListener("click", async () => {
+    genBtn.disabled = true;
+    state.pairingError = null;
     try {
-      if (!masterConnected) {
-        const st = await tauriApi.invoke<TauriConsoleStatus>("start_gateway");
-        desktopStatus = st;
-        gatewayOrigin = st.origin;
-        if (st.token) storeToken(st.token);
-        masterConnected = st.running;
-        syncControlWs();
-        await refreshAll();
-      } else {
-        disconnectControlWs();
-        const st = await tauriApi.invoke<TauriConsoleStatus>("stop_gateway");
-        desktopStatus = st;
-        masterConnected = st.running;
-        if (!masterConnected) {
-          gatewayOnline = false;
-          devices = [];
-          sessions = [];
-          nodes = [];
-        }
-        renderHeader();
-        renderList();
+      const grant = await apiFetchJson<DeviceGrantResponse>("/api/devices/grant", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ttl_secs: 300 }),
+      });
+      const base = resolvePreferredCopyUrl(state);
+      const rawGrant = grant.grant ?? grant.token ?? grant.code ?? null;
+      state.pairingLink =
+        grant.share_url ?? grant.url ?? (rawGrant ? `${base}/#pair=${encodeURIComponent(rawGrant)}` : null);
+    } catch (err) {
+      state.pairingError = `Failed to generate pairing link: ${String(err)}`;
+    } finally {
+      renderDetail();
+    }
+  });
+
+  const copyPairBtn = el("button", "btn", "Copy pairing link");
+  copyPairBtn.type = "button";
+  copyPairBtn.disabled = !state.pairingLink;
+  copyPairBtn.addEventListener("click", async () => {
+    if (!state.pairingLink) return;
+    try {
+      await navigator.clipboard.writeText(state.pairingLink);
+      showCopyFeedback("Copied");
+    } catch {
+      showCopyFeedback("Copy failed");
+    }
+  });
+
+  row.append(genBtn, copyPairBtn);
+
+  if (device) {
+    const revokeBtn = el("button", "btn-danger", "Revoke device");
+    revokeBtn.type = "button";
+    revokeBtn.addEventListener("click", async () => {
+      if (!window.confirm(`Revoke device '${getDeviceDisplayName(device)}' (${device.id})?`)) return;
+      revokeBtn.disabled = true;
+      try {
+        await apiFetchJson<void>(`/api/devices/${encodeURIComponent(device.id)}`, {
+          method: "DELETE",
+        });
+        await refreshGatewayData();
+      } catch (err) {
+        state.pairingError = `Revoke failed: ${String(err)}`;
         renderDetail();
       }
-    } finally {
-      masterBtn.disabled = false;
-      renderStartupControls();
-    }
-    return;
+    });
+    row.append(revokeBtn);
   }
 
-  masterConnected = !masterConnected;
-  if (masterConnected) {
-    syncControlWs();
-    async function initConsole(): Promise<void> {
-  if (tauriApi) {
-    const st = await tauriApi.invoke<TauriConsoleStatus>("get_console_status");
-    desktopStatus = st;
-    gatewayOrigin = st.origin;
-    if (st.token) storeToken(st.token);
-    masterConnected = st.running;
-    renderStartupControls();
-    if (!masterConnected) {
-      renderHeader();
-      renderList();
-      renderDetail();
-      return;
-    }
+  card.append(row);
+  card.append(
+    el(
+      "p",
+      "helper-note",
+      "Links are single-use (300s TTL) and expire after the first connection."
+    )
+  );
+  if (state.pairingLink) {
+    card.append(el("div", "pairing-box", state.pairingLink));
   }
-  await refreshAll();
+  if (state.pairingError) {
+    card.append(el("p", "startup-error", state.pairingError));
+  }
+  sec.append(card);
+  return sec;
 }
 
-void initConsole();
+function renderNodeDetail(n: NodeRecord): void {
+  const children: Node[] = [
+    buildDetailHeader(
+      n.is_self ? `${n.node_id} (local)` : n.node_id,
+      n.healthy ? "Healthy" : "Unreachable",
+      n.healthy ? "ok" : "error",
+      null
+    ),
+  ];
+
+  const sec = el("div", "section-block");
+  sec.append(el("h3", "section-label", "Cluster Node"));
+  sec.append(
+    buildKvCard([
+      ["Node ID", n.node_id],
+      ["Peer URL", n.peer_url],
+      ["Role", n.is_self ? "Self (local gateway)" : "Cluster peer"],
+      ["Health", n.healthy ? "Healthy" : "Unhealthy"],
+    ])
+  );
+  children.push(sec);
+  children.push(buildLatencySection());
+  detailPaneEl.replaceChildren(...children);
+}
+
+function renderNoSelectionDetail(title: string, subtitle: string): void {
+  const children: Node[] = [
+    buildDetailHeader(
+      title,
+      state.gatewayRunning ? "Gateway running" : "Disconnected",
+      state.gatewayRunning ? "ok" : "error",
+      null
+    ),
+  ];
+  const card = el("div", "card");
+  card.append(el("div", "diag-summary", subtitle));
+  if (state.lastFetchError) {
+    card.append(el("p", "startup-error", state.lastFetchError));
+  }
+  const btnRow = el("div", "btn-row mt-sm");
+
+  if (!state.gatewayRunning && hasTauriIpc()) {
+    const startBtn = el("button", "btn-primary", "Start Gateway");
+    startBtn.type = "button";
+    startBtn.addEventListener("click", () => {
+      void toggleGatewayPower();
+    });
+    btnRow.append(startBtn);
+  }
+  const diagOpenBtn = el("button", "btn", "Run Diagnostics");
+  diagOpenBtn.type = "button";
+  diagOpenBtn.addEventListener("click", () => {
+    state.activeTab = "diagnostics";
+    void runDiagnostics();
+  });
+  btnRow.append(diagOpenBtn);
+  card.append(btnRow);
+
+  children.push(card, buildLatencySection());
+  detailPaneEl.replaceChildren(...children);
+}
+
+function renderDiagnosticsDetail(): void {
+  const children: Node[] = [];
+  const report = state.diagnostics;
+  const issueCount = report?.checks.filter((c) => c.status !== "ok").length ?? 0;
+
+  const header = el("div", "detail-header");
+  const left = el("div");
+  left.append(el("h2", "detail-title", "Diagnostics & Troubleshooter"));
+
+  const statusLine = el("div", "detail-status-line");
+  const sev: CheckSeverity = state.diagnosticsRunning
+    ? "warn"
+    : issueCount === 0 && report !== null
+      ? "ok"
+      : "error";
+  const statusText = state.diagnosticsRunning
+    ? "Running checks..."
+    : report === null
+      ? "Not run yet"
+      : issueCount === 0
+        ? "All checks passing"
+        : `${issueCount} issue${issueCount === 1 ? "" : "s"} detected`;
+  statusLine.append(statusDot(sev), el("span", undefined, statusText));
+  left.append(statusLine);
+
+  const rightBtns = el("div", "btn-row");
+  const rerunBtn = el("button", "btn-primary", state.diagnosticsRunning ? "Checking..." : "Run Diagnostics");
+  rerunBtn.type = "button";
+  rerunBtn.disabled = state.diagnosticsRunning;
+  rerunBtn.addEventListener("click", () => {
+    void runDiagnostics();
+  });
+
+  const prereqBtn = el("button", "btn", "Prerequisites");
+  prereqBtn.type = "button";
+  prereqBtn.disabled = !hasTauriIpc();
+  prereqBtn.addEventListener("click", () => {
+    void openPrerequisitesModal(false);
+  });
+
+  rightBtns.append(prereqBtn, rerunBtn);
+  header.append(left, rightBtns);
+  children.push(header);
+
+  // Active endpoints summary card
+  const endSec = el("div", "section-block");
+  endSec.append(el("h3", "section-label", "Detected Endpoints"));
+  endSec.append(
+    buildKvCard([
+      ["Local Gateway URL", sanitizeGatewayUrl(state.gatewayUrl)],
+      ["Tailscale Serve Remote URL", state.remoteUrl ?? "Not configured"],
+    ])
+  );
+  children.push(endSec);
+
+  // Checks list with 1-click fixes
+  const checkSec = el("div", "section-block");
+  checkSec.append(el("h3", "section-label", "System Checks & 1-Click Fixes"));
+  const list = el("div", "diag-list");
+
+  const checks: readonly DiagnosticCheck[] = report?.checks ?? [];
+  if (checks.length === 0) {
+    const emptyCard = el("div", "card", state.diagnosticsRunning ? "Running checks..." : "No diagnostic results yet.");
+    list.append(emptyCard);
   } else {
-    disconnectControlWs();
-    renderHeader();
+    for (const check of checks) {
+      const card = el("div", "diag-card");
+      card.id = `diag-card-${check.id}`;
+
+      const main = el("div", "diag-main");
+      main.append(statusDot(check.status));
+      const content = el("div", "diag-content");
+      content.append(
+        el("div", "diag-title", check.title),
+        el("div", "diag-summary", check.summary)
+      );
+      if (check.detail) {
+        content.append(el("div", "diag-detail", check.detail));
+      }
+      main.append(content);
+
+      const actions = el("div", "diag-actions");
+      const badgeCls =
+        check.status === "ok"
+          ? "badge is-ok"
+          : check.status === "warn"
+            ? "badge is-warn"
+            : "badge is-err";
+      actions.append(el("span", badgeCls, check.status));
+
+      if (check.fix_id && check.fix_label && hasTauriIpc()) {
+        const fixId = check.fix_id;
+        const fixBtn = el(
+          "button",
+          "btn-primary btn-xs",
+          state.fixingIssueId === fixId ? "Fixing..." : check.fix_label
+        );
+        fixBtn.type = "button";
+        fixBtn.disabled = state.fixingIssueId !== null;
+        fixBtn.addEventListener("click", () => {
+          void runDiagnosticFix(fixId);
+        });
+        actions.append(fixBtn);
+      }
+
+      card.append(main, actions);
+      list.append(card);
+    }
+  }
+
+  checkSec.append(list);
+  children.push(checkSec);
+
+  if (state.lastFixLog) {
+    const logSec = el("div", "section-block");
+    logSec.append(el("h3", "section-label", "Last Action Output"));
+    logSec.append(el("pre", "diag-log", state.lastFixLog));
+    children.push(logSec);
+  }
+
+  children.push(buildLatencySection());
+  detailPaneEl.replaceChildren(...children);
+}
+
+function renderAll(): void {
+  applyTheme();
+  renderHeader();
+  renderSidebar();
+  renderStartupCard();
+  renderList();
+  renderDetail();
+}
+
+// ---------------------------------------------------------------------------
+// Static Icon Hydration & Event Wiring
+// ---------------------------------------------------------------------------
+function initIconsAndEvents(): void {
+  copyGwBtn.replaceChildren(ICONS.copy());
+  diagBtn.replaceChildren(ICONS.pulse());
+  qlIconEl.replaceChildren(ICONS.globe());
+  qlPlayBtn.replaceChildren(ICONS.play());
+  byId("nav-icon-devices").replaceChildren(ICONS.devices());
+  byId("nav-icon-sessions").replaceChildren(ICONS.terminal());
+  byId("nav-icon-nodes").replaceChildren(ICONS.nodes());
+  byId("nav-icon-diagnostics").replaceChildren(ICONS.pulse());
+  byId("search-icon").replaceChildren(ICONS.search());
+  listRefreshBtn.replaceChildren(ICONS.refresh());
+  prereqCloseBtn.replaceChildren(ICONS.close());
+
+  gwPowerBtn.addEventListener("click", () => {
+    void toggleGatewayPower();
+  });
+
+  copyGwBtn.addEventListener("click", () => {
+    void copyRemoteGatewayUrl();
+  });
+
+  diagBtn.addEventListener("click", () => {
+    state.activeTab = "diagnostics";
+    renderAll();
+    void runDiagnostics();
+    detailPaneEl.scrollTo({ top: 0, behavior: "smooth" });
+  });
+
+  themeBtn.addEventListener("click", () => {
+    state.theme = nextTheme(state.theme);
+    saveTheme(state.theme);
+    applyTheme();
+  });
+
+  const handleQuickLaunch = () => {
+    void openRemoteInBrowser(null);
+  };
+  quickLaunchCard.addEventListener("click", handleQuickLaunch);
+  quickLaunchCard.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      handleQuickLaunch();
+    }
+  });
+  qlPlayBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    handleQuickLaunch();
+  });
+
+  for (const btn of navButtons) {
+    btn.addEventListener("click", () => {
+      const tab = btn.dataset.tab as ConsoleTab | undefined;
+      if (!tab) return;
+      state.activeTab = tab;
+      state.searchQuery = "";
+      searchInput.value = "";
+      renderAll();
+      if (tab === "diagnostics" && state.diagnostics === null) {
+        void runDiagnostics();
+      }
+    });
+  }
+
+  listRefreshBtn.addEventListener("click", () => {
+    if (state.activeTab === "diagnostics") {
+      void runDiagnostics();
+    } else {
+      void refreshGatewayData();
+    }
+  });
+
+  searchInput.addEventListener("input", () => {
+    state.searchQuery = searchInput.value;
     renderList();
-    renderDetail();
-  }
-};
+  });
 
-$<HTMLButtonElement>("copy-gw").onclick = () => {
-  void navigator.clipboard?.writeText(`${location.origin}/`);
-};
+  startupToggleBtn.addEventListener("click", () => {
+    void toggleStartupTask();
+  });
 
-$<HTMLButtonElement>("diag").onclick = () => {
-  void runDiagnostics();
-};
+  startupRegisterBtn.addEventListener("click", () => {
+    void registerStartupTask();
+  });
 
-$<HTMLButtonElement>("ping-btn").onclick = () => {
-  void runDiagnostics();
-};
+  prereqsBtn.addEventListener("click", () => {
+    void openPrerequisitesModal(false);
+  });
 
-$<HTMLButtonElement>("settings").onclick = () => {
-  openTerminalUrl("/#settings");
-};
-
-$<HTMLButtonElement>("theme").onclick = () => {
-  theme = toggleConsoleTheme(theme);
-  document.documentElement.dataset.theme = theme;
-  localStorage.setItem(CONSOLE_THEME_KEY, theme);
-};
-
-$<HTMLButtonElement>("open-term").onclick = () => {
-  openTerminalUrl(buildTerminalSessionHref(pickQuickSession(sessions)?.id ?? null));
-};
-
-$<HTMLFormElement>("tokbar").onsubmit = async (ev) => {
-  ev.preventDefault();
-  const raw = $<HTMLInputElement>("tok-input").value.trim();
-  if (!raw) return;
-  storeToken(raw);
-  $<HTMLInputElement>("tok-input").value = "";
-  authRequired = false;
-  authRejected = false;
-  syncControlWs();
-  await refreshAll();
-};
-
-async function initConsole(): Promise<void> {
-  if (tauriApi) {
-    const st = await tauriApi.invoke<TauriConsoleStatus>("get_console_status");
-    desktopStatus = st;
-    gatewayOrigin = st.origin;
-    if (st.token) storeToken(st.token);
-    masterConnected = st.running;
-    renderStartupControls();
-    if (!masterConnected) {
-      renderHeader();
-      renderList();
-      renderDetail();
-      return;
-    }
-  }
-  await refreshAll();
+  prereqCloseBtn.addEventListener("click", closePrerequisitesModal);
+  prereqModal.addEventListener("click", (e) => {
+    if (e.target === prereqModal) closePrerequisitesModal();
+  });
 }
 
-void initConsole();
-pollTimer = window.setInterval(() => {
-  if (masterConnected && !authRequired && document.visibilityState === "visible") {
-    async function initConsole(): Promise<void> {
-  if (tauriApi) {
-    const st = await tauriApi.invoke<TauriConsoleStatus>("get_console_status");
-    desktopStatus = st;
-    gatewayOrigin = st.origin;
-    if (st.token) storeToken(st.token);
-    masterConnected = st.running;
-    renderStartupControls();
-    if (!masterConnected) {
-      renderHeader();
-      renderList();
-      renderDetail();
-      return;
+// ---------------------------------------------------------------------------
+// Bootstrap
+// ---------------------------------------------------------------------------
+async function bootstrap(): Promise<void> {
+  initIconsAndEvents();
+  renderAll();
+
+  if (hasTauriIpc()) {
+    try {
+      const cfg = await invokeTauri<ConsoleConfigInfo>("get_console_config");
+      state.gatewayUrl = sanitizeGatewayUrl(cfg.gateway_url);
+      state.remoteUrl = cfg.remote_url;
+      state.authToken = cfg.default_token;
+    } catch {
+      // Keep safe default loopback gateway URL
+    }
+  } else if (window.location.origin && !window.location.origin.includes("tauri.localhost")) {
+    state.gatewayUrl = sanitizeGatewayUrl(window.location.origin);
+    try {
+      state.authToken = window.sessionStorage.getItem("oxidite.console_token");
+    } catch {
+      state.authToken = null;
     }
   }
-  await refreshAll();
+
+  await Promise.all([refreshGatewayData(), refreshStartupTaskState(), runDiagnostics()]);
+
+  // First-launch prerequisite check (prompts only once if anything is missing)
+  if (hasTauriIpc()) {
+    let alreadyPrompted = false;
+    try {
+      alreadyPrompted = window.localStorage.getItem("oxidite-prereq-prompted") === "1";
+    } catch {
+      alreadyPrompted = false;
+    }
+    if (!alreadyPrompted) {
+      await openPrerequisitesModal(true);
+    }
+  }
+
+  // Lightweight background refresh while window is visible
+  window.setInterval(() => {
+    if (document.visibilityState === "visible") {
+      void refreshGatewayData();
+    }
+  }, 5000);
 }
 
-void initConsole();
-  }
-}, 4000);
-
-window.addEventListener("beforeunload", () => {
-  if (pollTimer !== undefined) clearInterval(pollTimer);
-  disconnectControlWs();
-});
+void bootstrap();

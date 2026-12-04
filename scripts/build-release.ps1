@@ -1,7 +1,10 @@
-<#
+﻿<#
 .SYNOPSIS
-    Builds a single-file Oxidite release (`oxidited-windows-x64.exe` with embedded web/dist),
-    generates SHA-256 checksums, stamps WinGet 1.10.0 manifests, and optionally builds an MSI via WiX.
+    Builds release artifacts for Oxidite:
+      1. web/dist (including console.html + index.html)
+      2. oxidited.exe (single-file gateway with embedded web/dist)
+      3. oxidite-console.exe (ultra-low-RAM Tauri v2 wry control panel)
+      4. SHA256SUMS.txt, WinGet 1.10.0 manifests, and per-user WiX .msi bundling both executables
 #>
 [CmdletBinding()]
 param(
@@ -15,10 +18,12 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $DistDir = Join-Path $RepoRoot "dist\v$Version"
 $WingetOut = Join-Path $DistDir "winget"
+$ChecksumFile = Join-Path $DistDir "SHA256SUMS.txt"
 
 New-Item -ItemType Directory -Path $DistDir, $WingetOut -Force | Out-Null
+if (Test-Path $ChecksumFile) { Remove-Item $ChecksumFile -Force }
 
-# 1. Build frontend bundle first (embedded at compile time by rust-embed)
+# 1. Build frontend bundle (web/dist with index.html & console.html)
 Write-Host "[1/4] Building web/dist..." -ForegroundColor Cyan
 Push-Location (Join-Path $RepoRoot "web")
 try {
@@ -30,50 +35,81 @@ try {
         & npm ci
         & npm run build
     }
-    if ($LASTEXITCODE -ne 0) { throw "Frontend build failed" }
-} finally { Pop-Location }
+    if ($LASTEXITCODE -ne 0) { throw "Frontend build failed (exit $LASTEXITCODE)" }
+} finally {
+    Pop-Location
+}
 
-# 2. Build single-file release oxidited.exe
-Write-Host "[2/4] Building release oxidited.exe (with embedded web/dist)..." -ForegroundColor Cyan
+$ConsoleHtmlDist = Join-Path $RepoRoot "web\dist\console.html"
+if (-not (Test-Path $ConsoleHtmlDist)) {
+    throw "web/dist/console.html was not emitted by Vite. Ensure vite.config.ts rollupOptions.input includes console.html."
+}
+
+# 2. Build release oxidited.exe and oxidite-console.exe
+Write-Host "[2/4] Building release oxidited.exe and oxidite-console.exe..." -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
     & cargo build --release -p oxidite-server --bin oxidited
-    if ($LASTEXITCODE -ne 0) { throw "Cargo release build failed" }
-} finally { Pop-Location }
+    if ($LASTEXITCODE -ne 0) { throw "oxidited build failed (exit $LASTEXITCODE)" }
 
-$BuiltExe = Join-Path $RepoRoot "target\release\oxidited.exe"
-$OutExe = Join-Path $DistDir "oxidited-windows-x64.exe"
-Copy-Item -Path $BuiltExe -Destination $OutExe -Force
-
-$sha256 = (Get-FileHash -Path $OutExe -Algorithm SHA256).Hash
-Set-Content -Path (Join-Path $DistDir "SHA256SUMS.txt") -Value "$sha256  oxidited-windows-x64.exe" -Encoding UTF8
-$sizeMb = [Math]::Round((Get-Item $OutExe).Length / 1MB, 2)
-Write-Host "    Built $OutExe ($sizeMb MB, SHA256: $sha256)" -ForegroundColor Green
-
-# 3. Stamp WinGet 1.10.0 manifests
-Write-Host "[3/4] Generating WinGet 1.10.0 manifests..." -ForegroundColor Cyan
-$TemplateDir = Join-Path $RepoRoot "packaging\winget"
-foreach ($file in Get-ChildItem -Path $TemplateDir -Filter "*.yaml") {
-    $content = Get-Content -Path $file.FullName -Raw
-    $content = $content.Replace("__VERSION__", $Version).Replace("__SHA256__", $sha256)
-    Set-Content -Path (Join-Path $WingetOut $file.Name) -Value $content -Encoding UTF8 -NoNewline
+    & cargo build --release -p oxidite-console --bin oxidite-console
+    if ($LASTEXITCODE -ne 0) { throw "oxidite-console build failed (exit $LASTEXITCODE)" }
+} finally {
+    Pop-Location
 }
 
-# 4. Optional MSI build via WiX Toolset v5/v6/v7 (`wix` CLI)
+$GatewayBuilt = Join-Path $RepoRoot "target\release\oxidited.exe"
+$ConsoleBuilt = Join-Path $RepoRoot "target\release\oxidite-console.exe"
+if (-not (Test-Path $GatewayBuilt)) { throw "Missing built binary: $GatewayBuilt" }
+if (-not (Test-Path $ConsoleBuilt)) { throw "Missing built binary: $ConsoleBuilt" }
+
+# 3. Copy standalone .exe release artifacts, compute SHA-256, and stamp WinGet 1.10.0 manifests
+Write-Host "[3/4] Packaging standalone executables, checksums, and WinGet manifests..." -ForegroundColor Cyan
+$OutGateway = Join-Path $DistDir "oxidited-windows-x64.exe"
+$OutConsole = Join-Path $DistDir "oxidite-console-windows-x64.exe"
+Copy-Item -Path $GatewayBuilt -Destination $OutGateway -Force
+Copy-Item -Path $ConsoleBuilt -Destination $OutConsole -Force
+
+$GatewaySha = ""
+foreach ($artifact in @($OutGateway, $OutConsole)) {
+    $hash = (Get-FileHash -Path $artifact -Algorithm SHA256).Hash
+    if ($artifact -eq $OutGateway) { $GatewaySha = $hash }
+    $name = Split-Path -Leaf $artifact
+    $mb = [Math]::Round((Get-Item $artifact).Length / 1MB, 2)
+    Add-Content -Path $ChecksumFile -Value "$hash  $name" -Encoding UTF8
+    Write-Host "    $name ($mb MB) — $hash" -ForegroundColor Green
+}
+
+$TemplateDir = Join-Path $RepoRoot "packaging\winget"
+if (Test-Path $TemplateDir) {
+    foreach ($file in Get-ChildItem -Path $TemplateDir -Filter "*.yaml") {
+        $content = Get-Content -Path $file.FullName -Raw
+        $content = $content.Replace("__VERSION__", $Version).Replace("__SHA256__", $GatewaySha)
+        Set-Content -Path (Join-Path $WingetOut $file.Name) -Value $content -Encoding UTF8 -NoNewline
+    }
+}
+
+# 4. Optional per-user WiX MSI bundling both binaries + Start Menu & Desktop shortcuts
 if ($BuildMsi) {
     if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
         throw "WiX CLI ('wix') not found. Install via: dotnet tool install --global wix"
     }
-    Write-Host "[4/4] Building MSI installer via WiX..." -ForegroundColor Cyan
+    Write-Host "[4/4] Building per-user MSI installer via WiX..." -ForegroundColor Cyan
     $WxsPath = Join-Path $RepoRoot "packaging\wix\Oxidite.wxs"
     $MsiOut = Join-Path $DistDir "oxidite-$Version-x64.msi"
-    & wix build $WxsPath -d "Version=$Version" -d "BinPath=$BuiltExe" -o $MsiOut
+    & wix build $WxsPath `
+        -d "Version=$Version" `
+        -d "GatewayBinPath=$GatewayBuilt" `
+        -d "ConsoleBinPath=$ConsoleBuilt" `
+        -o $MsiOut
     if ($LASTEXITCODE -ne 0) { throw "WiX MSI build failed" }
+
     $msiSha = (Get-FileHash -Path $MsiOut -Algorithm SHA256).Hash
-    Add-Content -Path (Join-Path $DistDir "SHA256SUMS.txt") -Value "$msiSha  oxidite-$Version-x64.msi" -Encoding UTF8
-    Write-Host "    Built $MsiOut (SHA256: $msiSha)" -ForegroundColor Green
+    $msiName = Split-Path -Leaf $MsiOut
+    Add-Content -Path $ChecksumFile -Value "$msiSha  $msiName" -Encoding UTF8
+    Write-Host "    $msiName — $msiHash" -ForegroundColor Green
 } else {
     Write-Host "[4/4] Skipping MSI build (pass -BuildMsi to include WiX MSI)." -ForegroundColor DarkGray
 }
 
-Write-Host "`nRelease artifacts ready in $DistDir" -ForegroundColor Green
+Write-Host "`nRelease bundle ready in $DistDir" -ForegroundColor Green

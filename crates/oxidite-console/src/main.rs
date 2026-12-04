@@ -1,359 +1,1310 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use anyhow::{Context, Result};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use oxidite_server::runner::{RunningGateway, start_from_env};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
-use tauri::{Manager, RunEvent, State, Url, WebviewUrl, WebviewWindowBuilder};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::sync::Mutex;
-
-const DEFAULT_PORT: u16 = 3030;
-const LOW_RAM_BROWSER_ARGS: &str = "--renderer-process-limit=1 --js-flags=--max-old-space-size=64 --disable-background-networking --disable-default-apps --no-first-run";
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct ConsolePrefs {
-    #[serde(default)]
-    auto_start_gateway: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct ConsoleStatus {
-    running: bool,
-    managed: bool,
-    origin: String,
-    token: Option<String>,
-    auto_start_gateway: bool,
-    windows_startup_enabled: Option<bool>,
-}
-
-struct ConsoleState {
-    runtime: tokio::runtime::Runtime,
-    embedded: Arc<Mutex<Option<RunningGateway>>>,
-}
-
-fn prefs_path() -> PathBuf {
-    let base = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join(".oxidite");
-    let _ = std::fs::create_dir_all(&dir);
-    dir.join("console.json")
-}
-
-fn load_prefs() -> ConsolePrefs {
-    let path = prefs_path();
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
-}
-
-fn save_prefs(prefs: &ConsolePrefs) -> Result<()> {
-    let path = prefs_path();
-    let json = serde_json::to_string_pretty(prefs)?;
-    std::fs::write(path, json)?;
-    Ok(())
-}
-
-fn webview_data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("Oxidite").join("ConsoleWebView");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
-
-fn preferred_port() -> u16 {
-    std::env::var("OXIDITE_PORT")
-        .ok()
-        .and_then(|p| p.trim().parse::<u16>().ok())
-        .unwrap_or(DEFAULT_PORT)
-}
-
-fn configured_origin() -> String {
-    if let Ok(explicit) = std::env::var("OXIDITE_GATEWAY_URL")
-        && let Ok(url) = Url::parse(explicit.trim().trim_end_matches('/'))
-    {
-        return url.origin().ascii_serialization();
-    }
-    format!("http://127.0.0.1:{}", preferred_port())
-}
-
-/// Probes `http://<addr>/health` with a short timeout to detect an already-running `oxidited`.
-async fn probe_loopback_health(addr: SocketAddr) -> bool {
-    let connect = tokio::time::timeout(Duration::from_millis(250), TcpStream::connect(addr)).await;
-    let Ok(Ok(mut stream)) = connect else {
-        return false;
-    };
-    let req = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).await.is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 64];
-    let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(250), stream.read(&mut buf)).await
-    else {
-        return false;
-    };
-    let head = String::from_utf8_lossy(&buf[..n]);
-    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
-}
 
 #[cfg(windows)]
-fn query_windows_startup_task() -> Option<bool> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("schtasks")
-        .args(["/Query", "/TN", "OxiditeGateway", "/FO", "LIST"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("Scheduled Task State:") {
-            return Some(rest.trim().eq_ignore_ascii_case("Enabled"));
-        }
-    }
-    Some(true)
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+const DEFAULT_GATEWAY_HOST: &str = "127.0.0.1";
+const DEFAULT_GATEWAY_PORT: u16 = 3030;
+const SCHEDULED_TASK_NAME: &str = "OxiditeGateway";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsoleConfigInfo {
+    pub gateway_url: String,
+    pub remote_url: Option<String>,
+    pub default_token: Option<String>,
 }
 
-#[cfg(not(windows))]
-fn query_windows_startup_task() -> Option<bool> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticCheck {
+    pub id: String,
+    pub title: String,
+    pub status: String, // "ok" | "warn" | "error"
+    pub summary: String,
+    pub detail: String,
+    pub fix_id: Option<String>,
+    pub fix_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsReport {
+    pub gateway_url: String,
+    pub gateway_running: bool,
+    pub remote_url: Option<String>,
+    pub checks: Vec<DiagnosticCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FixActionResult {
+    pub ok: bool,
+    pub message: String,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartupTaskState {
+    pub task_name: String,
+    pub exists: bool,
+    pub enabled: bool,
+    pub raw_state: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrerequisiteStatus {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+    pub version: Option<String>,
+    pub winget_id: String,
+    pub winget_command: String,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrerequisitesReport {
+    pub winget_available: bool,
+    pub items: Vec<PrerequisiteStatus>,
+}
+
+struct ConsoleRuntimeState {
+    runtime: tokio::runtime::Runtime,
+    embedded: Arc<Mutex<Option<RunningGateway>>>,
+    managed_token: Arc<Mutex<Option<String>>>,
+}
+
+impl ConsoleRuntimeState {
+    fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .expect("failed to start console async runtime");
+        Self {
+            runtime,
+            embedded: Arc::new(Mutex::new(None)),
+            managed_token: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn current_token(&self) -> Option<String> {
+        if let Ok(g) = self.managed_token.lock()
+            && let Some(t) = g.clone()
+        {
+            return Some(t);
+        }
+        std::env::var("OXIDITE_DEVICE_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("OXIDITE_TOKEN").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+fn gateway_host_port() -> (String, u16) {
+    let host = std::env::var("OXIDITE_HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("tauri.localhost"))
+        .unwrap_or_else(|| DEFAULT_GATEWAY_HOST.to_string());
+
+    let port = std::env::var("OXIDITE_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_GATEWAY_PORT);
+
+    (host, port)
+}
+
+fn gateway_base_url() -> String {
+    let (host, port) = gateway_host_port();
+    format!("http://{host}:{port}")
+}
+
+fn hidden_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn run_capture(program: &str, args: &[&str]) -> Result<(bool, String, String), String> {
+    let output = hidden_command(program)
+        .args(args)
+        .output()
+        .map_err(|e| format!("Failed to launch '{program}': {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Ok((output.status.success(), stdout, stderr))
+}
+
+fn run_powershell(script: &str) -> Result<(bool, String, String), String> {
+    run_capture(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ],
+    )
+}
+
+/// Minimal zero-dependency HTTP/1.1 GET probe against loopback gateway endpoints.
+fn probe_gateway_http(path: &str) -> Result<(u16, String), String> {
+    let (host, port) = gateway_host_port();
+    let connect_host = if host == "localhost" {
+        "127.0.0.1"
+    } else {
+        &host
+    };
+    let addr: SocketAddr = format!("{connect_host}:{port}")
+        .parse()
+        .map_err(|e| format!("Invalid gateway address {connect_host}:{port}: {e}"))?;
+
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(900))
+        .map_err(|e| format!("TCP connect failed ({addr}): {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(900)));
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nUser-Agent: oxidite-console\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("Write failed: {e}"))?;
+
+    let mut buf = Vec::with_capacity(512);
+    let _ = stream.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let status_line = text.lines().next().unwrap_or("");
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("Malformed HTTP response from {path}"))?;
+
+    Ok((code, status_line.to_string()))
+}
+
+/// Checks `/ws` endpoint reachability via raw HTTP upgrade handshake probe.
+fn probe_gateway_ws_endpoint() -> Result<u16, String> {
+    let (host, port) = gateway_host_port();
+    let connect_host = if host == "localhost" {
+        "127.0.0.1"
+    } else {
+        &host
+    };
+    let addr: SocketAddr = format!("{connect_host}:{port}")
+        .parse()
+        .map_err(|e| format!("Invalid address: {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(900))
+        .map_err(|e| format!("WS TCP connect failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(900)));
+
+    let req = format!(
+        "GET /ws HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: http://{host}:{port}\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("WS probe write failed: {e}"))?;
+
+    let mut buf = [0u8; 256];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| "No HTTP status from /ws".to_string())
+}
+
+fn find_oxidited_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("OXIDITE_GATEWAY_BIN") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(if cfg!(windows) {
+            "oxidited.exe"
+        } else {
+            "oxidited"
+        });
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+
+    #[cfg(windows)]
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let installed = PathBuf::from(local_app)
+            .join("Oxidite")
+            .join("bin")
+            .join("oxidited.exe");
+        if installed.is_file() {
+            return Some(installed);
+        }
+    }
+
+    let bin = if cfg!(windows) {
+        "oxidited.exe"
+    } else {
+        "oxidited"
+    };
+    if run_capture(if cfg!(windows) { "where.exe" } else { "which" }, &[bin])
+        .map(|(ok, _, _)| ok)
+        .unwrap_or(false)
+    {
+        return Some(PathBuf::from(bin));
+    }
+
     None
 }
 
-#[cfg(windows)]
-fn set_windows_startup_task(enabled: bool) -> Result<Option<bool>, String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let flag = if enabled { "/ENABLE" } else { "/DISABLE" };
-    let out = std::process::Command::new("schtasks")
-        .args(["/Change", "/TN", "OxiditeGateway", flag])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("failed to run schtasks: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            "OxiditeGateway scheduled task not found".to_string()
-        } else {
-            stderr
-        });
-    }
-    Ok(query_windows_startup_task())
-}
-
-#[cfg(not(windows))]
-fn set_windows_startup_task(_enabled: bool) -> Result<Option<bool>, String> {
-    Ok(None)
-}
-
-async fn current_status(embedded: &Arc<Mutex<Option<RunningGateway>>>) -> ConsoleStatus {
-    let prefs = load_prefs();
-    let guard = embedded.lock().await;
-    if let Some(gw) = guard.as_ref() {
-        return ConsoleStatus {
-            running: true,
-            managed: true,
-            origin: format!("http://{}", gw.addr),
-            token: Some(gw.token.clone()),
-            auto_start_gateway: prefs.auto_start_gateway,
-            windows_startup_enabled: query_windows_startup_task(),
+fn start_gateway_with_state(state: &ConsoleRuntimeState) -> FixActionResult {
+    if probe_gateway_http("/health")
+        .map(|(c, _)| c == 200)
+        .unwrap_or(false)
+    {
+        return FixActionResult {
+            ok: true,
+            message: "Gateway is already running.".to_string(),
+            output: gateway_base_url(),
         };
     }
-    drop(guard);
 
-    let preferred = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), preferred_port());
-    let external_up = probe_loopback_health(preferred).await;
-    ConsoleStatus {
-        running: external_up,
-        managed: false,
-        origin: configured_origin(),
-        token: std::env::var("OXIDITE_TOKEN")
-            .ok()
-            .filter(|t| !t.trim().is_empty()),
-        auto_start_gateway: prefs.auto_start_gateway,
-        windows_startup_enabled: query_windows_startup_task(),
+    if let Some(bin) = find_oxidited_binary() {
+        let (host, port) = gateway_host_port();
+        let user_home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_else(|_| ".".to_string());
+        let data_dir = PathBuf::from(&user_home).join(".oxidite");
+        let _ = std::fs::create_dir_all(&data_dir);
+        let db_path = data_dir.join("oxidite.db");
+
+        let token = state
+            .current_token()
+            .unwrap_or_else(|| format!("oxd_{}", std::process::id()));
+
+        let mut cmd = Command::new(&bin);
+        cmd.env("OXIDITE_HOST", &host)
+            .env("OXIDITE_PORT", port.to_string())
+            .env("OXIDITE_DB_PATH", db_path.to_string_lossy().as_ref())
+            .env("OXIDITE_IDLE_SUSPEND_SECS", "21600")
+            .env("OXIDITE_TOKEN", &token)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        if let Some(remote_url) = detect_tailscale_serve_url() {
+            cmd.env("OXIDITE_ALLOWED_ORIGINS", remote_url);
+        }
+
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+
+        match cmd.spawn() {
+            Ok(_) => {
+                for _ in 0..25 {
+                    if probe_gateway_http("/health")
+                        .map(|(c, _)| c == 200)
+                        .unwrap_or(false)
+                    {
+                        if let Ok(mut guard) = state.managed_token.lock() {
+                            *guard = Some(token);
+                        }
+                        return FixActionResult {
+                            ok: true,
+                            message: format!("Started oxidited at http://{host}:{port}."),
+                            output: bin.display().to_string(),
+                        };
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                return FixActionResult {
+                    ok: false,
+                    message: "Launched oxidited, but /health did not respond within 5s."
+                        .to_string(),
+                    output: format!("Binary: {}", bin.display()),
+                };
+            }
+            Err(e) => {
+                return FixActionResult {
+                    ok: false,
+                    message: format!("Failed to spawn {}: {e}", bin.display()),
+                    output: String::new(),
+                };
+            }
+        }
+    }
+
+    // Fallback: start embedded in-process oxidite-server when standalone oxidited.exe is not present.
+    let (host, port) = gateway_host_port();
+    let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let addr = SocketAddr::new(ip, port);
+    match state.runtime.block_on(start_from_env(Some(addr))) {
+        Ok(gw) => {
+            let tok = gw.token.clone();
+            let bound = gw.addr;
+            if let Ok(mut guard) = state.embedded.lock() {
+                *guard = Some(gw);
+            }
+            if let Ok(mut tguard) = state.managed_token.lock() {
+                *tguard = Some(tok);
+            }
+            FixActionResult {
+                ok: true,
+                message: format!("Started embedded gateway at http://{bound}."),
+                output: "in-process oxidite-server".to_string(),
+            }
+        }
+        Err(e) => FixActionResult {
+            ok: false,
+            message: format!("Failed to start gateway: {e}"),
+            output: String::new(),
+        },
     }
 }
 
-#[tauri::command]
-fn get_console_status(state: State<'_, ConsoleState>) -> ConsoleStatus {
-    state.runtime.block_on(current_status(&state.embedded))
-}
-
-#[tauri::command]
-fn start_gateway(state: State<'_, ConsoleState>) -> Result<ConsoleStatus, String> {
-    state.runtime.block_on(async {
-        {
-            let guard = state.embedded.lock().await;
-            if guard.is_some() {
-                drop(guard);
-                return Ok(current_status(&state.embedded).await);
-            }
-        }
-
-        let preferred = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), preferred_port());
-        if probe_loopback_health(preferred).await {
-            return Ok(current_status(&state.embedded).await);
-        }
-
-        let gw = match start_from_env(Some(preferred)).await {
-            Ok(gw) => gw,
-            Err(_) => {
-                let ephemeral = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-                start_from_env(Some(ephemeral))
-                    .await
-                    .map_err(|e| format!("failed to start gateway: {e}"))?
-            }
+fn stop_gateway_with_state(state: &ConsoleRuntimeState) -> FixActionResult {
+    if let Ok(mut guard) = state.embedded.lock()
+        && let Some(gw) = guard.take()
+    {
+        state.runtime.block_on(gw.shutdown());
+        return FixActionResult {
+            ok: true,
+            message: "Stopped embedded oxidite-server gateway.".to_string(),
+            output: String::new(),
         };
-
-        *state.embedded.lock().await = Some(gw);
-        Ok(current_status(&state.embedded).await)
-    })
-}
-
-#[tauri::command]
-fn stop_gateway(state: State<'_, ConsoleState>) -> ConsoleStatus {
-    state.runtime.block_on(async {
-        let taken = state.embedded.lock().await.take();
-        if let Some(gw) = taken {
-            gw.shutdown().await;
-        }
-        current_status(&state.embedded).await
-    })
-}
-
-#[tauri::command]
-fn set_autostart_gateway(
-    state: State<'_, ConsoleState>,
-    enabled: bool,
-) -> Result<ConsoleStatus, String> {
-    let mut prefs = load_prefs();
-    prefs.auto_start_gateway = enabled;
-    save_prefs(&prefs).map_err(|e| format!("failed to save console preferences: {e}"))?;
-    Ok(state.runtime.block_on(current_status(&state.embedded)))
-}
-
-#[tauri::command]
-fn set_windows_startup(
-    state: State<'_, ConsoleState>,
-    enabled: bool,
-) -> Result<ConsoleStatus, String> {
-    let _ = set_windows_startup_task(enabled)?;
-    Ok(state.runtime.block_on(current_status(&state.embedded)))
-}
-
-#[tauri::command]
-fn open_in_browser(url: String) -> Result<(), String> {
-    let parsed = Url::parse(url.trim()).map_err(|e| format!("invalid URL: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("only http and https URLs can be opened".to_string());
     }
+
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", parsed.as_str()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("failed to open browser: {e}"))?;
+        match run_powershell(
+            "Get-Process -Name oxidited -ErrorAction SilentlyContinue | Stop-Process -Force",
+        ) {
+            Ok((ok, out, err)) => FixActionResult {
+                ok,
+                message: if ok {
+                    "Stopped oxidited gateway process.".to_string()
+                } else {
+                    "Failed to stop oxidited.".to_string()
+                },
+                output: if err.is_empty() { out } else { err },
+            },
+            Err(e) => FixActionResult {
+                ok: false,
+                message: e,
+                output: String::new(),
+            },
+        }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     {
-        std::process::Command::new("open")
-            .arg(parsed.as_str())
-            .spawn()
-            .map_err(|e| format!("failed to open browser: {e}"))?;
+        match run_capture("pkill", &["-TERM", "oxidited"]) {
+            Ok((ok, out, err)) => FixActionResult {
+                ok,
+                message: if ok {
+                    "Stopped oxidited gateway process.".to_string()
+                } else {
+                    "No running oxidited process stopped.".to_string()
+                },
+                output: if err.is_empty() { out } else { err },
+            },
+            Err(e) => FixActionResult {
+                ok: false,
+                message: e,
+                output: String::new(),
+            },
+        }
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(parsed.as_str())
-            .spawn()
-            .map_err(|e| format!("failed to open browser: {e}"))?;
-    }
-    Ok(())
 }
 
-fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,wry=warn,tao=warn".into()),
-        )
-        .init();
+/// Parses `tailscale serve status --json` to extract the real `https://<machine>.ts.net` URL.
+fn detect_tailscale_serve_url() -> Option<String> {
+    let (ok, stdout, _) = run_capture("tailscale", &["serve", "status", "--json"]).ok()?;
+    if !ok || stdout.is_empty() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(&stdout).ok()?;
+    let web = val.get("Web")?.as_object()?;
+    for (host_port, _cfg) in web {
+        let host = host_port
+            .split(':')
+            .next()
+            .unwrap_or(host_port)
+            .trim_end_matches('.');
+        if host.ends_with(".ts.net") {
+            return Some(format!("https://{host}"));
+        }
+    }
+    None
+}
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .worker_threads(2)
-        .build()
-        .context("failed to start async runtime")?;
-
-    let embedded = Arc::new(Mutex::new(None));
-    let prefs = load_prefs();
-    if prefs.auto_start_gateway {
-        let preferred = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), preferred_port());
-        runtime.block_on(async {
-            if !probe_loopback_health(preferred).await
-                && let Ok(gw) = start_from_env(Some(preferred)).await
-            {
-                *embedded.lock().await = Some(gw);
+fn detect_webview2_version() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let script = r#"
+$paths = @(
+  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+  'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+  'HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+)
+foreach ($p in $paths) {
+  if (Test-Path $p) {
+    $pv = (Get-ItemProperty -Path $p -ErrorAction SilentlyContinue).pv
+    if ($pv -and $pv -ne '0.0.0.0') { Write-Output $pv; exit 0 }
+  }
+}
+exit 1
+"#;
+        if let Ok((true, out, _)) = run_powershell(script) {
+            let v = out.lines().next().unwrap_or("").trim().to_string();
+            if !v.is_empty() {
+                return Some(v);
             }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        Some("System WebView".to_string())
+    }
+}
+
+fn check_winget_available() -> bool {
+    #[cfg(windows)]
+    {
+        run_capture("winget", &["--version"])
+            .map(|(ok, _, _)| ok)
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn run_diagnostics_blocking() -> DiagnosticsReport {
+    let gw_url = gateway_base_url();
+    let mut checks = Vec::new();
+
+    // 1. Gateway check (/health, /ready, /ws)
+    let health = probe_gateway_http("/health");
+    let ready = probe_gateway_http("/ready");
+    let ws = probe_gateway_ws_endpoint();
+    let gw_running = health.as_ref().map(|(c, _)| *c == 200).unwrap_or(false);
+
+    if gw_running {
+        let ready_ok = ready.as_ref().map(|(c, _)| *c == 200).unwrap_or(false);
+        let ws_code = ws.as_ref().copied().unwrap_or(0);
+        let ws_ok = matches!(ws_code, 101 | 400 | 401 | 426);
+        checks.push(DiagnosticCheck {
+            id: "gateway".into(),
+            title: "Oxidite Gateway".into(),
+            status: if ready_ok && ws_ok {
+                "ok".into()
+            } else {
+                "warn".into()
+            },
+            summary: if ready_ok {
+                "Gateway is running and ready".into()
+            } else {
+                "Gateway /health is up, but /ready reported not ready".into()
+            },
+            detail: format!(
+                "URL: {gw_url} · /health=200 · /ready={} · /ws={}",
+                ready.map(|(c, _)| c.to_string()).unwrap_or_else(|e| e),
+                ws.map(|c| c.to_string()).unwrap_or_else(|e| e),
+            ),
+            fix_id: None,
+            fix_label: None,
+        });
+    } else {
+        checks.push(DiagnosticCheck {
+            id: "gateway".into(),
+            title: "Oxidite Gateway".into(),
+            status: "error".into(),
+            summary: "Gateway is not reachable".into(),
+            detail: format!(
+                "URL: {gw_url} · {}",
+                health.err().unwrap_or_else(|| "Non-200 status".into())
+            ),
+            fix_id: Some("start_gateway".into()),
+            fix_label: Some("Start Gateway".into()),
         });
     }
 
-    let app = tauri::Builder::default()
-        .manage(ConsoleState {
-            runtime,
-            embedded: embedded.clone(),
-        })
-        .invoke_handler(tauri::generate_handler![
-            get_console_status,
-            start_gateway,
-            stop_gateway,
-            set_autostart_gateway,
-            set_windows_startup,
-            open_in_browser,
-        ])
-        .setup(move |app| {
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("console.html".into()))
-                .title("Oxidite Console")
-                .inner_size(1160.0, 740.0)
-                .min_inner_size(820.0, 520.0)
-                .center()
-                .data_directory(webview_data_dir())
-                .additional_browser_args(LOW_RAM_BROWSER_ARGS)
-                .build()?;
-            Ok(())
-        })
-        .build(tauri::generate_context!())
-        .context("failed to build Oxidite Console window")?;
+    // 2. Tailscale CLI & Login
+    let mut ts_logged_in = false;
+    match run_capture("tailscale", &["version"]) {
+        Ok((true, ver_out, _)) => {
+            let ver = ver_out
+                .lines()
+                .next()
+                .unwrap_or("installed")
+                .trim()
+                .to_string();
+            match run_capture("tailscale", &["status", "--json"]) {
+                Ok((true, status_json, _)) => {
+                    let parsed: Option<serde_json::Value> = serde_json::from_str(&status_json).ok();
+                    let backend_state = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("BackendState"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Unknown");
+                    let dns_name = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("Self"))
+                        .and_then(|s| s.get("DNSName"))
+                        .and_then(|d| d.as_str())
+                        .unwrap_or("")
+                        .trim_end_matches('.');
 
-    app.run(move |app_handle, event| {
-        if let RunEvent::Exit = event {
-            let state = app_handle.state::<ConsoleState>();
-            state.runtime.block_on(async {
-                if let Some(gw) = state.embedded.lock().await.take() {
-                    gw.shutdown().await;
+                    if backend_state == "Running" {
+                        ts_logged_in = true;
+                        checks.push(DiagnosticCheck {
+                            id: "tailscale_cli".into(),
+                            title: "Tailscale CLI & Login".into(),
+                            status: "ok".into(),
+                            summary: format!("Connected ({ver})"),
+                            detail: if dns_name.is_empty() {
+                                "BackendState: Running".into()
+                            } else {
+                                format!("MagicDNS: {dns_name}")
+                            },
+                            fix_id: None,
+                            fix_label: None,
+                        });
+                    } else {
+                        checks.push(DiagnosticCheck {
+                            id: "tailscale_cli".into(),
+                            title: "Tailscale CLI & Login".into(),
+                            status: "warn".into(),
+                            summary: format!(
+                                "Tailscale installed ({ver}) but state is {backend_state}"
+                            ),
+                            detail: "Sign in to connect this machine to your tailnet.".into(),
+                            fix_id: Some("connect_tailscale".into()),
+                            fix_label: Some("Connect Tailscale".into()),
+                        });
+                    }
                 }
+                Ok((false, _, err)) => {
+                    checks.push(DiagnosticCheck {
+                        id: "tailscale_cli".into(),
+                        title: "Tailscale CLI & Login".into(),
+                        status: "warn".into(),
+                        summary: format!("Tailscale {ver} is not connected"),
+                        detail: if err.is_empty() {
+                            "tailscale status returned error".into()
+                        } else {
+                            err
+                        },
+                        fix_id: Some("connect_tailscale".into()),
+                        fix_label: Some("Connect Tailscale".into()),
+                    });
+                }
+                Err(e) => {
+                    checks.push(DiagnosticCheck {
+                        id: "tailscale_cli".into(),
+                        title: "Tailscale CLI & Login".into(),
+                        status: "error".into(),
+                        summary: "Failed to query Tailscale status".into(),
+                        detail: e,
+                        fix_id: Some("connect_tailscale".into()),
+                        fix_label: Some("Connect Tailscale".into()),
+                    });
+                }
+            }
+        }
+        _ => {
+            checks.push(DiagnosticCheck {
+                id: "tailscale_cli".into(),
+                title: "Tailscale CLI & Login".into(),
+                status: "error".into(),
+                summary: "Tailscale CLI is not installed".into(),
+                detail: "Install Tailscale to reach Oxidite securely over HTTPS from mobile."
+                    .into(),
+                fix_id: Some("install_tailscale".into()),
+                fix_label: Some("Install Tailscale via winget".into()),
             });
         }
-    });
+    }
 
-    Ok(())
+    // 3. Tailscale Serve Status
+    let remote_url = if ts_logged_in {
+        detect_tailscale_serve_url()
+    } else {
+        None
+    };
+
+    if let Some(ref url) = remote_url {
+        checks.push(DiagnosticCheck {
+            id: "tailscale_serve".into(),
+            title: "Tailscale Serve (HTTPS)".into(),
+            status: "ok".into(),
+            summary: "Remote HTTPS proxy active".into(),
+            detail: format!("Remote URL: {url}"),
+            fix_id: None,
+            fix_label: None,
+        });
+    } else if ts_logged_in {
+        let (_, port) = gateway_host_port();
+        checks.push(DiagnosticCheck {
+            id: "tailscale_serve".into(),
+            title: "Tailscale Serve (HTTPS)".into(),
+            status: "warn".into(),
+            summary: format!("Tailscale Serve is not forwarding port {port}"),
+            detail: format!("Enable `tailscale serve --bg {port}` for remote phone access."),
+            fix_id: Some("enable_tailscale_serve".into()),
+            fix_label: Some("Enable Tailscale Serve".into()),
+        });
+    } else {
+        checks.push(DiagnosticCheck {
+            id: "tailscale_serve".into(),
+            title: "Tailscale Serve (HTTPS)".into(),
+            status: "warn".into(),
+            summary: "Waiting for Tailscale login".into(),
+            detail: "Connect Tailscale first, then enable Tailscale Serve.".into(),
+            fix_id: None,
+            fix_label: None,
+        });
+    }
+
+    // 4. WebView2 Runtime Presence
+    match detect_webview2_version() {
+        Some(ver) => checks.push(DiagnosticCheck {
+            id: "webview2".into(),
+            title: "Edge WebView2 Runtime".into(),
+            status: "ok".into(),
+            summary: format!("Installed ({ver})"),
+            detail: "System WebView2 active with single-renderer 64 MiB heap cap.".into(),
+            fix_id: None,
+            fix_label: None,
+        }),
+        None => checks.push(DiagnosticCheck {
+            id: "webview2".into(),
+            title: "Edge WebView2 Runtime".into(),
+            status: "error".into(),
+            summary: "Microsoft Edge WebView2 Runtime not detected in registry".into(),
+            detail: "Install via winget (Microsoft.EdgeWebView2Runtime).".into(),
+            fix_id: Some("install_webview2".into()),
+            fix_label: Some("Install WebView2 via winget".into()),
+        }),
+    }
+
+    DiagnosticsReport {
+        gateway_url: gw_url,
+        gateway_running: gw_running,
+        remote_url,
+        checks,
+    }
+}
+
+fn fix_diagnostic_issue_with_state(issue_id: &str, state: &ConsoleRuntimeState) -> FixActionResult {
+    match issue_id {
+        "start_gateway" => start_gateway_with_state(state),
+        "install_tailscale" => run_winget_install("Tailscale.Tailscale", "Tailscale"),
+        "install_webview2" => run_winget_install(
+            "Microsoft.EdgeWebView2Runtime",
+            "Microsoft Edge WebView2 Runtime",
+        ),
+        "connect_tailscale" => match run_capture("tailscale", &["up"]) {
+            Ok((ok, out, err)) => FixActionResult {
+                ok,
+                message: if ok {
+                    "Tailscale connected.".into()
+                } else {
+                    "Complete Tailscale sign-in in the browser window or check output.".into()
+                },
+                output: combine_out_err(&out, &err),
+            },
+            Err(e) => FixActionResult {
+                ok: false,
+                message: e,
+                output: String::new(),
+            },
+        },
+        "enable_tailscale_serve" => {
+            let (_, port) = gateway_host_port();
+            let port_str = port.to_string();
+            match run_capture("tailscale", &["serve", "--bg", &port_str]) {
+                Ok((ok, out, err)) => FixActionResult {
+                    ok,
+                    message: if ok {
+                        format!("Enabled tailscale serve --bg {port}.")
+                    } else {
+                        "Failed to enable Tailscale Serve. Ensure HTTPS is enabled in Tailscale Admin Console.".into()
+                    },
+                    output: combine_out_err(&out, &err),
+                },
+                Err(e) => FixActionResult {
+                    ok: false,
+                    message: e,
+                    output: String::new(),
+                },
+            }
+        }
+        other => FixActionResult {
+            ok: false,
+            message: format!("Unknown diagnostic fix '{other}'"),
+            output: String::new(),
+        },
+    }
+}
+
+fn run_winget_install(pkg_id: &str, display_name: &str) -> FixActionResult {
+    match run_capture(
+        "winget",
+        &[
+            "install",
+            "--id",
+            pkg_id,
+            "-e",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+        ],
+    ) {
+        Ok((ok, out, err)) => FixActionResult {
+            ok,
+            message: if ok {
+                format!("Installed {display_name} via winget.")
+            } else {
+                format!("winget install failed for {display_name}.")
+            },
+            output: combine_out_err(&out, &err),
+        },
+        Err(e) => FixActionResult {
+            ok: false,
+            message: e,
+            output: String::new(),
+        },
+    }
+}
+
+fn combine_out_err(out: &str, err: &str) -> String {
+    match (out.is_empty(), err.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => out.to_string(),
+        (true, false) => err.to_string(),
+        (false, false) => format!("{out}\n{err}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows Scheduled Task (OxiditeGateway) — Real State Query & Toggle
+// ---------------------------------------------------------------------------
+fn query_startup_task_blocking() -> StartupTaskState {
+    #[cfg(not(windows))]
+    {
+        StartupTaskState {
+            task_name: SCHEDULED_TASK_NAME.into(),
+            exists: false,
+            enabled: false,
+            raw_state: "Unsupported OS".into(),
+            error: Some("Windows Scheduled Tasks are only available on Windows.".into()),
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "try {{ $t = Get-ScheduledTask -TaskName '{SCHEDULED_TASK_NAME}' -ErrorAction Stop; Write-Output $t.State }} catch {{ Write-Error $_.Exception.Message; exit 1 }}"
+        );
+        match run_powershell(&script) {
+            Ok((true, stdout, _)) => {
+                let raw_state = stdout
+                    .lines()
+                    .next()
+                    .unwrap_or("Unknown")
+                    .trim()
+                    .to_string();
+                let enabled = !raw_state.eq_ignore_ascii_case("Disabled") && !raw_state.is_empty();
+                StartupTaskState {
+                    task_name: SCHEDULED_TASK_NAME.into(),
+                    exists: true,
+                    enabled,
+                    raw_state,
+                    error: None,
+                }
+            }
+            Ok((false, _, stderr)) => {
+                let missing = stderr.contains("No MSFT_ScheduledTask")
+                    || stderr.to_ascii_lowercase().contains("cannot find");
+                StartupTaskState {
+                    task_name: SCHEDULED_TASK_NAME.into(),
+                    exists: false,
+                    enabled: false,
+                    raw_state: if missing {
+                        "Not registered".into()
+                    } else {
+                        "Error".into()
+                    },
+                    error: if missing {
+                        None
+                    } else {
+                        Some(clean_ps_error(&stderr))
+                    },
+                }
+            }
+            Err(e) => StartupTaskState {
+                task_name: SCHEDULED_TASK_NAME.into(),
+                exists: false,
+                enabled: false,
+                raw_state: "Error".into(),
+                error: Some(e),
+            },
+        }
+    }
+}
+
+fn set_startup_task_enabled_blocking(enabled: bool) -> StartupTaskState {
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        query_startup_task_blocking()
+    }
+
+    #[cfg(windows)]
+    {
+        let cmdlet = if enabled {
+            "Enable-ScheduledTask"
+        } else {
+            "Disable-ScheduledTask"
+        };
+        let script = format!(
+            "try {{ {cmdlet} -TaskName '{SCHEDULED_TASK_NAME}' -ErrorAction Stop | Out-Null }} catch {{ Write-Error $_.Exception.Message; exit 1 }}"
+        );
+
+        let toggle_res = run_powershell(&script);
+        let mut refreshed = query_startup_task_blocking();
+
+        if let Ok((false, _, stderr)) = toggle_res {
+            refreshed.error = Some(clean_ps_error(&stderr));
+        } else if let Err(e) = toggle_res {
+            refreshed.error = Some(e);
+        }
+
+        refreshed
+    }
+}
+
+fn register_startup_task_blocking() -> StartupTaskState {
+    #[cfg(not(windows))]
+    {
+        query_startup_task_blocking()
+    }
+
+    #[cfg(windows)]
+    {
+        let Some(bin) = find_oxidited_binary() else {
+            let mut st = query_startup_task_blocking();
+            st.error = Some("Cannot register task: oxidited.exe not found.".into());
+            return st;
+        };
+        let bin_str = bin.to_string_lossy().replace('\'', "''");
+        let (_, port) = gateway_host_port();
+        let script = format!(
+            r#"
+$ErrorActionPreference = 'Stop'
+$user = "$env:USERDOMAIN\$env:USERNAME"
+$dir = Join-Path $env:USERPROFILE '.oxidite'
+$logDir = Join-Path $dir 'logs'
+$db = Join-Path $dir 'oxidite.db'
+New-Item -ItemType Directory -Path $dir, $logDir -Force | Out-Null
+$launcher = Join-Path $dir 'start-oxidited.ps1'
+@"
+`$env:OXIDITE_HOST = '127.0.0.1'
+`$env:OXIDITE_PORT = '{port}'
+`$env:OXIDITE_DB_PATH = '$db'
+`$env:OXIDITE_LOG_DIR = '$logDir'
+`$env:OXIDITE_IDLE_SUSPEND_SECS = '21600'
+& '{bin_str}'
+"@ | Set-Content -Path $launcher -Encoding UTF8
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcher`""
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -StartWhenAvailable
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+Register-ScheduledTask -TaskName '{SCHEDULED_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+"#
+        );
+
+        let reg_res = run_powershell(&script);
+        let mut refreshed = query_startup_task_blocking();
+        if let Ok((false, _, stderr)) = reg_res {
+            refreshed.error = Some(clean_ps_error(&stderr));
+        } else if let Err(e) = reg_res {
+            refreshed.error = Some(e);
+        }
+        refreshed
+    }
+}
+
+#[cfg(windows)]
+fn clean_ps_error(stderr: &str) -> String {
+    let first = stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("At line:") && !l.starts_with('+'))
+        .unwrap_or("PowerShell command failed (check permissions).");
+    first.chars().take(220).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Prerequisites Check & User-Confirmed winget Installer
+// ---------------------------------------------------------------------------
+fn check_prerequisites_blocking() -> PrerequisitesReport {
+    let winget_available = check_winget_available();
+
+    let ts_version = run_capture("tailscale", &["version"])
+        .ok()
+        .filter(|(ok, _, _)| *ok)
+        .map(|(_, out, _)| out.lines().next().unwrap_or("installed").trim().to_string());
+
+    let wv2_version = detect_webview2_version();
+
+    PrerequisitesReport {
+        winget_available,
+        items: vec![
+            PrerequisiteStatus {
+                id: "tailscale".into(),
+                name: "Tailscale VPN & Serve".into(),
+                installed: ts_version.is_some(),
+                version: ts_version,
+                winget_id: "Tailscale.Tailscale".into(),
+                winget_command: "winget install --id Tailscale.Tailscale -e --accept-package-agreements --accept-source-agreements".into(),
+                required: true,
+            },
+            PrerequisiteStatus {
+                id: "webview2".into(),
+                name: "Microsoft Edge WebView2 Runtime".into(),
+                installed: wv2_version.is_some(),
+                version: wv2_version,
+                winget_id: "Microsoft.EdgeWebView2Runtime".into(),
+                winget_command: "winget install --id Microsoft.EdgeWebView2Runtime -e --accept-package-agreements --accept-source-agreements".into(),
+                required: true,
+            },
+        ],
+    }
+}
+
+fn install_prerequisites_blocking(targets: &[String]) -> FixActionResult {
+    let mut outputs = Vec::new();
+    let mut all_ok = true;
+
+    for t in targets {
+        let res = match t.as_str() {
+            "tailscale" => run_winget_install("Tailscale.Tailscale", "Tailscale"),
+            "webview2" => run_winget_install(
+                "Microsoft.EdgeWebView2Runtime",
+                "Microsoft Edge WebView2 Runtime",
+            ),
+            _ => continue,
+        };
+        if !res.ok {
+            all_ok = false;
+        }
+        outputs.push(format!("{}: {}\n{}", t, res.message, res.output));
+    }
+
+    FixActionResult {
+        ok: all_ok,
+        message: if all_ok {
+            "Prerequisite installation completed.".into()
+        } else {
+            "One or more prerequisite installations failed.".into()
+        },
+        output: outputs.join("\n\n"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Injection-Safe Default Browser Launcher (Win32 ShellExecuteW)
+// ---------------------------------------------------------------------------
+fn open_url_in_default_browser(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("Only http:// and https:// URLs are permitted.".into());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c == '"' || c == '\'')
+    {
+        return Err("URL contains invalid control or quote characters.".into());
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::{null, null_mut};
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        const SW_SHOWNORMAL: i32 = 1;
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = OsStr::new(trimmed).encode_wide().chain(Some(0)).collect();
+
+        let code = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if code <= 32 {
+            return Err(format!("ShellExecuteW failed with code {code}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tauri v2 IPC Commands (Non-blocking via spawn_blocking)
+// ---------------------------------------------------------------------------
+#[tauri::command]
+async fn get_console_config(
+    state: tauri::State<'_, Arc<ConsoleRuntimeState>>,
+) -> Result<ConsoleConfigInfo, String> {
+    let tok = state.current_token();
+    tauri::async_runtime::spawn_blocking(move || ConsoleConfigInfo {
+        gateway_url: gateway_base_url(),
+        remote_url: detect_tailscale_serve_url(),
+        default_token: tok,
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn open_in_browser(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_url_in_default_browser(&url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn copy_to_clipboard(text: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let escaped = text.replace('\'', "''");
+            let script = format!("Set-Clipboard -Value '{escaped}'");
+            let (ok, _, err) = run_powershell(&script)?;
+            if ok {
+                Ok(())
+            } else {
+                Err(clean_ps_error(&err))
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err("Clipboard fallback only implemented for Windows".into())
+    }
+}
+
+#[tauri::command]
+async fn start_gateway(
+    state: tauri::State<'_, Arc<ConsoleRuntimeState>>,
+) -> Result<FixActionResult, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || start_gateway_with_state(&st))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn stop_gateway(
+    state: tauri::State<'_, Arc<ConsoleRuntimeState>>,
+) -> Result<FixActionResult, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || stop_gateway_with_state(&st))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_diagnostics() -> Result<DiagnosticsReport, String> {
+    tauri::async_runtime::spawn_blocking(run_diagnostics_blocking)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn fix_diagnostic_issue(
+    state: tauri::State<'_, Arc<ConsoleRuntimeState>>,
+    issue_id: String,
+) -> Result<FixActionResult, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || fix_diagnostic_issue_with_state(&issue_id, &st))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_startup_task_state() -> Result<StartupTaskState, String> {
+    tauri::async_runtime::spawn_blocking(query_startup_task_blocking)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_startup_task_enabled(enabled: bool) -> Result<StartupTaskState, String> {
+    tauri::async_runtime::spawn_blocking(move || set_startup_task_enabled_blocking(enabled))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn register_startup_task() -> Result<StartupTaskState, String> {
+    tauri::async_runtime::spawn_blocking(register_startup_task_blocking)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_prerequisites() -> Result<PrerequisitesReport, String> {
+    tauri::async_runtime::spawn_blocking(check_prerequisites_blocking)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_prerequisites(targets: Vec<String>) -> Result<FixActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || install_prerequisites_blocking(&targets))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Optional CLI mode (`oxidite-console.exe --setup-prerequisites`) with explicit [y/N] confirmation.
+fn maybe_run_cli_setup() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    if !args.iter().any(|a| a == "--setup-prerequisites") {
+        return false;
+    }
+
+    let report = check_prerequisites_blocking();
+    let missing: Vec<_> = report.items.iter().filter(|i| !i.installed).collect();
+    if missing.is_empty() {
+        println!("All Oxidite prerequisites (Tailscale, Edge WebView2) are already installed.");
+        return true;
+    }
+
+    println!("Missing Oxidite prerequisites:");
+    for item in &missing {
+        println!("  - {} ({})", item.name, item.winget_command);
+    }
+    print!("Install missing prerequisites via winget now? [y/N]: ");
+    let _ = std::io::stdout().flush();
+
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        let ids: Vec<String> = missing.iter().map(|i| i.id.clone()).collect();
+        let res = install_prerequisites_blocking(&ids);
+        println!("{}\n{}", res.message, res.output);
+    } else {
+        println!("Skipped prerequisite installation.");
+    }
+    true
+}
+
+fn main() {
+    if maybe_run_cli_setup() {
+        return;
+    }
+
+    // Defense-in-depth ultra-low-RAM WebView2 flags (paired with tauri.conf.json additionalBrowserArgs)
+    #[cfg(windows)]
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        unsafe {
+            std::env::set_var(
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                "--renderer-process-limit=1 --js-flags=--max-old-space-size=64",
+            );
+        }
+    }
+
+    let console_state = Arc::new(ConsoleRuntimeState::new());
+
+    tauri::Builder::default()
+        .manage(console_state)
+        .invoke_handler(tauri::generate_handler![
+            get_console_config,
+            open_in_browser,
+            copy_to_clipboard,
+            start_gateway,
+            stop_gateway,
+            run_diagnostics,
+            fix_diagnostic_issue,
+            get_startup_task_state,
+            set_startup_task_enabled,
+            register_startup_task,
+            check_prerequisites,
+            install_prerequisites,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running oxidite-console");
 }
 
 #[cfg(test)]
@@ -361,7 +1312,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn configured_origin_defaults_to_loopback_3030() {
-        assert!(configured_origin().starts_with("http://"));
+    fn gateway_url_never_uses_tauri_localhost() {
+        assert!(!gateway_base_url().contains("tauri.localhost"));
     }
 }

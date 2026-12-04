@@ -1,154 +1,469 @@
-import type { SessionState } from "./protocol";
+export type ThemeMode = "dark" | "light";
+export type ConsoleTab = "devices" | "sessions" | "nodes" | "diagnostics";
+export type CheckSeverity = "ok" | "warn" | "error";
 
-export type ConsoleTheme = "light" | "dark";
-export type ConsoleTab = "devices" | "sessions" | "nodes";
-export type DotStatus = "ok" | "warn" | "bad" | "idle";
-
-export interface DeviceInfo {
-  device_id: string;
-  user_id: string;
-  label: string;
-  created_at_secs: number;
-  last_seen_at_secs: number | null;
-  revoked: boolean;
+export interface DeviceRecord {
+  id: string;
+  name?: string;
+  label?: string;
+  platform?: string;
+  connected?: boolean;
+  last_seen?: string;
+  created_at?: string;
+  revoked?: boolean;
 }
 
-export interface SessionInfo {
+export interface SessionRecord {
   id: string;
-  state: SessionState;
-  label?: string;
-  workspace?: string;
-  cwd?: string | null;
+  name?: string;
+  title?: string;
+  cwd?: string;
+  owner_node_id?: string;
   active_agent?: string | null;
   agent_label?: string | null;
-  shell_kind?: string | null;
-  owner_node_id?: string | null;
-  is_local?: boolean | null;
-  adoptable?: boolean | null;
-  node_status?: string | null;
+  status?: string;
+  suspended?: boolean;
+  clients?: number;
 }
 
-export interface ClusterNodeInfo {
+export interface NodeRecord {
   node_id: string;
   peer_url: string;
   healthy: boolean;
   is_self: boolean;
 }
 
-export interface SessionStatePresentation {
-  label: string;
-  dot: DotStatus;
-  isSuspendable: boolean;
-  isOpenable: boolean;
+export interface DeviceGrantResponse {
+  grant?: string;
+  share_url?: string | null;
+  expires_in_secs?: number;
+  token?: string;
+  code?: string;
+  url?: string;
+  expires_at?: string;
 }
 
-/** Extracts an explicit `#tok=...` handoff from the URL hash if provided. */
-export function parseConsoleTokenFromHash(hash: string): string | null {
-  const clean = hash.startsWith("#") ? hash.slice(1) : hash;
-  if (!clean) return null;
-  const tok = new URLSearchParams(clean).get("tok")?.trim();
-  return tok ? tok : null;
+export interface DiagnosticCheck {
+  id: string;
+  title: string;
+  status: CheckSeverity;
+  summary: string;
+  detail: string;
+  fix_id: string | null;
+  fix_label: string | null;
 }
 
-/** Resolves initial theme strictly to light or dark. */
-export function resolveConsoleTheme(saved: string | null, prefersDark: boolean): ConsoleTheme {
-  if (saved === "dark" || saved === "light") return saved;
-  return prefersDark ? "dark" : "light";
+export interface DiagnosticsReport {
+  gateway_url: string;
+  gateway_running: boolean;
+  remote_url: string | null;
+  checks: DiagnosticCheck[];
 }
 
-/** Flips between light and dark themes. */
-export function toggleConsoleTheme(current: ConsoleTheme): ConsoleTheme {
-  return current === "dark" ? "light" : "dark";
+export interface FixActionResult {
+  ok: boolean;
+  message: string;
+  output: string;
 }
 
-function pathBasename(path: string): string {
-  const parts = path.split(/[/\\]/).filter(Boolean);
-  return parts[parts.length - 1] ?? path;
+export interface StartupTaskState {
+  task_name: string;
+  exists: boolean;
+  enabled: boolean;
+  raw_state: string;
+  error: string | null;
 }
 
-export function classifySessionState(state: SessionState): SessionStatePresentation {
-  if (typeof state === "string") {
-    switch (state) {
-      case "Running":
-        return { label: "Running", dot: "ok", isSuspendable: true, isOpenable: true };
-      case "Starting":
-        return { label: "Starting", dot: "ok", isSuspendable: true, isOpenable: true };
-      case "Degraded":
-        return { label: "Degraded", dot: "warn", isSuspendable: true, isOpenable: true };
-      case "Detached":
-        return { label: "Detached (background)", dot: "idle", isSuspendable: false, isOpenable: true };
-      default:
-        return { label: state, dot: "idle", isSuspendable: false, isOpenable: false };
-    }
-  }
-  if ("Reconnecting" in state) {
-    return {
-      label: `Reconnecting (attempt ${state.Reconnecting.attempt})`,
-      dot: "warn",
-      isSuspendable: true,
-      isOpenable: true,
-    };
-  }
-  if ("Exited" in state) {
-    const code = state.Exited.code;
-    return {
-      label: code === null ? "Exited" : `Exited (${code})`,
-      dot: "idle",
-      isSuspendable: false,
-      isOpenable: false,
-    };
-  }
+export interface PrerequisiteStatus {
+  id: string;
+  name: string;
+  installed: boolean;
+  version: string | null;
+  winget_id: string;
+  winget_command: string;
+  required: boolean;
+}
+
+export interface PrerequisitesReport {
+  winget_available: boolean;
+  items: PrerequisiteStatus[];
+}
+
+export interface ConsoleConfigInfo {
+  gateway_url: string;
+  remote_url: string | null;
+  default_token: string | null;
+}
+
+export interface LatencyResult {
+  ok: boolean;
+  rtt_ms: number | null;
+  transport: "ws" | "http";
+  message: string;
+}
+
+export interface ConsoleState {
+  theme: ThemeMode;
+  activeTab: ConsoleTab;
+  searchQuery: string;
+  gatewayUrl: string;
+  remoteUrl: string | null;
+  authToken: string | null;
+  gatewayRunning: boolean;
+  gatewayBusy: boolean;
+  gatewayTitle: string;
+  devices: DeviceRecord[];
+  sessions: SessionRecord[];
+  nodes: NodeRecord[];
+  selectedDeviceId: string | null;
+  selectedSessionId: string | null;
+  selectedNodeId: string | null;
+  diagnostics: DiagnosticsReport | null;
+  diagnosticsRunning: boolean;
+  fixingIssueId: string | null;
+  lastFixLog: string | null;
+  startupTask: StartupTaskState | null;
+  startupBusy: boolean;
+  latency: LatencyResult | null;
+  latencyBusy: boolean;
+  pairingLink: string | null;
+  pairingError: string | null;
+  lastFetchError: string | null;
+}
+
+export function createInitialState(): ConsoleState {
   return {
-    label: `Failed: ${state.Failed.reason}`,
-    dot: "bad",
-    isSuspendable: false,
-    isOpenable: false,
+    theme: loadSavedTheme(),
+    activeTab: "sessions",
+    searchQuery: "",
+    gatewayUrl: "http://127.0.0.1:3030",
+    remoteUrl: null,
+    authToken: null,
+    gatewayRunning: false,
+    gatewayBusy: false,
+    gatewayTitle: "oxidite-gateway",
+    devices: [],
+    sessions: [],
+    nodes: [],
+    selectedDeviceId: null,
+    selectedSessionId: null,
+    selectedNodeId: null,
+    diagnostics: null,
+    diagnosticsRunning: false,
+    fixingIssueId: null,
+    lastFixLog: null,
+    startupTask: null,
+    startupBusy: false,
+    latency: null,
+    latencyBusy: false,
+    pairingLink: null,
+    pairingError: null,
+    lastFetchError: null,
   };
 }
 
-export function formatSessionDisplayName(s: SessionInfo): string {
-  const folder = s.cwd ? pathBasename(s.cwd) : "";
-  const agent = s.agent_label?.trim() || s.active_agent?.trim() || "";
-  if (agent && folder) return `${agent} · ${folder}`;
-  if (agent) return agent;
-  const label = s.label?.trim();
-  if (label && label !== "local shell") return label;
-  if (folder) return folder;
-  return s.id.slice(0, 8);
+const THEME_STORAGE_KEY = "oxidite-console-theme";
+
+export function loadSavedTheme(): ThemeMode {
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (raw === "light" || raw === "dark") {
+      return raw;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: light)").matches) {
+    return "light";
+  }
+  return "dark";
 }
 
-/** Picks the best active or resumable session for the sidebar quick-launch card. */
-export function pickQuickSession(sessions: SessionInfo[]): SessionInfo | null {
-  const active = sessions.find((s) => {
-    const pres = classifySessionState(s.state);
-    return pres.isOpenable && pres.dot !== "idle";
+export function saveTheme(theme: ThemeMode): void {
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+export function nextTheme(current: ThemeMode): ThemeMode {
+  return current === "dark" ? "light" : "dark";
+}
+
+/**
+ * Resolves the header identity title without ever exposing `tauri.localhost`.
+ */
+export function resolveGatewayTitle(nodes: readonly NodeRecord[]): string {
+  const selfNode = nodes.find((n) => n.is_self);
+  const candidate = selfNode?.node_id?.trim() ?? "";
+  if (!candidate || candidate.toLowerCase().includes("tauri.localhost")) {
+    return "oxidite-gateway";
+  }
+  return candidate;
+}
+
+/**
+ * Returns the preferred URL for Copy button and remote launching:
+ * Tailscale Serve HTTPS URL when configured/active, otherwise local gateway URL.
+ */
+export function resolvePreferredCopyUrl(state: Pick<ConsoleState, "remoteUrl" | "gatewayUrl">): string {
+  const remote = state.remoteUrl?.trim();
+  if (remote && (remote.startsWith("https://") || remote.startsWith("http://"))) {
+    return remote.replace(/\/+$/, "");
+  }
+  return sanitizeGatewayUrl(state.gatewayUrl);
+}
+
+export function sanitizeGatewayUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed || trimmed.toLowerCase().includes("tauri.localhost")) {
+    return "http://127.0.0.1:3030";
+  }
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    return trimmed;
+  }
+  return "http://127.0.0.1:3030";
+}
+
+/**
+ * Builds the browser launch URL (`/#tok=...` or `/#session=<id>&tok=...`).
+ */
+export function buildBrowserLaunchUrl(
+  baseUrl: string,
+  sessionId: string | null,
+  token: string | null
+): string {
+  const cleanBase = sanitizeGatewayUrl(baseUrl);
+  const params: string[] = [];
+  if (sessionId && sessionId.trim().length > 0) {
+    params.push(`session=${encodeURIComponent(sessionId.trim())}`);
+  }
+  if (token && token.trim().length > 0) {
+    params.push(`tok=${encodeURIComponent(token.trim())}`);
+  }
+  if (params.length === 0) {
+    return `${cleanBase}/`;
+  }
+  return `${cleanBase}/#${params.join("&")}`;
+}
+
+export function getSessionDisplayName(s: SessionRecord): string {
+  const explicit = s.name?.trim() || s.title?.trim();
+  if (explicit) return explicit;
+  if (s.agent_label?.trim()) return s.agent_label.trim();
+  if (s.cwd?.trim()) {
+    const segs = s.cwd.trim().split(/[\\/]/).filter(Boolean);
+    const last = segs[segs.length - 1];
+    if (last) return last;
+  }
+  return s.id;
+}
+
+export function getDeviceDisplayName(d: DeviceRecord): string {
+  return d.name?.trim() || d.label?.trim() || d.id;
+}
+
+export function isSessionRunning(s: SessionRecord): boolean {
+  if (s.suspended === true) return false;
+  const st = (s.status ?? "running").toLowerCase();
+  return st !== "exited" && st !== "stopped" && st !== "suspended";
+}
+
+export function filterSessions(sessions: readonly SessionRecord[], query: string): SessionRecord[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...sessions];
+  return sessions.filter((s) => {
+    const haystack = [
+      s.id,
+      s.name ?? "",
+      s.title ?? "",
+      s.cwd ?? "",
+      s.owner_node_id ?? "",
+      s.active_agent ?? "",
+      s.agent_label ?? "",
+    ]
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(q);
   });
-  if (active) return active;
-  return sessions.find((s) => classifySessionState(s.state).isOpenable) ?? null;
 }
 
-export function formatEpochSecs(epochSecs: number | null): string {
-  if (epochSecs === null || !Number.isFinite(epochSecs) || epochSecs <= 0) {
-    return "Never";
+export function filterDevices(devices: readonly DeviceRecord[], query: string): DeviceRecord[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...devices];
+  return devices.filter((d) => {
+    const haystack = [d.id, d.name ?? "", d.label ?? "", d.platform ?? ""].join(" ").toLowerCase();
+    return haystack.includes(q);
+  });
+}
+
+export function filterNodes(nodes: readonly NodeRecord[], query: string): NodeRecord[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...nodes];
+  return nodes.filter((n) => {
+    const haystack = `${n.node_id} ${n.peer_url}`.toLowerCase();
+    return haystack.includes(q);
+  });
+}
+
+/**
+ * Minimal zero-dependency MessagePack encoder for Oxidite WS `/ws` frames:
+ * supports maps, strings, booleans, null, and unsigned integers.
+ */
+export function encodeMsgPack(value: unknown): Uint8Array {
+  const bytes: number[] = [];
+  const encoder = new TextEncoder();
+
+  function write(v: unknown): void {
+    if (v === null || v === undefined) {
+      bytes.push(0xc0);
+      return;
+    }
+    if (typeof v === "boolean") {
+      bytes.push(v ? 0xc3 : 0xc2);
+      return;
+    }
+    if (typeof v === "number" && Number.isInteger(v) && v >= 0) {
+      if (v <= 0x7f) {
+        bytes.push(v);
+      } else if (v <= 0xff) {
+        bytes.push(0xcc, v);
+      } else if (v <= 0xffff) {
+        bytes.push(0xcd, (v >> 8) & 0xff, v & 0xff);
+      } else {
+        bytes.push(0xce, (v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
+      }
+      return;
+    }
+    if (typeof v === "string") {
+      const utf8 = encoder.encode(v);
+      const len = utf8.length;
+      if (len <= 31) {
+        bytes.push(0xa0 | len);
+      } else if (len <= 0xff) {
+        bytes.push(0xd9, len);
+      } else {
+        bytes.push(0xda, (len >> 8) & 0xff, len & 0xff);
+      }
+      for (let i = 0; i < utf8.length; i++) {
+        const b = utf8[i];
+        if (b !== undefined) bytes.push(b);
+      }
+      return;
+    }
+    if (typeof v === "object" && !Array.isArray(v)) {
+      const entries = Object.entries(v as Record<string, unknown>).filter(
+        ([, val]) => val !== undefined
+      );
+      const len = entries.length;
+      if (len <= 15) {
+        bytes.push(0x80 | len);
+      } else {
+        bytes.push(0xde, (len >> 8) & 0xff, len & 0xff);
+      }
+      for (const [k, val] of entries) {
+        write(k);
+        write(val);
+      }
+    }
   }
-  return new Date(epochSecs * 1000).toLocaleString();
+
+  write(value);
+  return new Uint8Array(bytes);
 }
 
-/** Formats an epoch timestamp in seconds into a concise relative age string. */
-export function formatRelativeEpochSecs(epochSecs: number | null, nowMs = Date.now()): string {
-  if (epochSecs === null || !Number.isFinite(epochSecs) || epochSecs <= 0) {
-    return "Never";
-  }
-  const diffSecs = Math.max(0, Math.floor(nowMs / 1000 - epochSecs));
-  if (diffSecs < 60) return "Just now";
-  const mins = Math.floor(diffSecs / 60);
-  if (mins < 60) return `${mins} min ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs} hr ago`;
-  const days = Math.floor(hrs / 24);
-  return `${days} d ago`;
+export function httpToWsUrl(httpUrl: string, path: string): string {
+  const clean = sanitizeGatewayUrl(httpUrl);
+  const wsBase = clean.startsWith("https://")
+    ? `wss://${clean.slice("https://".length)}`
+    : `ws://${clean.slice("http://".length)}`;
+  return `${wsBase}${path}`;
 }
 
-export function buildTerminalSessionHref(sessionId: string | null): string {
-  return sessionId ? `/#session=${encodeURIComponent(sessionId)}` : "/";
+export function formatRelativeTime(isoOrText?: string): string {
+  if (!isoOrText) return "Unknown";
+  const parsed = Date.parse(isoOrText);
+  if (Number.isNaN(parsed)) return isoOrText;
+  const diffSec = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  if (diffSec < 60) return "Just now";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} min ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr} hr ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay}d ago`;
+}
+
+/** Normalizes `/api/devices` responses from `oxidite-server` (`device_id`, `last_seen_at_secs`, ...). */
+export function normalizeDevicesPayload(payload: unknown): DeviceRecord[] {
+  const arr = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === "object" && Array.isArray((payload as { devices?: unknown[] }).devices)
+      ? (payload as { devices: unknown[] }).devices
+      : [];
+  return arr
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+    .map((raw) => {
+      const id = String(raw.id ?? raw.device_id ?? "");
+      const revoked = Boolean(raw.revoked);
+      const lastSeenSecs = typeof raw.last_seen_at_secs === "number" ? raw.last_seen_at_secs : null;
+      const createdSecs = typeof raw.created_at_secs === "number" ? raw.created_at_secs : null;
+      return {
+        id,
+        name: typeof raw.name === "string" ? raw.name : undefined,
+        label: typeof raw.label === "string" ? raw.label : undefined,
+        platform: typeof raw.platform === "string" ? raw.platform : typeof raw.user_id === "string" ? raw.user_id : undefined,
+        connected: typeof raw.connected === "boolean" ? raw.connected : !revoked,
+        last_seen:
+          typeof raw.last_seen === "string"
+            ? raw.last_seen
+            : lastSeenSecs
+              ? new Date(lastSeenSecs * 1000).toISOString()
+              : undefined,
+        created_at:
+          typeof raw.created_at === "string"
+            ? raw.created_at
+            : createdSecs
+              ? new Date(createdSecs * 1000).toISOString()
+              : undefined,
+        revoked,
+      };
+    })
+    .filter((d) => d.id.length > 0);
+}
+
+/** Normalizes `/api/sessions` responses from `oxidite-server` (`state: SessionState`). */
+export function normalizeSessionsPayload(payload: unknown): SessionRecord[] {
+  const arr = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === "object" && Array.isArray((payload as { sessions?: unknown[] }).sessions)
+      ? (payload as { sessions: unknown[] }).sessions
+      : [];
+  return arr
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+    .map((raw) => {
+      const st = raw.state;
+      const statusText =
+        typeof raw.status === "string"
+          ? raw.status
+          : typeof st === "string"
+            ? st
+            : st && typeof st === "object"
+              ? (Object.keys(st as Record<string, unknown>)[0] ?? "Running")
+              : "Running";
+      return {
+        id: String(raw.id ?? ""),
+        name: typeof raw.name === "string" ? raw.name : typeof raw.label === "string" ? raw.label : undefined,
+        title: typeof raw.title === "string" ? raw.title : undefined,
+        cwd: typeof raw.cwd === "string" ? raw.cwd : undefined,
+        owner_node_id: typeof raw.owner_node_id === "string" ? raw.owner_node_id : undefined,
+        active_agent: typeof raw.active_agent === "string" ? raw.active_agent : null,
+        agent_label: typeof raw.agent_label === "string" ? raw.agent_label : null,
+        status: statusText,
+        suspended: typeof raw.suspended === "boolean" ? raw.suspended : statusText === "Detached",
+        clients: typeof raw.clients === "number" ? raw.clients : undefined,
+      };
+    })
+    .filter((s) => s.id.length > 0);
 }
