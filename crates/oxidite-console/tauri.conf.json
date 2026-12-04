@@ -30,8 +30,9 @@
   "bundle": {
     "active": false,
     "icon": [
-      "../../web/public/icons/icon-192.png",
-      "../../web/public/favicon.ico"
+      "icons/icon.ico",
+      "icons/icon-512.png",
+      "icons/icon-192.png"
     ]
   }
 }
