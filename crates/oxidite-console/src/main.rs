@@ -155,20 +155,6 @@ fn run_capture(program: &str, args: &[&str]) -> Result<(bool, String, String), S
     Ok((output.status.success(), stdout, stderr))
 }
 
-fn run_powershell(script: &str) -> Result<(bool, String, String), String> {
-    run_capture(
-        "powershell.exe",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ],
-    )
-}
-
 /// Minimal zero-dependency HTTP/1.1 GET probe against loopback gateway endpoints.
 fn probe_gateway_http(path: &str) -> Result<(u16, String), String> {
     let (host, port) = gateway_host_port();
@@ -404,18 +390,21 @@ fn stop_gateway_with_state(state: &ConsoleRuntimeState) -> FixActionResult {
 
     #[cfg(windows)]
     {
-        match run_powershell(
-            "Get-Process -Name oxidited -ErrorAction SilentlyContinue | Stop-Process -Force",
-        ) {
-            Ok((ok, out, err)) => FixActionResult {
-                ok,
-                message: if ok {
-                    "Stopped oxidited gateway process.".to_string()
-                } else {
-                    "Failed to stop oxidited.".to_string()
-                },
-                output: if err.is_empty() { out } else { err },
-            },
+        match run_capture("taskkill.exe", &["/IM", "oxidited.exe", "/F"]) {
+            Ok((ok, out, err)) => {
+                let not_running = err.to_ascii_lowercase().contains("not found");
+                FixActionResult {
+                    ok: ok || not_running,
+                    message: if ok {
+                        "Stopped oxidited gateway process.".to_string()
+                    } else if not_running {
+                        "oxidited is not currently running.".to_string()
+                    } else {
+                        "Failed to stop oxidited.".to_string()
+                    },
+                    output: if err.is_empty() { out } else { err },
+                }
+            }
             Err(e) => FixActionResult {
                 ok: false,
                 message: e,
@@ -465,27 +454,34 @@ fn detect_tailscale_serve_url() -> Option<String> {
     None
 }
 
+fn parse_reg_pv_value(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("pv") {
+            let mut parts = rest.split_whitespace();
+            let _reg_type = parts.next()?;
+            let val = parts.next()?.trim();
+            if !val.is_empty() && val != "0.0.0.0" {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn detect_webview2_version() -> Option<String> {
     #[cfg(windows)]
     {
-        let script = r#"
-$paths = @(
-  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
-  'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
-  'HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
-)
-foreach ($p in $paths) {
-  if (Test-Path $p) {
-    $pv = (Get-ItemProperty -Path $p -ErrorAction SilentlyContinue).pv
-    if ($pv -and $pv -ne '0.0.0.0') { Write-Output $pv; exit 0 }
-  }
-}
-exit 1
-"#;
-        if let Ok((true, out, _)) = run_powershell(script) {
-            let v = out.lines().next().unwrap_or("").trim().to_string();
-            if !v.is_empty() {
-                return Some(v);
+        const KEYS: &[&str] = &[
+            r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+            r"HKLM\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+            r"HKCU\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+        ];
+        for key in KEYS {
+            if let Ok((true, out, _)) = run_capture("reg.exe", &["query", key, "/v", "pv"])
+                && let Some(ver) = parse_reg_pv_value(&out)
+            {
+                return Some(ver);
             }
         }
         None
@@ -817,8 +813,33 @@ fn combine_out_err(out: &str, err: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Windows Scheduled Task (OxiditeGateway) — Real State Query & Toggle
+// Windows Scheduled Task (OxiditeGateway) — Real State Query & Toggle (No PowerShell Bypass)
 // ---------------------------------------------------------------------------
+fn parse_schtasks_status(stdout: &str) -> String {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Status:")
+            .or_else(|| trimmed.strip_prefix("Scheduled Task State:"))
+        {
+            let val = rest.trim();
+            if !val.is_empty() {
+                return val.to_string();
+            }
+        }
+    }
+    "Ready".to_string()
+}
+
+fn clean_cmd_error(stderr: &str) -> String {
+    let first = stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("System command failed (check user permissions).");
+    first.chars().take(220).collect()
+}
+
 fn query_startup_task_blocking() -> StartupTaskState {
     #[cfg(not(windows))]
     {
@@ -833,17 +854,12 @@ fn query_startup_task_blocking() -> StartupTaskState {
 
     #[cfg(windows)]
     {
-        let script = format!(
-            "try {{ $t = Get-ScheduledTask -TaskName '{SCHEDULED_TASK_NAME}' -ErrorAction Stop; Write-Output $t.State }} catch {{ Write-Error $_.Exception.Message; exit 1 }}"
-        );
-        match run_powershell(&script) {
+        match run_capture(
+            "schtasks.exe",
+            &["/Query", "/TN", SCHEDULED_TASK_NAME, "/FO", "LIST"],
+        ) {
             Ok((true, stdout, _)) => {
-                let raw_state = stdout
-                    .lines()
-                    .next()
-                    .unwrap_or("Unknown")
-                    .trim()
-                    .to_string();
+                let raw_state = parse_schtasks_status(&stdout);
                 let enabled = !raw_state.eq_ignore_ascii_case("Disabled") && !raw_state.is_empty();
                 StartupTaskState {
                     task_name: SCHEDULED_TASK_NAME.into(),
@@ -854,8 +870,8 @@ fn query_startup_task_blocking() -> StartupTaskState {
                 }
             }
             Ok((false, _, stderr)) => {
-                let missing = stderr.contains("No MSFT_ScheduledTask")
-                    || stderr.to_ascii_lowercase().contains("cannot find");
+                let low = stderr.to_ascii_lowercase();
+                let missing = low.contains("cannot find") || low.contains("does not exist");
                 StartupTaskState {
                     task_name: SCHEDULED_TASK_NAME.into(),
                     exists: false,
@@ -868,7 +884,7 @@ fn query_startup_task_blocking() -> StartupTaskState {
                     error: if missing {
                         None
                     } else {
-                        Some(clean_ps_error(&stderr))
+                        Some(clean_cmd_error(&stderr))
                     },
                 }
             }
@@ -892,20 +908,15 @@ fn set_startup_task_enabled_blocking(enabled: bool) -> StartupTaskState {
 
     #[cfg(windows)]
     {
-        let cmdlet = if enabled {
-            "Enable-ScheduledTask"
-        } else {
-            "Disable-ScheduledTask"
-        };
-        let script = format!(
-            "try {{ {cmdlet} -TaskName '{SCHEDULED_TASK_NAME}' -ErrorAction Stop | Out-Null }} catch {{ Write-Error $_.Exception.Message; exit 1 }}"
+        let flag = if enabled { "/ENABLE" } else { "/DISABLE" };
+        let toggle_res = run_capture(
+            "schtasks.exe",
+            &["/Change", "/TN", SCHEDULED_TASK_NAME, flag],
         );
-
-        let toggle_res = run_powershell(&script);
         let mut refreshed = query_startup_task_blocking();
 
         if let Ok((false, _, stderr)) = toggle_res {
-            refreshed.error = Some(clean_ps_error(&stderr));
+            refreshed.error = Some(clean_cmd_error(&stderr));
         } else if let Err(e) = toggle_res {
             refreshed.error = Some(e);
         }
@@ -927,52 +938,30 @@ fn register_startup_task_blocking() -> StartupTaskState {
             st.error = Some("Cannot register task: oxidited.exe not found.".into());
             return st;
         };
-        let bin_str = bin.to_string_lossy().replace('\'', "''");
-        let (_, port) = gateway_host_port();
-        let script = format!(
-            r#"
-$ErrorActionPreference = 'Stop'
-$user = "$env:USERDOMAIN\$env:USERNAME"
-$dir = Join-Path $env:USERPROFILE '.oxidite'
-$logDir = Join-Path $dir 'logs'
-$db = Join-Path $dir 'oxidite.db'
-New-Item -ItemType Directory -Path $dir, $logDir -Force | Out-Null
-$launcher = Join-Path $dir 'start-oxidited.ps1'
-@"
-`$env:OXIDITE_HOST = '127.0.0.1'
-`$env:OXIDITE_PORT = '{port}'
-`$env:OXIDITE_DB_PATH = '$db'
-`$env:OXIDITE_LOG_DIR = '$logDir'
-`$env:OXIDITE_IDLE_SUSPEND_SECS = '21600'
-& '{bin_str}'
-"@ | Set-Content -Path $launcher -Encoding UTF8
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcher`""
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -StartWhenAvailable
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-Register-ScheduledTask -TaskName '{SCHEDULED_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
-"#
+        let task_run = format!("\"{}\"", bin.display());
+        let reg_res = run_capture(
+            "schtasks.exe",
+            &[
+                "/Create",
+                "/TN",
+                SCHEDULED_TASK_NAME,
+                "/TR",
+                &task_run,
+                "/SC",
+                "ONLOGON",
+                "/RL",
+                "LIMITED",
+                "/F",
+            ],
         );
-
-        let reg_res = run_powershell(&script);
         let mut refreshed = query_startup_task_blocking();
         if let Ok((false, _, stderr)) = reg_res {
-            refreshed.error = Some(clean_ps_error(&stderr));
+            refreshed.error = Some(clean_cmd_error(&stderr));
         } else if let Err(e) = reg_res {
             refreshed.error = Some(e);
         }
         refreshed
     }
-}
-
-#[cfg(windows)]
-fn clean_ps_error(stderr: &str) -> String {
-    let first = stderr
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with("At line:") && !l.starts_with('+'))
-        .unwrap_or("PowerShell command failed (check permissions).");
-    first.chars().take(220).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1139,22 +1128,70 @@ async fn open_in_browser(url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
+#[cfg(windows)]
+fn write_clipboard_win32(text: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const CF_UNICODETEXT: u32 = 13;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut std::ffi::c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut std::ffi::c_void;
+        fn GlobalLock(h_mem: *mut std::ffi::c_void) -> *mut u16;
+        fn GlobalUnlock(h_mem: *mut std::ffi::c_void) -> i32;
+        fn GlobalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+
+    let wide: Vec<u16> = OsStr::new(text).encode_wide().chain(Some(0)).collect();
+    let byte_len = wide.len().saturating_mul(std::mem::size_of::<u16>());
+
+    // SAFETY: Standard Win32 clipboard sequence allocating movable UTF-16 memory, transferring
+    // ownership to Windows on successful `SetClipboardData`, and freeing only on error.
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return Err("OpenClipboard failed".into());
+        }
+        let h_mem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if h_mem.is_null() {
+            let _ = CloseClipboard();
+            return Err("GlobalAlloc failed".into());
+        }
+        let ptr = GlobalLock(h_mem);
+        if ptr.is_null() {
+            let _ = GlobalFree(h_mem);
+            let _ = CloseClipboard();
+            return Err("GlobalLock failed".into());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(h_mem);
+        let _ = EmptyClipboard();
+        let res = SetClipboardData(CF_UNICODETEXT, h_mem);
+        let _ = CloseClipboard();
+        if res.is_null() {
+            let _ = GlobalFree(h_mem);
+            return Err("SetClipboardData failed".into());
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn copy_to_clipboard(text: String) -> Result<(), String> {
     #[cfg(windows)]
     {
-        tauri::async_runtime::spawn_blocking(move || {
-            let escaped = text.replace('\'', "''");
-            let script = format!("Set-Clipboard -Value '{escaped}'");
-            let (ok, _, err) = run_powershell(&script)?;
-            if ok {
-                Ok(())
-            } else {
-                Err(clean_ps_error(&err))
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        tauri::async_runtime::spawn_blocking(move || write_clipboard_win32(&text))
+            .await
+            .map_err(|e| e.to_string())?
     }
     #[cfg(not(windows))]
     {
@@ -1314,5 +1351,25 @@ mod tests {
     #[test]
     fn gateway_url_never_uses_tauri_localhost() {
         assert!(!gateway_base_url().contains("tauri.localhost"));
+    }
+
+    #[test]
+    fn parses_reg_pv_and_schtasks_status_cleanly() {
+        let reg_out =
+            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\...\r\n    pv    REG_SZ    131.0.2903.86\r\n";
+        assert_eq!(
+            parse_reg_pv_value(reg_out).as_deref(),
+            Some("131.0.2903.86")
+        );
+        assert_eq!(parse_reg_pv_value("    pv    REG_SZ    0.0.0.0\r\n"), None);
+
+        assert_eq!(
+            parse_schtasks_status("TaskName: \\OxiditeGateway\nStatus:   Disabled\n"),
+            "Disabled"
+        );
+        assert_eq!(
+            parse_schtasks_status("Scheduled Task State: Ready\n"),
+            "Ready"
+        );
     }
 }
