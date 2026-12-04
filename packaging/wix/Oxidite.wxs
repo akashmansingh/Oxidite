@@ -53,6 +53,13 @@
       <File Id="OxiditeConsoleExe" Source="$(var.ConsoleBinPath)" KeyPath="yes" />
     </Component>
 
+    <?ifdef var.WebView2LoaderPath ?>
+    <!-- WebView2Loader.dll required alongside oxidite-console.exe on windows-gnu builds -->
+    <Component Id="WebView2LoaderDll" Directory="BinFolder" Guid="A91C4F28-6E3B-4A1D-9C07-4B8E15D2A3F1">
+      <File Id="WebView2LoaderFile" Source="$(var.WebView2LoaderPath)" KeyPath="yes" />
+    </Component>
+    <?endif ?>
+
     <!-- Start Menu shortcut (HKCU RegistryValue KeyPath required for per-user MSI ICE38/ICE43) -->
     <Component Id="ConsoleStartMenuShortcut" Directory="OxiditeStartMenuFolder" Guid="5A1D9F30-8C4E-4B21-9D17-6F0A32C8E445">
       <Shortcut
@@ -91,6 +98,9 @@
     <Feature Id="MainFeature" Title="Oxidite Gateway &amp; Console" Level="1">
       <ComponentRef Id="OxiditedExecutable" />
       <ComponentRef Id="OxiditeConsoleExecutable" />
+      <?ifdef var.WebView2LoaderPath ?>
+      <ComponentRef Id="WebView2LoaderDll" />
+      <?endif ?>
       <ComponentRef Id="ConsoleStartMenuShortcut" />
       <ComponentRef Id="ConsoleDesktopShortcut" />
     </Feature>

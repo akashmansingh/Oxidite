@@ -60,6 +60,7 @@ try {
 
 $GatewayBuilt = Join-Path $RepoRoot "target\release\oxidited.exe"
 $ConsoleBuilt = Join-Path $RepoRoot "target\release\oxidite-console.exe"
+$WebView2LoaderBuilt = Join-Path $RepoRoot "target\release\WebView2Loader.dll"
 if (-not (Test-Path $GatewayBuilt)) { throw "Missing built binary: $GatewayBuilt" }
 if (-not (Test-Path $ConsoleBuilt)) { throw "Missing built binary: $ConsoleBuilt" }
 
@@ -70,8 +71,15 @@ $OutConsole = Join-Path $DistDir "oxidite-console-windows-x64.exe"
 Copy-Item -Path $GatewayBuilt -Destination $OutGateway -Force
 Copy-Item -Path $ConsoleBuilt -Destination $OutConsole -Force
 
+$DistArtifacts = @($OutGateway, $OutConsole)
+if (Test-Path $WebView2LoaderBuilt) {
+    $OutLoader = Join-Path $DistDir "WebView2Loader.dll"
+    Copy-Item -Path $WebView2LoaderBuilt -Destination $OutLoader -Force
+    $DistArtifacts += $OutLoader
+}
+
 $GatewaySha = ""
-foreach ($artifact in @($OutGateway, $OutConsole)) {
+foreach ($artifact in $DistArtifacts) {
     $hash = (Get-FileHash -Path $artifact -Algorithm SHA256).Hash
     if ($artifact -eq $OutGateway) { $GatewaySha = $hash }
     $name = Split-Path -Leaf $artifact
@@ -97,17 +105,23 @@ if ($BuildMsi) {
     Write-Host "[4/4] Building per-user MSI installer via WiX..." -ForegroundColor Cyan
     $WxsPath = Join-Path $RepoRoot "packaging\wix\Oxidite.wxs"
     $MsiOut = Join-Path $DistDir "oxidite-$Version-x64.msi"
-    & wix build $WxsPath `
-        -d "Version=$Version" `
-        -d "GatewayBinPath=$GatewayBuilt" `
-        -d "ConsoleBinPath=$ConsoleBuilt" `
-        -o $MsiOut
+    $WixArgs = @(
+        "build", $WxsPath,
+        "-d", "Version=$Version",
+        "-d", "GatewayBinPath=$GatewayBuilt",
+        "-d", "ConsoleBinPath=$ConsoleBuilt",
+        "-o", $MsiOut
+    )
+    if (Test-Path $WebView2LoaderBuilt) {
+        $WixArgs += @("-d", "WebView2LoaderPath=$WebView2LoaderBuilt")
+    }
+    & wix @WixArgs
     if ($LASTEXITCODE -ne 0) { throw "WiX MSI build failed" }
 
     $msiSha = (Get-FileHash -Path $MsiOut -Algorithm SHA256).Hash
     $msiName = Split-Path -Leaf $MsiOut
     Add-Content -Path $ChecksumFile -Value "$msiSha  $msiName" -Encoding UTF8
-    Write-Host "    $msiName — $msiHash" -ForegroundColor Green
+    Write-Host "    $msiName — $msiSha" -ForegroundColor Green
 } else {
     Write-Host "[4/4] Skipping MSI build (pass -BuildMsi to include WiX MSI)." -ForegroundColor DarkGray
 }
