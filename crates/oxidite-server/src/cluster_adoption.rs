@@ -103,6 +103,24 @@ impl From<sqlx::Error> for AdoptionError {
     }
 }
 
+/// Splits a SQL migration into executable statements.
+///
+/// Line comments are stripped before splitting so a semicolon inside a `--` comment cannot
+/// create a fragment that starts mid-sentence (Postgres reports that as a syntax error).
+fn sql_statements(sql: &str) -> Vec<String> {
+    let mut code = String::with_capacity(sql.len());
+    for line in sql.lines() {
+        let without_comment = line.split_once("--").map_or(line, |(before, _)| before);
+        code.push_str(without_comment);
+        code.push('\n');
+    }
+    code.split(';')
+        .map(str::trim)
+        .filter(|stmt| !stmt.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Applies the multi-node adoption schema idempotently under an advisory lock.
 pub async fn ensure_migrated(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -110,12 +128,11 @@ pub async fn ensure_migrated(pool: &PgPool) -> Result<(), sqlx::Error> {
         .bind(SCHEMA_LOCK_KEY)
         .execute(&mut *tx)
         .await?;
-    for stmt in include_str!("../migrations/20261202_01_multi_node_adoption.sql").split(';') {
-        let trimmed = stmt.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        sqlx::query(trimmed).execute(&mut *tx).await?;
+    let statements = sql_statements(include_str!(
+        "../migrations/20261202_01_multi_node_adoption.sql"
+    ));
+    for stmt in statements {
+        sqlx::query(&stmt).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -592,5 +609,15 @@ mod tests {
         assert!(validate_tmux_session_name("bad$(whoami)").is_err());
         assert!(validate_tmux_session_name("bad'quote").is_err());
         assert!(validate_tmux_session_name("").is_err());
+    }
+
+    #[test]
+    fn migration_splitter_ignores_semicolons_in_line_comments() {
+        let sql = "-- keep this; together\nCREATE TABLE a (id INT);\n-- and; this\nALTER TABLE a ADD COLUMN b INT;";
+        let statements = sql_statements(sql);
+        assert_eq!(statements.len(), 2);
+        assert!(statements[0].starts_with("CREATE TABLE a"));
+        assert!(statements[1].starts_with("ALTER TABLE a"));
+        assert!(statements.iter().all(|s| !s.starts_with("together")));
     }
 }
