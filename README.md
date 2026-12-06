@@ -126,12 +126,12 @@ Open Vite's dev URL (default `http://localhost:5173`), which proxies `/ws` and `
 ```bash
 docker compose -f deploy/docker-compose.yml up -d
 ```
-- **Gateway 1**: `http://localhost:3030` (`gateway-node-1`)
-- **Gateway 2**: `http://localhost:3031` (`gateway-node-2`)
+- **Gateway 1**: `https://localhost:3030` (`gateway-node-1`, self-signed dev certificate)
+- **Gateway 2**: `https://localhost:3031` (`gateway-node-2`, self-signed dev certificate)
 - **PostgreSQL**: `localhost:5432`
 - **Test SSH Target**: `localhost:2222` (`developer` / `hunter2`)
 
-Default dev token in `deploy/docker-compose.yml`: `dev-secret-token-12345`. Walk through [docs/runbooks/demo.md](docs/runbooks/demo.md) to verify failover and recovery.
+The gateways serve TLS because a published container port is a non-loopback bind. Accept the browser warning (or use `curl -k`). Default dev token in `deploy/docker-compose.yml`: `dev-secret-token-12345`. Walk through [docs/runbooks/demo.md](docs/runbooks/demo.md) to verify failover and recovery.
 
 ---
 

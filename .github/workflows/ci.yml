@@ -37,11 +37,21 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+          sudo apt-get install -y \
+            libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      # The embedded-web integration test serves the real console page, so build web/dist first.
+      - uses: oven-sh/setup-bun@v2
+      - name: Build web assets
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
       - name: Check Benches
         run: cargo check --locked --benches
       - name: Clippy
@@ -107,6 +117,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # oxidite-server's tests also exercise the embedded web UI, which needs web/dist present.
+      - uses: oven-sh/setup-bun@v2
+      - name: Build web assets
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
       # PostgresDirectory (oxidite-directory) and the Postgres DeviceStore (oxidite-server). These tests
       # print "skipping:" and pass when the database URL is missing, so fail the job if any of them skipped.
       - name: Run Postgres-backed directory and device-store tests

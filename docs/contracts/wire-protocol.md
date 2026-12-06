@@ -23,7 +23,7 @@ This document defines the WebSocket wire protocol between the Oxidite browser cl
 3. If successful, the server replies with `ServerMsg::Welcome`:
    ```rust
    ServerMsg::Welcome {
-       server_version: "0.1.0",
+       server_version: "0.2.0",
    }
    ```
 4. If invalid, the server responds with `ServerMsg::Error` (code `ProtocolMismatch` or `Unauthorized`) and closes the connection.

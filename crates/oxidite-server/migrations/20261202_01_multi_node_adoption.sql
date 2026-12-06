@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_activity_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- NOTE: Never store SSH passwords or raw private keys here; only non-secret coordinates.
+-- NOTE: Never store SSH passwords or raw private keys here. Only non-secret coordinates.
 ALTER TABLE sessions
     ADD COLUMN IF NOT EXISTS owner_user_id      TEXT,
     ADD COLUMN IF NOT EXISTS lease_epoch        BIGINT NOT NULL DEFAULT 1,

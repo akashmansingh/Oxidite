@@ -48,6 +48,8 @@ jobs:
           name: windows-release
           path: |
             dist/v${{ steps.ver.outputs.version }}/oxidited-windows-x64.exe
+            dist/v${{ steps.ver.outputs.version }}/oxidite-console-windows-x64.exe
+            dist/v${{ steps.ver.outputs.version }}/WebView2Loader.dll
             dist/v${{ steps.ver.outputs.version }}/oxidite-${{ steps.ver.outputs.version }}-x64.msi
             dist/v${{ steps.ver.outputs.version }}/SHA256SUMS.txt
             dist/v${{ steps.ver.outputs.version }}/winget/*.yaml
