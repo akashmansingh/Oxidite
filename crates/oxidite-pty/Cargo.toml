@@ -1,6 +1,6 @@
 [package]
 name = "oxidite-pty"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Blocking PTY abstraction shared by Oxidite desktop and server"
 license = "MIT"
