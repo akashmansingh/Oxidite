@@ -454,6 +454,7 @@ fn detect_tailscale_serve_url() -> Option<String> {
     None
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_reg_pv_value(stdout: &str) -> Option<String> {
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -815,6 +816,7 @@ fn combine_out_err(out: &str, err: &str) -> String {
 // ---------------------------------------------------------------------------
 // Windows Scheduled Task (OxiditeGateway) — Real State Query & Toggle (No PowerShell Bypass)
 // ---------------------------------------------------------------------------
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_schtasks_status(stdout: &str) -> String {
     for line in stdout.lines() {
         let trimmed = line.trim();
