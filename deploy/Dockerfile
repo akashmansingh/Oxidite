@@ -16,6 +16,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 # Some crates declare integration tests that live outside crates/ (tests/chaos/*.rs).
 COPY tests/ tests/
+# oxidite-server's build.rs requires web/dist/index.html for release builds, because rust-embed
+# compiles the frontend into oxidited.
+COPY --from=web-builder /app/web/dist ./web/dist
 RUN cargo build --locked --release --bin oxidited
 
 # Stage 3: Runtime image
