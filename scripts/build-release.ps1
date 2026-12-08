@@ -64,9 +64,26 @@ try {
 
 $GatewayBuilt = Join-Path $RepoRoot "target\release\oxidited.exe"
 $ConsoleBuilt = Join-Path $RepoRoot "target\release\oxidite-console.exe"
-$WebView2LoaderBuilt = Join-Path $RepoRoot "target\release\WebView2Loader.dll"
 if (-not (Test-Path $GatewayBuilt)) { throw "Missing built binary: $GatewayBuilt" }
 if (-not (Test-Path $ConsoleBuilt)) { throw "Missing built binary: $ConsoleBuilt" }
+
+# `webview2-com-sys` copies the loader DLL into target\release on a clean build, but a restored
+# CI build cache can skip that copy and leave only the per-architecture build output. Fall back to
+# the cached x64 loader so the portable launcher and the MSI still ship it.
+$WebView2LoaderBuilt = Join-Path $RepoRoot "target\release\WebView2Loader.dll"
+if (-not (Test-Path $WebView2LoaderBuilt)) {
+    $cachedLoader = Get-ChildItem -Path (Join-Path $RepoRoot "target\release\build") `
+        -Filter "WebView2Loader.dll" -Recurse -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match '\\out\\x64\\' } |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+    if ($cachedLoader) {
+        $WebView2LoaderBuilt = $cachedLoader.FullName
+        Write-Host "    Using cached x64 loader: $WebView2LoaderBuilt" -ForegroundColor DarkGray
+    } else {
+        Write-Warning "WebView2Loader.dll not found. The portable console launcher will need the WebView2 Runtime installed; the MSI will omit the loader."
+    }
+}
 
 function Invoke-AuthenticodeSign {
     param([string]$FilePath)
