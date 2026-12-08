@@ -79,11 +79,14 @@ jobs:
           cp target/release/oxidited "dist/oxidite-${ver}-linux-x86_64/"
           cp README.md docs/CHANGELOG.md "dist/oxidite-${ver}-linux-x86_64/"
           tar -C dist -czf "oxidite-${ver}-linux-x86_64.tar.gz" "oxidite-${ver}-linux-x86_64"
+          sha256sum "oxidite-${ver}-linux-x86_64.tar.gz" > SHA256SUMS.linux.txt
 
       - uses: actions/upload-artifact@v4
         with:
           name: linux-release
-          path: oxidite-*.tar.gz
+          path: |
+            oxidite-*.tar.gz
+            SHA256SUMS.linux.txt
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -94,6 +97,12 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Merge Linux SHA256 into SHA256SUMS.txt
+        run: |
+          if [ -f artifacts/SHA256SUMS.linux.txt ]; then
+            cat artifacts/SHA256SUMS.linux.txt >> artifacts/SHA256SUMS.txt
+            rm -f artifacts/SHA256SUMS.linux.txt
+          fi
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
