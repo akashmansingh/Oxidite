@@ -309,18 +309,55 @@ fn is_sensitive_system_path(path: &std::path::Path) -> bool {
     false
 }
 
-/// Extracts a bounded client rate-limit bucket key without retaining unbounded header strings.
+/// Constant-time byte comparison for sensitive bearer secrets.
 #[must_use]
-pub fn rate_limit_key(headers: &axum::http::HeaderMap, scope: &str) -> String {
-    let ip = headers
-        .get("x-forwarded-for")
-        .or_else(|| headers.get("x-real-ip"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 64)
-        .unwrap_or("direct");
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Constant-time check against the configured gateway master token.
+#[must_use]
+pub fn is_master_token(presented: &str, configured: &str) -> bool {
+    !configured.is_empty() && constant_time_eq(presented.as_bytes(), configured.as_bytes())
+}
+
+/// Extracts a bounded client rate-limit bucket key anchored to the direct TCP peer IP.
+/// Only trusts `X-Forwarded-For` / `X-Real-IP` when the direct TCP peer is loopback
+/// (e.g. local `tailscale serve` or nginx reverse proxy).
+#[must_use]
+pub fn rate_limit_key_for_peer(
+    peer: Option<std::net::SocketAddr>,
+    headers: &axum::http::HeaderMap,
+    scope: &str,
+) -> String {
+    let ip = match peer {
+        Some(addr) if addr.ip().is_loopback() => headers
+            .get("x-forwarded-for")
+            .or_else(|| headers.get("x-real-ip"))
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+            .map(String::from)
+            .unwrap_or_else(|| addr.ip().to_string()),
+        Some(addr) => addr.ip().to_string(),
+        None => "direct".to_string(),
+    };
     format!("{scope}:{ip}")
+}
+
+/// Extracts a bounded client rate-limit bucket key when no peer `SocketAddr` is available.
+/// Ignores untrusted `X-Forwarded-For` headers to prevent spoofing and bucket-table flooding.
+#[must_use]
+pub fn rate_limit_key(_headers: &axum::http::HeaderMap, scope: &str) -> String {
+    format!("{scope}:direct")
 }
 
 #[derive(Debug, Clone)]
@@ -416,13 +453,19 @@ impl RateLimiter {
     pub fn check_limit(&self, client_id: &str, max_requests: u32, window: Duration) -> bool {
         let mut map = self.counts.lock().unwrap();
         let now = Instant::now();
-        if map.len() >= 4096 {
+        if map.len() >= 4096 && !map.contains_key(client_id) {
             map.retain(|_, ts| {
                 ts.retain(|&t| now.duration_since(t) < window);
                 !ts.is_empty()
             });
             if map.len() >= 4096 {
-                return false;
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, ts)| ts.last().copied().unwrap_or(now))
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
             }
         }
         let timestamps = map.entry(client_id.to_string()).or_default();

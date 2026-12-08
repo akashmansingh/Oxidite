@@ -109,6 +109,16 @@ pub async fn git_push(
     run_git_network_output(canonical_repo_root, &["push"], DEFAULT_GIT_NETWORK_TIMEOUT).await
 }
 
+/// Runs `git fetch` under the per-repo lock with non-interactive env + 45s timeout.
+pub async fn git_fetch(
+    locks: &RepoOpLocks,
+    canonical_repo_root: &Path,
+) -> Result<GitOpOutcome, GitNetworkError> {
+    let repo_lock = locks.lock_for(canonical_repo_root);
+    let _guard = repo_lock.try_lock().map_err(|_| GitNetworkError::Busy)?;
+    run_git_network_output(canonical_repo_root, &["fetch"], DEFAULT_GIT_NETWORK_TIMEOUT).await
+}
+
 /// Runs a non-interactive, timeout-bounded Git network command asynchronously.
 pub async fn run_git_network_output(
     repo_root: &Path,

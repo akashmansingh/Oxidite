@@ -236,6 +236,7 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
 
     let adoption_task = if let Some(pg_pool) = devices.pg_pool().cloned() {
         let hb_node = node_id.clone();
+        let hb_manager = state.manager.clone();
         let stop_rx = adoption_stop.clone();
         let peer_url = std::env::var("OXIDITE_SELF_URL")
             .ok()
@@ -257,8 +258,27 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
                             env!("CARGO_PKG_VERSION"),
                         )
                         .await;
+                        let live_ids: Vec<String> = hb_manager
+                            .list()
+                            .into_iter()
+                            .map(|id| id.to_string())
+                            .collect();
+                        let _ = crate::cluster_adoption::renew_node_sessions(
+                            &pg_pool,
+                            &hb_node,
+                            &live_ids,
+                        )
+                        .await;
                         let _ = crate::cluster_adoption::reap_dead_non_adoptable_sessions(&pg_pool).await;
-                        let _ = crate::cluster_adoption::find_orphaned_adoptable_batch(&pg_pool, 10).await;
+                        if let Ok(orphans) =
+                            crate::cluster_adoption::find_orphaned_adoptable_batch(&pg_pool, 10).await
+                            && !orphans.is_empty()
+                        {
+                            tracing::info!(
+                                count = orphans.len(),
+                                "orphaned adoptable SSH+tmux sessions available for lazy attach"
+                            );
+                        }
                     }
                 }
             }
@@ -271,9 +291,19 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
     let task = tokio::spawn(async move {
+        let admin_shutdown = crate::graceful_shutdown_notify().clone();
+        let (merged_tx, merged_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shutdown_rx => {}
+                _ = admin_shutdown.notified() => {}
+            }
+            let _ = merged_tx.send(());
+        });
+
         if let Some(cfg) = tls_config {
             tracing::info!("Oxidite session gateway listening on https://{bound_addr}");
-            if let Err(err) = serve_tls(listener, cfg, app, shutdown_rx).await {
+            if let Err(err) = serve_tls(listener, cfg, app, merged_rx).await {
                 tracing::error!(error = %err, "HTTPS gateway server stopped with error");
             }
         } else {
@@ -283,7 +313,7 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
+                let _ = merged_rx.await;
             })
             .await
             {

@@ -66,6 +66,7 @@ async fn console_html_nodes_and_session_suspend_kill_endpoints() {
         .unwrap()
         .token;
 
+    let directory = std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new());
     let state = AppState {
         manager: SessionManager::new(),
         token: admin_token.clone(),
@@ -77,7 +78,7 @@ async fn console_html_nodes_and_session_suspend_kill_endpoints() {
         rate_limiter: oxidite_server::security::RateLimiter::new(),
         metrics: oxidite_server::metrics::MetricsCollector::new(),
         node_id: "node-console-1".into(),
-        directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
+        directory: directory.clone(),
         devices: oxidite_server::devices::DeviceStore::default(),
         device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
         cluster: None,
@@ -211,6 +212,14 @@ async fn console_html_nodes_and_session_suspend_kill_endpoints() {
         http_request(addr, "DELETE", &session_path, Some(&alice_tok))
             .await
             .0,
-        404
+        403
+    );
+    // Verify directory lease was actually released with real fencing token (not hardcoded 0)
+    assert!(
+        oxidite_directory::SessionDirectory::lookup(directory.as_ref(), session_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "DELETE /api/sessions/:id must release the session directory lease"
     );
 }

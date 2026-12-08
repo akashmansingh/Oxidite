@@ -446,6 +446,7 @@ impl SessionActor {
                                     self.reset_writer_backpressure();
                                 }
                             } else {
+                                self.clients.clear();
                                 self.active_writer = None;
                                 self.reset_writer_backpressure();
                             }
@@ -979,5 +980,40 @@ mod tests {
             .expect("actor should terminate cleanly when backend channel closes")
             .unwrap();
         assert!(exited.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn suspend_detach_none_clears_all_clients_and_transitions_to_detached() {
+        let (tx, rx) = mpsc::channel(32);
+        let (backend, _out_tx, _in_rx) = DummyBackend::new();
+        let (actor, _) = SessionActor::new(
+            SessionId::new_v4(),
+            TermSize { rows: 24, cols: 80 },
+            Box::new(backend),
+            rx,
+        );
+        let actor_handle = tokio::spawn(actor.run());
+
+        // Attach a writer client
+        let (resp_tx, resp_rx) = oneshot::channel();
+        tx.send(ActorCmd::Attach {
+            mode: AttachMode::Writer,
+            last_offset: None,
+            client_id: Some(42),
+            resp: resp_tx,
+        })
+        .await
+        .unwrap();
+        let _attach = resp_rx.await.unwrap();
+
+        // Global suspend sends Detach { client_id: None }
+        tx.send(ActorCmd::Detach { client_id: None }).await.unwrap();
+
+        let (st_tx, st_rx) = oneshot::channel();
+        tx.send(ActorCmd::GetState { resp: st_tx }).await.unwrap();
+        assert_eq!(st_rx.await.unwrap(), SessionState::Detached);
+
+        let _ = tx.send(ActorCmd::Kill).await;
+        let _ = actor_handle.await;
     }
 }

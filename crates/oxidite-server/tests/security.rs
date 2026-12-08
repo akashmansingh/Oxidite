@@ -434,3 +434,71 @@ async fn test_tailscale_origin_and_forwarded_host_security() {
         "spoofed forwarded host must not leak into share_url: {bad_val}"
     );
 }
+
+#[tokio::test]
+async fn test_cors_blocks_spoofed_forwarded_host_and_arbitrary_ts_net() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut sec = SecurityConfig::default();
+    sec.allowed_origins = vec!["https://victus.tail999.ts.net".into()];
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = "cors-spoof-test-token".to_string();
+    let state = AppState {
+        manager: SessionManager::new(),
+        token: token.clone(),
+        static_dir: "web/dist".into(),
+        known_hosts: oxidite_ssh::KnownHostsStore::new(),
+        security: sec,
+        auth: UserStore::new(),
+        shares: oxidite_server::share::ShareStore::new(),
+        rate_limiter: RateLimiter::new(),
+        metrics: oxidite_server::metrics::MetricsCollector::new(),
+        node_id: "node-cors-spoof".into(),
+        directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
+        devices: oxidite_server::devices::DeviceStore::default(),
+        device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
+    };
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            create_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    // Arbitrary *.ts.net origin must NEVER receive Access-Control-Allow-Origin even with matching X-Forwarded-Host
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /api/sessions HTTP/1.1\r\nHost: {addr}\r\nX-Forwarded-Host: attacker.tail999.ts.net\r\nOrigin: https://attacker.tail999.ts.net\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).await.unwrap();
+    assert!(
+        !raw.to_ascii_lowercase()
+            .contains("access-control-allow-origin:"),
+        "spoofed *.ts.net origin must not get CORS header: {raw}"
+    );
+}
+
+#[test]
+fn test_rate_limiter_evicts_instead_of_global_lockout_and_constant_time_token() {
+    use oxidite_server::security::is_master_token;
+
+    assert!(is_master_token("secret-abc", "secret-abc"));
+    assert!(!is_master_token("secret-abd", "secret-abc"));
+    assert!(!is_master_token("", ""));
+
+    let limiter = RateLimiter::new();
+    let window = Duration::from_secs(60);
+    for i in 0..4100 {
+        assert!(
+            limiter.check_limit(&format!("ip-{i}"), 5, window),
+            "legitimate caller {i} must not hit global lockout"
+        );
+    }
+}

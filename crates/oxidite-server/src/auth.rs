@@ -86,18 +86,46 @@ impl UserStore {
         Ok(user)
     }
 
-    /// Authenticates a user by username and password. Returns a rotating session token on success.
+    /// Authenticates a user by username and password synchronously (releases lock before Argon2).
     pub fn login(&self, username: &str, password: &str, ttl: Duration) -> Option<SessionToken> {
-        let users = self.users.read().unwrap();
-        let user = users.get(username)?;
-        if !Self::verify_password(&user.password_hash, password) {
+        let (user_id, password_hash) = {
+            let users = self.users.read().unwrap();
+            let user = users.get(username)?;
+            (user.id.clone(), user.password_hash.clone())
+        };
+        if !Self::verify_password(&password_hash, password) {
             return None;
         }
+        Some(self.issue_token(user_id, ttl))
+    }
 
+    /// Authenticates a user without blocking Tokio async workers (runs Argon2id on `spawn_blocking`).
+    pub async fn login_async(
+        &self,
+        username: String,
+        password: String,
+        ttl: Duration,
+    ) -> Option<SessionToken> {
+        let (user_id, password_hash) = {
+            let users = self.users.read().unwrap();
+            let user = users.get(&username)?;
+            (user.id.clone(), user.password_hash.clone())
+        };
+        let verified =
+            tokio::task::spawn_blocking(move || Self::verify_password(&password_hash, &password))
+                .await
+                .unwrap_or(false);
+        if !verified {
+            return None;
+        }
+        Some(self.issue_token(user_id, ttl))
+    }
+
+    fn issue_token(&self, user_id: String, ttl: Duration) -> SessionToken {
         let token_str = format!("tok_{}", Uuid::new_v4());
         let session_token = SessionToken {
             token: token_str.clone(),
-            user_id: user.id.clone(),
+            user_id,
             expires_at: Instant::now() + ttl,
         };
 
@@ -105,7 +133,7 @@ impl UserStore {
             .write()
             .unwrap()
             .insert(token_str, session_token.clone());
-        Some(session_token)
+        session_token
     }
 
     /// Validates a bearer token, returning the user id if valid and unexpired.

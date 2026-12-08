@@ -7,7 +7,7 @@ Second release. Adds a desktop launcher, a web Admin Console, cluster adoption, 
 ### Admin Console & Desktop Launcher
 - Web Admin Console at `/console` (light/dark) for node health, sessions, suspend/kill, and Tailscale Serve status, linked from the terminal UI.
 - `oxidite-console`, a low-RAM Tauri v2 launcher that uses the system WebView2, toggles the gateway and browser, starts at login, and bundles into the MSI.
-- Hash routes (`#session/<id>`, `#settings`) so console links and refreshes land on the right view.
+- Hash routes (`#session=<id>`, `#settings`) so console links and refreshes land on the right view.
 
 ### Multi-Node & Session Operations
 - Cluster heartbeats, Postgres-backed `/api/sessions`, and gateway-to-gateway WebSocket routing.

@@ -1,12 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+#[cfg(feature = "embedded-gateway")]
+use std::net::{IpAddr, Ipv4Addr};
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "embedded-gateway")]
 use oxidite_server::runner::{RunningGateway, start_from_env};
 use serde::{Deserialize, Serialize};
 
@@ -82,20 +85,25 @@ pub struct PrerequisitesReport {
 }
 
 struct ConsoleRuntimeState {
+    #[cfg(feature = "embedded-gateway")]
     runtime: tokio::runtime::Runtime,
+    #[cfg(feature = "embedded-gateway")]
     embedded: Arc<Mutex<Option<RunningGateway>>>,
     managed_token: Arc<Mutex<Option<String>>>,
 }
 
 impl ConsoleRuntimeState {
     fn new() -> Self {
+        #[cfg(feature = "embedded-gateway")]
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(2)
             .build()
             .expect("failed to start console async runtime");
         Self {
+            #[cfg(feature = "embedded-gateway")]
             runtime,
+            #[cfg(feature = "embedded-gateway")]
             embedded: Arc::new(Mutex::new(None)),
             managed_token: Arc::new(Mutex::new(None)),
         }
@@ -348,35 +356,94 @@ fn start_gateway_with_state(state: &ConsoleRuntimeState) -> FixActionResult {
         }
     }
 
-    // Fallback: start embedded in-process oxidite-server when standalone oxidited.exe is not present.
-    let (host, port) = gateway_host_port();
-    let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let addr = SocketAddr::new(ip, port);
-    match state.runtime.block_on(start_from_env(Some(addr))) {
-        Ok(gw) => {
-            let tok = gw.token.clone();
-            let bound = gw.addr;
-            if let Ok(mut guard) = state.embedded.lock() {
-                *guard = Some(gw);
+    #[cfg(feature = "embedded-gateway")]
+    {
+        // Optional in-process fallback when compiled with `--features embedded-gateway`.
+        let (host, port) = gateway_host_port();
+        let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let addr = SocketAddr::new(ip, port);
+        match state.runtime.block_on(start_from_env(Some(addr))) {
+            Ok(gw) => {
+                let tok = gw.token.clone();
+                let bound = gw.addr;
+                if let Ok(mut guard) = state.embedded.lock() {
+                    *guard = Some(gw);
+                }
+                if let Ok(mut tguard) = state.managed_token.lock() {
+                    *tguard = Some(tok);
+                }
+                FixActionResult {
+                    ok: true,
+                    message: format!("Started embedded gateway at http://{bound}."),
+                    output: "in-process oxidite-server".to_string(),
+                }
             }
-            if let Ok(mut tguard) = state.managed_token.lock() {
-                *tguard = Some(tok);
-            }
-            FixActionResult {
-                ok: true,
-                message: format!("Started embedded gateway at http://{bound}."),
-                output: "in-process oxidite-server".to_string(),
-            }
+            Err(e) => FixActionResult {
+                ok: false,
+                message: format!("Failed to start gateway: {e}"),
+                output: String::new(),
+            },
         }
-        Err(e) => FixActionResult {
-            ok: false,
-            message: format!("Failed to start gateway: {e}"),
-            output: String::new(),
-        },
+    }
+
+    #[cfg(not(feature = "embedded-gateway"))]
+    FixActionResult {
+        ok: false,
+        message: "Could not locate oxidited.exe next to oxidite-console.exe or in PATH."
+            .to_string(),
+        output: "Install Oxidite via the MSI or place oxidited.exe in the same directory."
+            .to_string(),
     }
 }
 
+/// Sends a loopback authenticated `POST /api/admin/shutdown` so `oxidited` runs its graceful
+/// cleanup (SQLite WAL checkpoint + Postgres lease release) before exiting.
+fn request_graceful_gateway_shutdown(token: &str) -> bool {
+    let (host, port) = gateway_host_port();
+    let connect_host = if host == "localhost" {
+        "127.0.0.1"
+    } else {
+        &host
+    };
+    let Ok(addr) = format!("{connect_host}:{port}").parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(600)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(900)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
+    let req = format!(
+        "POST /api/admin/shutdown HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 128];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let line = String::from_utf8_lossy(&buf[..n]);
+    line.lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .is_some_and(|code| (200..300).contains(&code))
+}
+
+fn wait_for_gateway_down(attempts: usize, step_ms: u64) -> bool {
+    for _ in 0..attempts {
+        if probe_gateway_http("/health")
+            .map(|(c, _)| c != 200)
+            .unwrap_or(true)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(step_ms));
+    }
+    false
+}
+
 fn stop_gateway_with_state(state: &ConsoleRuntimeState) -> FixActionResult {
+    #[cfg(feature = "embedded-gateway")]
     if let Ok(mut guard) = state.embedded.lock()
         && let Some(gw) = guard.take()
     {
@@ -388,8 +455,32 @@ fn stop_gateway_with_state(state: &ConsoleRuntimeState) -> FixActionResult {
         };
     }
 
+    // 1. Try graceful HTTP shutdown first so SQLite WAL checkpoints and leases release cleanly.
+    if let Some(tok) = state.current_token()
+        && request_graceful_gateway_shutdown(&tok)
+        && wait_for_gateway_down(15, 200)
+    {
+        return FixActionResult {
+            ok: true,
+            message: "Gracefully stopped oxidited gateway (WAL checkpointed).".to_string(),
+            output: String::new(),
+        };
+    }
+
     #[cfg(windows)]
     {
+        // 2. Try non-forced termination before falling back to /F.
+        if let Ok((true, _, _)) = run_capture("taskkill.exe", &["/IM", "oxidited.exe"])
+            && wait_for_gateway_down(8, 200)
+        {
+            return FixActionResult {
+                ok: true,
+                message: "Stopped oxidited gateway process cleanly.".to_string(),
+                output: String::new(),
+            };
+        }
+
+        // 3. Last resort: forced termination.
         match run_capture("taskkill.exe", &["/IM", "oxidited.exe", "/F"]) {
             Ok((ok, out, err)) => {
                 let not_running = err.to_ascii_lowercase().contains("not found");
@@ -928,6 +1019,15 @@ fn set_startup_task_enabled_blocking(enabled: bool) -> StartupTaskState {
     }
 }
 
+#[cfg(windows)]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 fn register_startup_task_blocking() -> StartupTaskState {
     #[cfg(not(windows))]
     {
@@ -941,19 +1041,118 @@ fn register_startup_task_blocking() -> StartupTaskState {
             st.error = Some("Cannot register task: oxidited.exe not found.".into());
             return st;
         };
-        let task_run = format!("\"{}\"", bin.display());
+        let (host, port) = gateway_host_port();
+        let user_home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_else(|_| ".".to_string());
+        let data_dir = PathBuf::from(&user_home).join(".oxidite");
+        let log_dir = data_dir.join("logs");
+        let db_path = data_dir.join("oxidite.db");
+        if let Err(e) = std::fs::create_dir_all(&log_dir) {
+            let mut st = query_startup_task_blocking();
+            st.error = Some(format!("Failed to prepare .oxidite directory: {e}"));
+            return st;
+        }
+
+        // Write a plain .cmd launcher setting persistent DB, 6h idle timeout, and Tailscale Origin
+        // (avoids PowerShell ExecutionPolicy bypass completely).
+        let launcher_path = data_dir.join("start-oxidited.cmd");
+        let allowed_origins = detect_tailscale_serve_url().unwrap_or_default();
+        let mut launcher = format!(
+            "@echo off\r\nset \"OXIDITE_HOST={host}\"\r\nset \"OXIDITE_PORT={port}\"\r\nset \"OXIDITE_DB_PATH={}\"\r\nset \"OXIDITE_LOG_DIR={}\"\r\nset \"OXIDITE_IDLE_SUSPEND_SECS=21600\"\r\n",
+            db_path.display(),
+            log_dir.display(),
+        );
+        if !allowed_origins.is_empty() {
+            launcher.push_str(&format!(
+                "set \"OXIDITE_ALLOWED_ORIGINS={allowed_origins}\"\r\n"
+            ));
+        }
+        launcher.push_str(&format!("\"{}\"\r\n", bin.display()));
+        if let Err(e) = std::fs::write(&launcher_path, launcher) {
+            let mut st = query_startup_task_blocking();
+            st.error = Some(format!("Failed to write startup launcher: {e}"));
+            return st;
+        }
+
+        // Register via schtasks /XML so ExecutionTimeLimit=PT0S (no 72h kill), battery-safe,
+        // and automatic restart on failure (999 retries, 1 min interval) are enforced natively.
+        let xml_path = data_dir.join("oxidite-gateway-task.xml");
+        let user_id = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+            (Ok(dom), Ok(usr)) if !dom.is_empty() && !usr.is_empty() => format!("{dom}\\{usr}"),
+            (_, Ok(usr)) if !usr.is_empty() => usr,
+            _ => String::new(),
+        };
+        let principal_user = if user_id.is_empty() {
+            String::new()
+        } else {
+            format!("<UserId>{}</UserId>", xml_escape(&user_id))
+        };
+        let cmd_arg = format!("/c \"{}\"", launcher_path.display());
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      {principal_user}
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      {principal_user}
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>cmd.exe</Command>
+      <Arguments>{}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+            xml_escape(&cmd_arg),
+        );
+
+        // Task Scheduler XML expects UTF-16LE with BOM.
+        let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
+        utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for unit in xml.encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        if let Err(e) = std::fs::write(&xml_path, utf16_bytes) {
+            let mut st = query_startup_task_blocking();
+            st.error = Some(format!("Failed to write Scheduled Task XML: {e}"));
+            return st;
+        }
+
+        let xml_str = xml_path.to_string_lossy().into_owned();
         let reg_res = run_capture(
             "schtasks.exe",
             &[
                 "/Create",
                 "/TN",
                 SCHEDULED_TASK_NAME,
-                "/TR",
-                &task_run,
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "LIMITED",
+                "/XML",
+                &xml_str,
                 "/F",
             ],
         );

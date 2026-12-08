@@ -92,7 +92,7 @@ async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<String, Stat
         Ok(principal.user_id)
     } else if let Some(uid) = state.auth.validate_token(token) {
         Ok(uid)
-    } else if token == state.token && !token.is_empty() {
+    } else if crate::security::is_master_token(token, &state.token) {
         Ok("admin".to_string())
     } else {
         Err(StatusCode::UNAUTHORIZED)

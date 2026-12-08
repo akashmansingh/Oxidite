@@ -129,7 +129,7 @@ pub(crate) async fn check_auth_with_limit(
         Ok(principal.user_id)
     } else if let Some(uid) = state.auth.validate_token(token) {
         Ok(uid)
-    } else if token == state.token && !token.is_empty() {
+    } else if security::is_master_token(token, &state.token) {
         Ok("admin".to_string())
     } else {
         Err(StatusCode::UNAUTHORIZED)
@@ -710,19 +710,19 @@ pub async fn git_fetch_handler(
     Json(payload): Json<GitFetchRequest>,
 ) -> Result<StatusCode, StatusCode> {
     let user_id = check_auth(&state, &headers).await?;
-    let Some(cwd) = resolve_session_cwd(&state, &user_id, payload.session.as_deref()).await? else {
-        return Err(StatusCode::BAD_REQUEST);
-    };
-    let Some(repo_root) = resolve_git_toplevel(&state, cwd).await? else {
-        return Err(StatusCode::BAD_REQUEST);
-    };
+    let repo_root = resolve_verified_repo_root(&state, &user_id, payload.session.as_deref())
+        .await
+        .map_err(|(st, _)| st)?;
 
-    let output = run_git_output(repo_root, vec!["fetch".into()]).await?;
-    if output.status.success() {
-        Ok(StatusCode::OK)
-    } else {
-        Err(StatusCode::BAD_GATEWAY)
-    }
+    git_network::git_fetch(repo_op_locks(), &repo_root)
+        .await
+        .map(|_| StatusCode::OK)
+        .map_err(|err| match err {
+            git_network::GitNetworkError::Busy => StatusCode::CONFLICT,
+            git_network::GitNetworkError::TimedOut { .. } => StatusCode::GATEWAY_TIMEOUT,
+            git_network::GitNetworkError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            _ => StatusCode::BAD_GATEWAY,
+        })
 }
 
 fn map_git_network_err(err: git_network::GitNetworkError) -> (StatusCode, Json<GitOpResponse>) {
@@ -787,8 +787,23 @@ async fn resolve_verified_repo_root(
                 }),
             )
         })?;
-    let canon = security::canonical_clean_path(&repo_root).unwrap_or(repo_root);
-    if !state.security.is_workspace_path_allowed(&canon) {
+    let sec = state.security.clone();
+    let (canon, allowed) = tokio::task::spawn_blocking(move || {
+        let canon = security::canonical_clean_path(&repo_root).unwrap_or(repo_root);
+        let allowed = sec.is_workspace_path_allowed(&canon);
+        (canon, allowed)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(GitOpResponse {
+                ok: false,
+                message: "Failed to verify repository workspace root".into(),
+            }),
+        )
+    })?;
+    if !allowed {
         return Err((
             StatusCode::FORBIDDEN,
             Json(GitOpResponse {

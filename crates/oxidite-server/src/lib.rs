@@ -52,6 +52,11 @@ fn process_probe_cache() -> &'static Arc<oxidite_pty::agent_detect::ProcessProbe
     PROBE.get_or_init(|| Arc::new(oxidite_pty::agent_detect::ProcessProbeCache::default()))
 }
 
+pub(crate) fn graceful_shutdown_notify() -> &'static Arc<tokio::sync::Notify> {
+    static SHUTDOWN: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
+    SHUTDOWN.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+}
+
 fn origin_policy_for(state: &AppState) -> origin_guard::OriginPolicy {
     origin_guard::OriginPolicy::from_csv(&state.security.allowed_origins.join(","))
 }
@@ -184,15 +189,32 @@ pub fn create_app(state: AppState) -> Router {
     let cors_sec = state.security.clone();
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(move |origin, request_parts| {
-            let origin_str = origin.to_str().ok();
-            let host = request_parts
-                .headers
-                .get("x-forwarded-host")
-                .or_else(|| request_parts.headers.get(header::HOST))
-                .and_then(|h| h.to_str().ok())
-                .and_then(|raw| raw.split(',').next())
-                .map(str::trim);
-            cors_sec.is_origin_allowed_for_host(origin_str, host)
+            let Some(origin_str) = origin.to_str().ok() else {
+                return false;
+            };
+            let policy = origin_guard::OriginPolicy::from_csv(&cors_sec.allowed_origins.join(","));
+            if policy.is_origin_str_allowed(origin_str) {
+                return true;
+            }
+            if origin_str.to_ascii_lowercase().contains(".ts.net") {
+                return false;
+            }
+            let is_loopback_peer = request_parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .is_some_and(|c| c.0.ip().is_loopback());
+            let host = if is_loopback_peer {
+                request_parts
+                    .headers
+                    .get("x-forwarded-host")
+                    .or_else(|| request_parts.headers.get(header::HOST))
+            } else {
+                request_parts.headers.get(header::HOST)
+            }
+            .and_then(|h| h.to_str().ok())
+            .and_then(|raw| raw.split(',').next())
+            .map(str::trim);
+            cors_sec.is_origin_allowed_for_host(Some(origin_str), host)
         }))
         .allow_methods([Method::GET, Method::POST, Method::DELETE])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
@@ -202,6 +224,7 @@ pub fn create_app(state: AppState) -> Router {
         .route("/ready", get(metrics::readiness_handler))
         .route("/metrics", get(metrics::prometheus_metrics_handler))
         .route("/api/login", post(login_handler))
+        .route("/api/admin/shutdown", post(admin_shutdown_handler))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/:id/suspend", post(suspend_session_handler))
         .route("/api/sessions/:id", delete(kill_session_handler))
@@ -279,34 +302,57 @@ async fn health_check() -> &'static str {
     "OK"
 }
 
+async fn admin_shutdown_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
+) -> StatusCode {
+    if !peer.is_some_and(|p| p.0.ip().is_loopback()) {
+        return StatusCode::FORBIDDEN;
+    }
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    if !security::is_master_token(token, &state.token) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    graceful_shutdown_notify().notify_waiters();
+    StatusCode::ACCEPTED
+}
+
 async fn login_handler(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
     Json(payload): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, StatusCode> {
-    let client_ip = headers
-        .get("x-forwarded-for")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("unknown");
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "login");
 
     if !state.rate_limiter.check_limit(
-        client_ip,
+        &rl_key,
         state.security.rate_limit_per_minute,
         Duration::from_secs(60),
     ) {
         AuditLogger::record(AuditEvent::SecurityViolation {
             reason: "Rate limit exceeded on login",
-            remote_ip: client_ip,
+            remote_ip: &rl_key,
         });
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
 
     let ttl = Duration::from_secs(3600);
-    if let Some(token) = state.auth.login(&payload.username, &payload.password, ttl) {
+    if let Some(token) = state
+        .auth
+        .login_async(payload.username.clone(), payload.password.clone(), ttl)
+        .await
+    {
         AuditLogger::record(AuditEvent::LoginAttempt {
             username: &payload.username,
             success: true,
-            remote_ip: client_ip,
+            remote_ip: &rl_key,
         });
         Ok(Json(LoginResponse {
             token: token.token,
@@ -317,7 +363,7 @@ async fn login_handler(
         AuditLogger::record(AuditEvent::LoginAttempt {
             username: &payload.username,
             success: false,
-            remote_ip: client_ip,
+            remote_ip: &rl_key,
         });
         Err(StatusCode::UNAUTHORIZED)
     }
@@ -344,7 +390,7 @@ async fn create_share_handler(
             principal.user_id
         } else if let Some(uid) = state.auth.validate_token(token) {
             uid
-        } else if token == state.token && !token.is_empty() {
+        } else if security::is_master_token(token, &state.token) {
             "admin".to_string()
         } else {
             return Err(StatusCode::UNAUTHORIZED);
@@ -416,10 +462,11 @@ pub struct DeviceGrantResponse {
 
 async fn enroll_device_handler(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
     Json(payload): Json<EnrollDeviceRequest>,
 ) -> Result<Json<EnrollDeviceResponse>, StatusCode> {
-    let rl_key = security::rate_limit_key(&headers, "enroll");
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "enroll");
     if !state
         .rate_limiter
         .check_limit(&rl_key, 20, Duration::from_secs(60))
@@ -457,7 +504,8 @@ async fn issue_device_grant_handler(
     headers: HeaderMap,
     Json(payload): Json<DeviceGrantRequest>,
 ) -> Result<Json<DeviceGrantResponse>, StatusCode> {
-    let rl_key = security::rate_limit_key(&headers, "grant");
+    let peer_opt = peer.map(|c| c.0);
+    let rl_key = security::rate_limit_key_for_peer(peer_opt, &headers, "grant");
     if !state
         .rate_limiter
         .check_limit(&rl_key, 30, Duration::from_secs(60))
@@ -474,7 +522,7 @@ async fn issue_device_grant_handler(
             principal.user_id
         } else if let Some(uid) = state.auth.validate_token(token) {
             uid
-        } else if token == state.token && !token.is_empty() {
+        } else if security::is_master_token(token, &state.token) {
             "admin".to_string()
         } else {
             return Err(StatusCode::UNAUTHORIZED);
@@ -490,7 +538,7 @@ async fn issue_device_grant_handler(
         .await
     {
         Ok(grant) => {
-            let peer_addr = peer.map(|c| c.0).unwrap_or_else(|| {
+            let peer_addr = peer_opt.unwrap_or_else(|| {
                 std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
             });
             let fallback = state
@@ -523,7 +571,7 @@ async fn list_devices_handler(
             principal.user_id
         } else if let Some(uid) = state.auth.validate_token(token) {
             uid
-        } else if token == state.token && !token.is_empty() {
+        } else if security::is_master_token(token, &state.token) {
             "admin".to_string()
         } else {
             return Err(StatusCode::UNAUTHORIZED);
@@ -553,7 +601,7 @@ async fn revoke_device_handler(
             principal.user_id
         } else if let Some(uid) = state.auth.validate_token(token) {
             uid
-        } else if token == state.token && !token.is_empty() {
+        } else if security::is_master_token(token, &state.token) {
             "admin".to_string()
         } else {
             return StatusCode::UNAUTHORIZED;
@@ -624,13 +672,20 @@ async fn fs_list_handler(
 
     let target = match q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
-            let p = std::path::PathBuf::from(raw);
-            let candidate = if p.is_absolute() { p } else { cwd.join(p) };
-            let canon = security::canonical_clean_path(&candidate).ok_or(StatusCode::NOT_FOUND)?;
-            if !state.security.is_workspace_path_allowed(&canon) {
-                return Err(StatusCode::FORBIDDEN);
-            }
-            canon
+            let raw_owned = raw.to_string();
+            let sec = state.security.clone();
+            tokio::task::spawn_blocking(move || {
+                let p = std::path::PathBuf::from(raw_owned);
+                let candidate = if p.is_absolute() { p } else { cwd.join(p) };
+                let canon =
+                    security::canonical_clean_path(&candidate).ok_or(StatusCode::NOT_FOUND)?;
+                if !sec.is_workspace_path_allowed(&canon) {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                Ok(canon)
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??
         }
         None => cwd,
     };
@@ -689,17 +744,17 @@ async fn fs_read_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let p = std::path::PathBuf::from(raw);
-    let candidate = if p.is_absolute() { p } else { cwd.join(p) };
-    let canon = security::canonical_clean_path(&candidate).ok_or(StatusCode::NOT_FOUND)?;
-    if !state.security.is_workspace_path_allowed(&canon) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-
+    let raw_owned = raw.to_string();
     let sec = state.security.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<FsReadResponse, StatusCode> {
         use std::io::Read;
-        if !sec.is_workspace_path_allowed(&canon) || !canon.is_file() {
+        let p = std::path::PathBuf::from(raw_owned);
+        let candidate = if p.is_absolute() { p } else { cwd.join(p) };
+        let canon = security::canonical_clean_path(&candidate).ok_or(StatusCode::NOT_FOUND)?;
+        if !sec.is_workspace_path_allowed(&canon) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if !canon.is_file() {
             return Err(StatusCode::BAD_REQUEST);
         }
         let file = std::fs::File::open(&canon).map_err(|_| StatusCode::FORBIDDEN)?;
@@ -772,7 +827,7 @@ async fn runtime_shells_handler(
         principal.user_id
     } else if let Some(uid) = state.auth.validate_token(token) {
         uid
-    } else if token == state.token && !token.is_empty() {
+    } else if security::is_master_token(token, &state.token) {
         "admin".to_string()
     } else {
         return Err(StatusCode::UNAUTHORIZED);
@@ -808,7 +863,7 @@ async fn list_sessions(
             principal.user_id
         } else if let Some(uid) = state.auth.validate_token(token) {
             uid
-        } else if token == state.token && !token.is_empty() {
+        } else if security::is_master_token(token, &state.token) {
             "admin".to_string()
         } else {
             return Err(StatusCode::UNAUTHORIZED);
@@ -993,7 +1048,7 @@ async fn authorize_session_rest(
         Ok(principal.user_id)
     } else if let Some(uid) = state.auth.validate_token(token) {
         Ok(uid)
-    } else if token == state.token && !token.is_empty() {
+    } else if security::is_master_token(token, &state.token) {
         Ok("admin".to_string())
     } else {
         Err(StatusCode::UNAUTHORIZED)
@@ -1039,15 +1094,21 @@ async fn kill_session_handler(
     if let Some(handle) = state.manager.get(sid) {
         let _ = handle.tx.send(ActorCmd::Kill).await;
         state.manager.remove(sid);
-        let _ = state
-            .directory
-            .release(oxidite_directory::Lease {
-                session: sid,
-                node: state.node_id.clone(),
-                fencing_token: 0,
-                expires_at: std::time::Instant::now(),
-            })
-            .await;
+        state.manager.remove_cwd(sid);
+        state.auth.remove_session_owner(sid);
+        if let Ok(Some(owner)) = state.directory.lookup(sid).await
+            && owner.node == state.node_id
+        {
+            let _ = state
+                .directory
+                .release(oxidite_directory::Lease {
+                    session: sid,
+                    node: state.node_id.clone(),
+                    fencing_token: owner.fencing_token,
+                    expires_at: std::time::Instant::now(),
+                })
+                .await;
+        }
         if let Some(pg_pool) = state.devices.pg_pool() {
             let _ =
                 cluster_adoption::mark_session_exited(pg_pool, &sid.to_string(), &state.node_id)
@@ -1086,7 +1147,8 @@ async fn ws_handler(
     headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Response {
-    let rl_key = security::rate_limit_key(&headers, "ws");
+    let peer_opt = peer.map(|c| c.0);
+    let rl_key = security::rate_limit_key_for_peer(peer_opt, &headers, "ws");
     if !state.rate_limiter.check_limit(
         &rl_key,
         state.security.rate_limit_per_minute,
@@ -1100,7 +1162,7 @@ async fn ws_handler(
     }
 
     let origin = headers.get(header::ORIGIN).and_then(|h| h.to_str().ok());
-    if !is_ws_origin_allowed(&state, peer.map(|c| c.0), &headers) {
+    if !is_ws_origin_allowed(&state, peer_opt, &headers) {
         AuditLogger::record(AuditEvent::SecurityViolation {
             reason: "Rejected WebSocket upgrade: unauthorized origin",
             remote_ip: origin.unwrap_or("unknown"),
@@ -1163,7 +1225,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                             user: &principal.user_id,
                         });
                         (principal.user_id, None, Some(principal.device_id), false)
-                    } else if token == state.token && !token.is_empty() {
+                    } else if security::is_master_token(&token, &state.token) {
                         ("admin".to_string(), None, None, false)
                     } else if token.starts_with("share_") {
                         if let Some((sid, mode)) = state.shares.validate_share(&token) {
@@ -1987,6 +2049,99 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                             message,
                         })
                         .await;
+                } else if !is_cluster
+                    && let Some(pg_pool) = state.devices.pg_pool()
+                    && let Ok(target) = cluster_adoption::try_claim_orphaned_session(
+                        pg_pool,
+                        &session.to_string(),
+                        &state.node_id,
+                    )
+                    .await
+                {
+                    if user_id != "admin"
+                        && target.owner_user_id.as_deref() != Some(user_id.as_str())
+                    {
+                        let _ = cluster_adoption::mark_session_exited_fenced(
+                            pg_pool,
+                            &session.to_string(),
+                            &state.node_id,
+                            target.lease_epoch,
+                        )
+                        .await;
+                        let _ = server_tx
+                            .send(ServerMsg::Error {
+                                code: ErrorCode::Unauthorized,
+                                message: "You do not own this orphaned session".into(),
+                            })
+                            .await;
+                        continue;
+                    }
+
+                    tracing::info!(
+                        %session,
+                        host = %target.ssh_host,
+                        tmux = %target.tmux_session_name,
+                        epoch = target.lease_epoch,
+                        "lazily adopting orphaned SSH+tmux session on attach"
+                    );
+                    let adopt_cfg = oxidite_ssh::SshConfig {
+                        host: target.ssh_host.clone(),
+                        port: target.ssh_port,
+                        user: target.ssh_user.clone(),
+                        auth: oxidite_proto::AuthSpec::Interactive,
+                        multiplexer: oxidite_proto::Multiplexer::Tmux,
+                        keepalive_interval_secs: 15,
+                        keepalive_max_misses: 3,
+                    };
+                    let adopt_size = oxidite_proto::TermSize::default();
+                    let known_hosts = state.known_hosts.clone();
+                    let ptx = ssh_prompt_tx.clone();
+                    let dtx = ssh_done_tx.clone();
+                    let pg = pg_pool.clone();
+                    let node_id = state.node_id.clone();
+                    let epoch = target.lease_epoch;
+                    pending_ssh_sid = Some(session);
+                    pending_ssh_meta = Some((
+                        session,
+                        target.ssh_host,
+                        target.ssh_port,
+                        target.ssh_user,
+                        true,
+                    ));
+                    ssh_hostkey_reply = None;
+                    ssh_auth_reply = None;
+                    tokio::spawn(async move {
+                        let res = oxidite_ssh::SshBackend::connect(
+                            session,
+                            adopt_cfg,
+                            adopt_size,
+                            known_hosts,
+                            ptx,
+                        )
+                        .await;
+                        if res.is_ok() {
+                            let _ = cluster_adoption::finalize_adoption(
+                                &pg,
+                                &session.to_string(),
+                                &node_id,
+                                epoch,
+                            )
+                            .await;
+                        } else {
+                            let _ = cluster_adoption::mark_session_exited_fenced(
+                                &pg,
+                                &session.to_string(),
+                                &node_id,
+                                epoch,
+                            )
+                            .await;
+                        }
+                        if let Err(tokio::sync::mpsc::error::SendError((_, _, Ok(mut backend)))) =
+                            dtx.send((session, adopt_size, res)).await
+                        {
+                            let _ = oxidite_session::Backend::kill(&mut backend).await;
+                        }
+                    });
                 } else {
                     let _ = server_tx
                         .send(ServerMsg::Error {

@@ -66,12 +66,13 @@ development only; gateway ports are published on loopback because the demo enabl
 
 ## Known limits
 
-- Peers are a static list; there is no dynamic node registry.
-- A session whose owner crashes is not adopted automatically: its lease expires and `/ready` reports it as an
-  orphan, but attaching to it fails until adoption is implemented.
-- Per-user session ownership for non-admin accounts (`UserStore`) is local to each gateway, so only
-  admin/device principals can attach to a session through a non-owner gateway.
-- `GET /api/sessions` lists only the sessions on the gateway you ask.
-- Every bridged attach also counts as one WebSocket upgrade on the owner. Without an `X-Forwarded-For` header
-  all direct connections share one bucket (default 120 upgrades per minute, `rate_limit_per_minute`), so a
-  gateway that routes many attaches to one owner uses up that owner's budget.
+- Peers are a static list (`OXIDITE_PEERS`); there is no dynamic peer discovery for outbound routing, though
+  `GET /api/nodes` reports live node heartbeats from `cluster_nodes`.
+- Orphaned SSH + `tmux` sessions are adopted lazily when a client sends `Attach` (using CAS `lease_epoch`
+  fencing in Postgres); non-adoptable local PTY sessions from a crashed gateway are reaped automatically once
+  their lease expires.
+- Per-user session ownership for non-admin accounts (`UserStore`) is local to each gateway for active bridged
+  attaches, so only admin/device principals can attach through a non-owner gateway (cluster-wide
+  `GET /api/sessions` filters by `owner_user_id` from Postgres).
+- Every bridged attach counts as one WebSocket upgrade on the owner gateway (keyed by peer IP; `X-Forwarded-For`
+  is honored only from loopback proxies).

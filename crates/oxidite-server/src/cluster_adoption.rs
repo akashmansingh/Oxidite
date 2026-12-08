@@ -214,6 +214,33 @@ pub async fn heartbeat_node(
     Ok(())
 }
 
+/// Refreshes `lease_expires_at` for all locally alive sessions owned by `node_id` so live
+/// sessions never falsely appear `Orphaned` in Postgres after `DEFAULT_SESSION_LEASE_SECS`.
+pub async fn renew_node_sessions(
+    pool: &PgPool,
+    node_id: &str,
+    live_session_ids: &[String],
+) -> Result<u64, sqlx::Error> {
+    if live_session_ids.is_empty() {
+        return Ok(0);
+    }
+    let res = sqlx::query(
+        r#"
+        UPDATE sessions
+        SET lease_expires_at = NOW() + ($3 * INTERVAL '1 second')
+        WHERE owner_node_id = $1
+          AND adoption_state = 'active'
+          AND id = ANY($2)
+        "#,
+    )
+    .bind(node_id)
+    .bind(live_session_ids)
+    .bind(DEFAULT_SESSION_LEASE_SECS)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
 /// Renews a session lease ONLY if `(id, owner_node_id, lease_epoch)` still matches.
 /// Returns `Ok(false)` if this gateway was fenced out by a newer owner.
 pub async fn renew_session_lease_fenced(
