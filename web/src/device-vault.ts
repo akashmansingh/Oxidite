@@ -11,12 +11,14 @@ export interface EnrolledDeviceRecord {
   salt: Uint8Array;
   iv: Uint8Array;
   ciphertext: Uint8Array;
+  iterations?: number;
 }
 
 const DB_NAME = 'oxidite_vault';
 const STORE_NAME = 'devices';
 const KEY_CURRENT_DEVICE = 'current_device';
-const PBKDF2_ITERATIONS = 100_000;
+const LEGACY_PBKDF2_ITERATIONS = 100_000;
+const PBKDF2_ITERATIONS = 310_000;
 
 export class DeviceVault {
   /**
@@ -96,7 +98,11 @@ export class DeviceVault {
   /**
    * Derives an AES-GCM wrapping key using PBKDF2-SHA-256 with the user PIN and salt.
    */
-  private static async deriveKey(pin: string, salt: Uint8Array): Promise<CryptoKey> {
+  private static async deriveKey(
+    pin: string,
+    salt: Uint8Array,
+    iterations = PBKDF2_ITERATIONS
+  ): Promise<CryptoKey> {
     const enc = new TextEncoder();
     const pinKey = await crypto.subtle.importKey(
       'raw',
@@ -110,7 +116,7 @@ export class DeviceVault {
       {
         name: 'PBKDF2',
         salt: salt as any,
-        iterations: PBKDF2_ITERATIONS,
+        iterations,
         hash: 'SHA-256',
       },
       pinKey,
@@ -143,7 +149,7 @@ export class DeviceVault {
     const iv = new Uint8Array(12);
     crypto.getRandomValues(iv);
 
-    const key = await this.deriveKey(pin, salt);
+    const key = await this.deriveKey(pin, salt, PBKDF2_ITERATIONS);
     const enc = new TextEncoder();
     const ciphertextBuffer = await crypto.subtle.encrypt(
       { name: 'AES-GCM', iv: iv as any },
@@ -157,6 +163,7 @@ export class DeviceVault {
       salt,
       iv,
       ciphertext: new Uint8Array(ciphertextBuffer),
+      iterations: PBKDF2_ITERATIONS,
     };
 
     const db = await this.getDb();
@@ -191,7 +198,7 @@ export class DeviceVault {
     });
 
     try {
-      const key = await this.deriveKey(pin, record.salt);
+      const key = await this.deriveKey(pin, record.salt, record.iterations ?? LEGACY_PBKDF2_ITERATIONS);
       const decryptedBuffer = await crypto.subtle.decrypt(
         { name: 'AES-GCM', iv: record.iv as any },
         key,
