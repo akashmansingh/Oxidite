@@ -126,7 +126,7 @@ impl SessionActor {
         let (client_tx, _) = broadcast::channel(512);
         let actor = Self {
             id,
-            terminal: Terminal::new(size.cols.into(), size.rows.into()),
+            terminal: Terminal::with_scrollback(size.cols.into(), size.rows.into(), 256),
             parser: oxidite_vt::parser::Parser::new(),
             replay: ReplayBuffer::new(8 * 1024 * 1024), // 8 MiB default
             state: SessionState::Starting,
@@ -195,6 +195,14 @@ impl SessionActor {
         self.stalled_since = None;
     }
 
+    /// Fast non-blocking CWD sync from parsed OSC 7 / 9;9 sequences (safe on hot output path).
+    fn sync_osc_cwd(&mut self) {
+        if self.terminal.cwd.is_some() && self.terminal.cwd != self.last_osc_cwd {
+            self.last_osc_cwd = self.terminal.cwd.clone();
+            self.active_cwd = self.terminal.cwd.clone();
+        }
+    }
+
     /// Synchronizes live working directory from either the OS child process or OSC sequences.
     fn sync_cwd(&mut self) -> Option<std::path::PathBuf> {
         let os_cwd = self.backend.current_cwd();
@@ -202,11 +210,7 @@ impl SessionActor {
             self.last_os_cwd = os_cwd.clone();
             self.active_cwd = os_cwd;
         }
-        let osc_cwd = self.terminal.cwd.clone();
-        if osc_cwd.is_some() && osc_cwd != self.last_osc_cwd {
-            self.last_osc_cwd = osc_cwd.clone();
-            self.active_cwd = osc_cwd;
-        }
+        self.sync_osc_cwd();
         self.active_cwd.clone()
     }
 
@@ -500,19 +504,41 @@ impl SessionActor {
                         break;
                     };
                     match event {
-                        BackendEvent::Output(bytes) => {
-                            self.last_activity_at = Instant::now();
-                            // If ConPTY queries cursor position report (ESC [ 6 n),
-                            // reply immediately so PowerShell does not block on startup!
-                            if bytes.windows(4).any(|w| w == b"\x1b[6n") {
-                                let _ = self.backend.write(b"\x1b[1;1R").await;
+                        BackendEvent::Output(mut bytes) => {
+                            const MAX_COALESCE_BYTES: usize = 32 * 1024;
+                            let mut trailing_event: Option<BackendEvent> = None;
+
+                            // Coalesce immediately-queued burst chunks (up to 32 KiB) so high-throughput
+                            // commands produce far fewer WS/broadcast frames without adding latency to
+                            // interactive keystroke echoes.
+                            while bytes.len() < MAX_COALESCE_BYTES {
+                                match backend_events.try_recv() {
+                                    Ok(BackendEvent::Output(more)) => {
+                                        bytes.extend_from_slice(&more);
+                                    }
+                                    Ok(other) => {
+                                        trailing_event = Some(other);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
                             }
 
+                            self.last_activity_at = Instant::now();
                             let start_offset = self.replay.head_offset();
                             self.replay.append(&bytes);
                             // Feed persistent VT parser so escape sequences split across reads stay intact.
                             self.parser.advance(&mut self.terminal, &bytes);
-                            self.sync_cwd();
+                            self.sync_osc_cwd();
+
+                            // If ConPTY/shell queries cursor position report (ESC [ 6 n),
+                            // reply immediately with the real cursor position.
+                            if bytes.windows(4).any(|w| w == b"\x1b[6n") {
+                                let row = self.terminal.grid.cursor.row + 1;
+                                let col = self.terminal.grid.cursor.col + 1;
+                                let cpr = format!("\x1b[{row};{col}R");
+                                let _ = self.backend.write(cpr.as_bytes()).await;
+                            }
 
                             if self.active_writer.is_some() {
                                 self.writer_unacked_bytes += bytes.len();
@@ -532,6 +558,24 @@ impl SessionActor {
                                 offset: start_offset,
                                 bytes,
                             });
+
+                            if let Some(ev) = trailing_event {
+                                match ev {
+                                    BackendEvent::State(state) => {
+                                        self.state = state.clone();
+                                        let _ = self.client_tx.send(ServerMsg::State {
+                                            session: self.id,
+                                            state,
+                                        });
+                                    }
+                                    BackendEvent::Exited(code) => {
+                                        self.state = SessionState::Exited { code };
+                                        let _ = self.client_tx.send(ServerMsg::Exit { code });
+                                        break;
+                                    }
+                                    BackendEvent::Output(_) => {}
+                                }
+                            }
                         }
                         BackendEvent::State(state) => {
                             self.state = state.clone();

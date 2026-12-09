@@ -135,12 +135,21 @@ impl Default for Terminal {
 }
 
 impl Terminal {
-    /// Creates a new terminal with the given column and row dimensions.
+    /// Creates a new terminal with the given column and row dimensions and default scrollback.
     #[must_use]
     pub fn new(cols: usize, rows: usize) -> Self {
+        Self::with_scrollback(cols, rows, crate::grid::DEFAULT_MAX_SCROLLBACK)
+    }
+
+    /// Creates a new terminal with an explicit scrollback line cap (useful for low-RAM server actors).
+    #[must_use]
+    pub fn with_scrollback(cols: usize, rows: usize, max_scrollback: usize) -> Self {
+        let grid = Grid::with_scrollback(cols, rows, max_scrollback);
+        let actual_rows = grid.rows;
+        let actual_cols = grid.cols;
         Self {
-            grid: Grid::new(cols, rows),
-            alternate_grid: Grid::with_scrollback(cols, rows, 0),
+            grid,
+            alternate_grid: Grid::with_scrollback(actual_cols, actual_rows, 0),
             modes: Modes::default(),
             title: String::new(),
             fg: Color::Default,
@@ -148,7 +157,7 @@ impl Terminal {
             attrs: Attrs::empty(),
             cwd: None,
             bell_count: 0,
-            dirty_rows: vec![true; rows],
+            dirty_rows: vec![true; actual_rows],
             cursor_blinking: true,
             command_state: CommandState::default(),
             command_markers: Vec::new(),

@@ -784,17 +784,32 @@ impl Grid {
         let region_height = bottom - top + 1;
         let count = count.min(region_height);
         for _ in 0..count {
-            let removed = self.visible_rows.remove(top);
-            if top == 0 && self.max_scrollback > 0 {
-                if self.scrollback.len() >= self.max_scrollback {
-                    self.scrollback.pop_front();
-                }
+            let mut removed = self.visible_rows.remove(top);
+            let blank = if top == 0 && self.max_scrollback > 0 {
+                let recycled = if self.scrollback.len() >= self.max_scrollback {
+                    self.scrollback.pop_front()
+                } else {
+                    None
+                };
                 self.scrollback.push_back(removed);
                 if self.display_offset > 0 {
                     self.display_offset = (self.display_offset + 1).min(self.scrollback.len());
                 }
-            }
-            self.visible_rows.insert(bottom, Row::new(self.cols));
+                match recycled {
+                    Some(mut row) => {
+                        row.resize(self.cols);
+                        row.reset();
+                        row
+                    }
+                    None => Row::new(self.cols),
+                }
+            } else {
+                // Recycle the removed row's backing Vec<Cell> directly (zero heap allocation).
+                removed.resize(self.cols);
+                removed.reset();
+                removed
+            };
+            self.visible_rows.insert(bottom, blank);
         }
     }
 
@@ -809,8 +824,10 @@ impl Grid {
         let region_height = bottom - top + 1;
         let count = count.min(region_height);
         for _ in 0..count {
-            self.visible_rows.remove(bottom);
-            self.visible_rows.insert(top, Row::new(self.cols));
+            let mut recycled = self.visible_rows.remove(bottom);
+            recycled.resize(self.cols);
+            recycled.reset();
+            self.visible_rows.insert(top, recycled);
         }
     }
 
@@ -825,8 +842,10 @@ impl Grid {
         let cur = self.cursor.row;
         let count = count.min(bottom - cur + 1);
         for _ in 0..count {
-            self.visible_rows.remove(bottom);
-            self.visible_rows.insert(cur, Row::new(self.cols));
+            let mut recycled = self.visible_rows.remove(bottom);
+            recycled.resize(self.cols);
+            recycled.reset();
+            self.visible_rows.insert(cur, recycled);
         }
     }
 
@@ -841,8 +860,10 @@ impl Grid {
         let cur = self.cursor.row;
         let count = count.min(bottom - cur + 1);
         for _ in 0..count {
-            self.visible_rows.remove(cur);
-            self.visible_rows.insert(bottom, Row::new(self.cols));
+            let mut recycled = self.visible_rows.remove(cur);
+            recycled.resize(self.cols);
+            recycled.reset();
+            self.visible_rows.insert(bottom, recycled);
         }
     }
 

@@ -1,11 +1,11 @@
-//! Local PTY backend implementation.
+//! Local PTY backend implementation with non-blocking Tokio worker offloading.
 
 use super::{Backend, BackendEvent, Result, SessionError};
 use async_trait::async_trait;
 use oxidite_proto::TermSize;
 use oxidite_pty::{PtySize, PtyWriter, spawn_in_directory};
-use std::sync::Arc;
-use tokio::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 
 pub struct LocalPtyBackend {
     writer: Arc<Mutex<PtyWriter>>,
@@ -65,23 +65,38 @@ impl LocalPtyBackend {
 #[async_trait]
 impl Backend for LocalPtyBackend {
     async fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        let mut writer = self.writer.lock().await;
-        writer
-            .write(bytes)
-            .map_err(|e| SessionError::Backend(e.to_string()))?;
-        Ok(())
+        let writer = self.writer.clone();
+        let data = bytes.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = writer
+                .lock()
+                .map_err(|_| SessionError::Backend("PTY writer lock poisoned".into()))?;
+            guard
+                .write(&data)
+                .map_err(|e| SessionError::Backend(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| SessionError::Backend(e.to_string()))?
     }
 
     async fn resize(&mut self, size: TermSize) -> Result<()> {
-        let mut writer = self.writer.lock().await;
-        writer
-            .resize(PtySize {
-                rows: size.rows,
-                cols: size.cols,
-                px_w: 0,
-                px_h: 0,
-            })
-            .map_err(|e| SessionError::Backend(e.to_string()))
+        let writer = self.writer.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = writer
+                .lock()
+                .map_err(|_| SessionError::Backend("PTY writer lock poisoned".into()))?;
+            guard
+                .resize(PtySize {
+                    rows: size.rows,
+                    cols: size.cols,
+                    px_w: 0,
+                    px_h: 0,
+                })
+                .map_err(|e| SessionError::Backend(e.to_string()))
+        })
+        .await
+        .map_err(|e| SessionError::Backend(e.to_string()))?
     }
 
     fn events(&mut self) -> mpsc::Receiver<BackendEvent> {
@@ -91,10 +106,17 @@ impl Backend for LocalPtyBackend {
     }
 
     async fn kill(&mut self) -> Result<()> {
-        let mut writer = self.writer.lock().await;
-        writer
-            .kill()
-            .map_err(|e| SessionError::Backend(e.to_string()))
+        let writer = self.writer.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = writer
+                .lock()
+                .map_err(|_| SessionError::Backend("PTY writer lock poisoned".into()))?;
+            guard
+                .kill()
+                .map_err(|e| SessionError::Backend(e.to_string()))
+        })
+        .await
+        .map_err(|e| SessionError::Backend(e.to_string()))?
     }
 
     fn current_cwd(&self) -> Option<std::path::PathBuf> {
