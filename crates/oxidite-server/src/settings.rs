@@ -11,11 +11,17 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserSettings {
     pub theme: String,
+    pub sync_with_os: bool,
+    pub dim_inactive_panes: bool,
+    pub font_family: String,
+    pub font_weight: String,
     pub font_size: u16,
+    pub line_height: f32,
+    pub show_ligatures: bool,
     pub cursor_style: String,
     pub cursor_blink: bool,
     pub gpu_rendering: bool,
@@ -37,7 +43,13 @@ impl Default for UserSettings {
     fn default() -> Self {
         Self {
             theme: "onyx".to_string(),
+            sync_with_os: false,
+            dim_inactive_panes: false,
+            font_family: "JetBrains Mono".to_string(),
+            font_weight: "normal".to_string(),
             font_size: 14,
+            line_height: 1.2,
+            show_ligatures: false,
             cursor_style: "block".to_string(),
             cursor_blink: true,
             gpu_rendering: true,
@@ -66,6 +78,19 @@ impl UserSettings {
             self.theme = "onyx".to_string();
         }
         self.font_size = self.font_size.clamp(10, 28);
+        if !matches!(
+            self.font_family.as_str(),
+            "JetBrains Mono" | "Cascadia Code" | "Fira Code" | "Hack" | "monospace"
+        ) {
+            self.font_family = "JetBrains Mono".to_string();
+        }
+        if !matches!(self.font_weight.as_str(), "normal" | "500" | "bold") {
+            self.font_weight = "normal".to_string();
+        }
+        if !self.line_height.is_finite() {
+            self.line_height = 1.2;
+        }
+        self.line_height = self.line_height.clamp(1.0, 2.0);
         if !matches!(self.cursor_style.as_str(), "block" | "underline" | "bar") {
             self.cursor_style = "block".to_string();
         }
