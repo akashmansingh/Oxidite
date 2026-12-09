@@ -502,3 +502,75 @@ fn test_rate_limiter_evicts_instead_of_global_lockout_and_constant_time_token() 
         );
     }
 }
+
+#[tokio::test]
+async fn test_pentest_revoke_share_requires_auth_and_clamps_extreme_ttl() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = "pentest-admin-secret".to_string();
+    let shares = oxidite_server::share::ShareStore::new();
+    let sid = uuid::Uuid::new_v4();
+    let share = shares.create_share_for_owner(
+        sid,
+        "admin",
+        AttachMode::Viewer,
+        Duration::from_secs(u64::MAX), // Must clamp instead of panicking Instant::now() + ttl
+    );
+
+    let state = AppState {
+        manager: SessionManager::new(),
+        token: token.clone(),
+        static_dir: "web/dist".into(),
+        known_hosts: oxidite_ssh::KnownHostsStore::new(),
+        security: SecurityConfig::default(),
+        auth: UserStore::new(),
+        shares: shares.clone(),
+        rate_limiter: RateLimiter::new(),
+        metrics: oxidite_server::metrics::MetricsCollector::new(),
+        node_id: "node-pentest".into(),
+        directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
+        devices: oxidite_server::devices::DeviceStore::default(),
+        device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
+    };
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            create_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    async fn http_delete(addr: std::net::SocketAddr, path: &str, auth: Option<&str>) -> u16 {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let hdr = auth
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let req =
+            format!("DELETE {path} HTTP/1.1\r\nHost: {addr}\r\n{hdr}Connection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        raw.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0)
+    }
+
+    let path = format!("/api/shares/{}", share.token);
+    // Unauthenticated caller must get 401 and token must remain valid
+    assert_eq!(http_delete(addr, &path, None).await, 401);
+    assert!(shares.validate_share(&share.token).is_some());
+
+    // Authenticated owner/admin succeeds with 204 and revokes token
+    assert_eq!(http_delete(addr, &path, Some(&token)).await, 204);
+    assert!(shares.validate_share(&share.token).is_none());
+
+    // OidcValidator stub must fail closed
+    let oidc = oxidite_server::auth::OidcValidator::new("https://issuer".into(), "cid".into());
+    assert!(oidc.validate_jwt("oidc_1234567890").is_err());
+}

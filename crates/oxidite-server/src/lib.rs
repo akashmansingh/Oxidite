@@ -407,10 +407,14 @@ async fn create_share_handler(
         Some("writer") | Some("Writer") => AttachMode::Writer,
         _ => AttachMode::Viewer,
     };
-    let ttl_secs = payload.ttl_secs.unwrap_or(3600);
-    let share = state
-        .shares
-        .create_share(sid, mode, Duration::from_secs(ttl_secs));
+    let ttl_secs = payload
+        .ttl_secs
+        .unwrap_or(3600)
+        .clamp(share::MIN_SHARE_TTL_SECS, share::MAX_SHARE_TTL_SECS);
+    let share =
+        state
+            .shares
+            .create_share_for_owner(sid, &user_id, mode, Duration::from_secs(ttl_secs));
 
     Ok(Json(CreateShareResponse {
         token: share.token,
@@ -424,9 +428,21 @@ async fn create_share_handler(
 
 async fn revoke_share_handler(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
     Path(token): Path<String>,
 ) -> StatusCode {
-    if state.shares.revoke_share(&token) {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "share");
+    if !state
+        .rate_limiter
+        .check_limit(&rl_key, 30, Duration::from_secs(60))
+    {
+        return StatusCode::TOO_MANY_REQUESTS;
+    }
+    let Ok(user_id) = authorize_session_rest(&state, &headers).await else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    if state.shares.revoke_share_for_user(&token, &user_id) {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
@@ -531,7 +547,7 @@ async fn issue_device_grant_handler(
         return Err(StatusCode::UNAUTHORIZED);
     };
 
-    let ttl_secs = payload.ttl_secs.unwrap_or(300);
+    let ttl_secs = payload.ttl_secs.unwrap_or(300).clamp(10, 3600);
     match state
         .devices
         .issue_enrollment_grant(&user_id, Duration::from_secs(ttl_secs))
@@ -1012,7 +1028,10 @@ async fn list_sessions(
                         } else {
                             SessionState::Running
                         },
-                        label: Some(format!("session-{}", &cr.id[..cr.id.len().min(8)])),
+                        label: Some(format!(
+                            "session-{}",
+                            cr.id.chars().take(8).collect::<String>()
+                        )),
                         workspace: Some(cr.owner_node_id.clone()),
                         cwd: cr.cwd,
                         cwd_id: None,
@@ -1031,6 +1050,13 @@ async fn list_sessions(
     }
 
     Ok(Json(list))
+}
+
+pub(crate) async fn authorize_rest_bearer(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, StatusCode> {
+    authorize_session_rest(state, headers).await
 }
 
 async fn authorize_session_rest(
@@ -1230,7 +1256,10 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                     } else if token.starts_with("share_") {
                         if let Some((sid, mode)) = state.shares.validate_share(&token) {
                             (
-                                format!("viewer_{}", &token[6..14]),
+                                format!(
+                                    "viewer_{}",
+                                    token.chars().skip(6).take(8).collect::<String>()
+                                ),
                                 Some((sid, mode)),
                                 None,
                                 false,
@@ -1575,6 +1604,10 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
 
         match client_msg {
             ClientMsg::Create { backend, size } => {
+                let size = oxidite_proto::TermSize {
+                    cols: size.cols.clamp(1, 500),
+                    rows: size.rows.clamp(1, 200),
+                };
                 if shared_access.is_some() {
                     let _ = server_tx
                         .send(ServerMsg::Error {
@@ -2174,6 +2207,10 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                 }
             }
             ClientMsg::Resize(size) => {
+                let size = oxidite_proto::TermSize {
+                    cols: size.cols.clamp(1, 500),
+                    rows: size.rows.clamp(1, 200),
+                };
                 if let Some(tx) = &current_tx {
                     let _ = tx.send(ActorCmd::Resize { size }).await;
                 }
@@ -2224,6 +2261,28 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                         let _ = tx.send(ActorCmd::Kill).await;
                     }
                     state.manager.remove(sid);
+                    state.manager.remove_cwd(sid);
+                    if let Ok(Some(owner)) = state.directory.lookup(sid).await
+                        && owner.node == state.node_id
+                    {
+                        let _ = state
+                            .directory
+                            .release(oxidite_directory::Lease {
+                                session: sid,
+                                node: state.node_id.clone(),
+                                fencing_token: owner.fencing_token,
+                                expires_at: std::time::Instant::now(),
+                            })
+                            .await;
+                    }
+                    if let Some(pg_pool) = state.devices.pg_pool() {
+                        let _ = cluster_adoption::mark_session_exited(
+                            pg_pool,
+                            &sid.to_string(),
+                            &state.node_id,
+                        )
+                        .await;
+                    }
                     current_tx = None;
                 }
                 if let Some(tx) = &current_tx {

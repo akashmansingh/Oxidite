@@ -184,6 +184,26 @@ pub(crate) async fn resolve_session_cwd(
     Ok(Some(dir))
 }
 
+fn is_safe_git_branch_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 255
+        || name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with('.')
+        || name.ends_with(".lock")
+        || name.contains("..")
+        || name.contains("//")
+        || name.contains("@{")
+        || name == "@"
+    {
+        return false;
+    }
+    !name.chars().any(|c| {
+        c.is_control() || c.is_whitespace() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    })
+}
+
 fn validate_relative_repo_path(raw: &str) -> Result<PathBuf, StatusCode> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -692,11 +712,11 @@ pub async fn git_checkout_handler(
     };
 
     let branch = payload.branch.trim().to_string();
-    if branch.is_empty() || branch.starts_with('-') {
+    if !is_safe_git_branch_name(&branch) {
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let output = run_git_output(repo_root, vec!["checkout".into(), branch]).await?;
+    let output = run_git_output(repo_root, vec!["checkout".into(), branch, "--".into()]).await?;
     if output.status.success() {
         Ok(StatusCode::OK)
     } else {
