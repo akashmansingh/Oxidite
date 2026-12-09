@@ -2143,10 +2143,65 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                                 prev.abort();
                             }
                             let stx = server_tx.clone();
+                            let lag_sid = session;
+                            let lag_handle = handle.tx.clone();
+                            let lag_cid = client_id;
+                            let lag_mode = actual_mode;
                             session_forward_task = Some(tokio::spawn(async move {
-                                while let Ok(smsg) = attach_res.rx.recv().await {
-                                    if stx.send(smsg).await.is_err() {
-                                        break;
+                                loop {
+                                    match attach_res.rx.recv().await {
+                                        Ok(smsg) => {
+                                            if stx.send(smsg).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(
+                                            skipped,
+                                        )) => {
+                                            tracing::warn!(
+                                                session = %lag_sid,
+                                                skipped,
+                                                "client broadcast receiver lagged; sending resync snapshot"
+                                            );
+                                            // Re-attach with last_offset=None to pull a fresh ANSI repaint snapshot
+                                            // instead of silently stopping the output stream forever.
+                                            let (r_tx, r_rx) = oneshot::channel();
+                                            if lag_handle
+                                                .send(ActorCmd::Attach {
+                                                    mode: lag_mode,
+                                                    last_offset: None,
+                                                    client_id: Some(lag_cid),
+                                                    resp: r_tx,
+                                                })
+                                                .await
+                                                .is_ok()
+                                                && let Ok(resync) = r_rx.await
+                                                && let Some(snap) = resync.snapshot
+                                            {
+                                                attach_res.rx = resync.rx;
+                                                if stx
+                                                    .send(ServerMsg::Snapshot {
+                                                        offset: resync.current_offset,
+                                                        bytes: snap,
+                                                    })
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    break;
+                                                }
+                                            } else {
+                                                let _ = stx
+                                                    .send(ServerMsg::Error {
+                                                        code: ErrorCode::BufferExceeded,
+                                                        message: "Output stream lagged; reconnect to resync".into(),
+                                                    })
+                                                    .await;
+                                                break;
+                                            }
+                                        }
+                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                            break;
+                                        }
                                     }
                                 }
                             }));
