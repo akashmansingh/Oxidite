@@ -222,9 +222,10 @@ describe("Connection", () => {
     ws2.triggerOpen();
     ws2.triggerServerMsg({ Welcome: { server_version: "0.1.0" } });
     expect((conn as any).attempt).toBe(0); // reset on Welcome
-    // Only Hello was sent on ws2; Create is not resent before Created arrives.
-    expect(ws2.sent.length).toBe(1);
+    // Hello and pending Create are sent on ws2 when reconnecting before Created arrives.
+    expect(ws2.sent.length).toBe(2);
     expect(decode(ws2.sent[0]!)).toHaveProperty("Hello");
+    expect(decode(ws2.sent[1]!)).toHaveProperty("Create");
     conn.detach();
   });
 });

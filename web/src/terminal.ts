@@ -362,12 +362,22 @@ export interface TerminalOpts {
   wordSeparator?: string;
 }
 
+/** Detects mobile or constrained-RAM/CPU devices to keep terminal RAM and GPU usage lean. */
+export function isLowEndOrMobileDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  const cores = navigator.hardwareConcurrency;
+  const coarse = typeof matchMedia === "function" && matchMedia("(max-width: 900px), (pointer: coarse)").matches;
+  return coarse || (typeof mem === "number" && mem <= 4) || (typeof cores === "number" && cores <= 4);
+}
+
 export function makeTerminal(
   host: HTMLElement,
   themeName: ThemeName = "onyx",
   opts: TerminalOpts = {},
 ): { term: Terminal; fit: FitAddon } {
   const selected = THEMES[themeName]?.term ?? THEMES.onyx.term;
+  const constrained = isLowEndOrMobileDevice();
   const fontFamily = opts.fontFamily
     ? `"${opts.fontFamily}", "Sometype Mono", ui-monospace, monospace`
     : '"Sometype Mono", ui-monospace, monospace';
@@ -379,22 +389,27 @@ export function makeTerminal(
     cursorStyle: opts.cursorStyle ?? "block",
     cursorBlink: opts.cursorBlink ?? true,
     wordSeparator: opts.wordSeparator,
-    scrollback: 5000,
+    // Keep mobile / low-RAM devices lean (1,500 lines vs 5,000 on desktop).
+    scrollback: constrained ? 1500 : 5000,
     theme: selected,
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(host);
-  if (opts.gpuRendering !== false) {
+  // Avoid mobile WebGL context exhaustion & 20-40 MB VRAM glyph atlases per tab on phones/low-end devices.
+  const enableWebgl = opts.gpuRendering !== false && !constrained;
+  if (enableWebgl) {
     try {
       const gl = new WebglAddon();
-      gl.onContextLoss(() => gl.dispose());
+      gl.onContextLoss(() => {
+        try { gl.dispose(); } catch { /* already disposed */ }
+      });
       term.loadAddon(gl);
       // xterm throws from a pending frame when a terminal is disposed before its WebGL renderer.
       const dispose = term.dispose.bind(term);
       term.dispose = () => { try { gl.dispose(); } catch { /* already gone */ } dispose(); };
     } catch {
-      /* falls back to default canvas renderer */
+      /* falls back to default renderer */
     }
   }
   fit.fit();

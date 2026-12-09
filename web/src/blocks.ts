@@ -31,7 +31,15 @@ export interface CommandBlockView {
   reset(): void;
 }
 
-const MAX_BLOCKS = 200;
+function isCompactMemoryDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  const coarse = typeof matchMedia === "function" && matchMedia("(max-width: 900px), (pointer: coarse)").matches;
+  return coarse || (typeof mem === "number" && mem <= 4);
+}
+
+const MAX_BLOCKS = isCompactMemoryDevice() ? 60 : 140;
+const MAX_LINES_PER_BLOCK = isCompactMemoryDevice() ? 350 : 800;
 
 const ANSI_16 = [
   "#1b1e2b",
@@ -202,8 +210,14 @@ export function filterBlockLines(lines: RenderedLine[], sentCmd: string | null):
   return kept;
 }
 
-function renderLinesInto(container: HTMLElement, lines: RenderedLine[]): void {
+function renderLinesInto(container: HTMLElement, lines: RenderedLine[], omittedCount = 0): void {
   const frag = document.createDocumentFragment();
+  if (omittedCount > 0) {
+    const note = document.createElement("div");
+    note.className = "blk-line blk-stat";
+    note.textContent = `… ${omittedCount} earlier lines omitted to save memory (press Ctrl+Shift+L for full raw scrollback)`;
+    frag.append(note);
+  }
   for (const line of lines) {
     const row = document.createElement("div");
     row.className = "blk-line";
@@ -294,11 +308,16 @@ export function createCommandBlocks(): CommandBlockView {
     el: root,
     startCommand(cmd, ctx, term) {
       const cleanCmd = cmd.trim().toLowerCase();
-      if (cleanCmd === "clear" || cleanCmd === "cls" || cleanCmd === "clear-host") {
-        // Freeze previous active block before clearing or keep clean history; Warp resets on `clear`
-        if (active) active.frozen = true;
-      } else if (active) {
+      if (active) {
         active.frozen = true;
+        // Release potentially large signature string once block is immutable.
+        active.lastSig = "";
+      }
+      if (cleanCmd === "clear" || cleanCmd === "cls" || cleanCmd === "clear-host") {
+        // Trim oldest history blocks on explicit clear to keep DOM footprint minimal.
+        while (entries.length > 10) {
+          entries.shift()?.root.remove();
+        }
       }
 
       empty.hidden = true;
@@ -380,14 +399,19 @@ export function createCommandBlocks(): CommandBlockView {
         active.startRow = 0;
       }
 
-      const raw = extractBufferLines(buf, active.startRow, endRow);
+      // Bound the xterm scan window so a 5,000-line scrollback buffer is never fully re-scanned on every frame.
+      const scanCap = MAX_LINES_PER_BLOCK + 80;
+      const effectiveStart = Math.max(active.startRow, endRow - scanCap);
+      const raw = extractBufferLines(buf, effectiveStart, endRow);
       const filtered = filterBlockLines(raw, active.cmd);
-      const sig = filtered.map((l) => l.plain).join("\n");
+      const omitted = Math.max(0, effectiveStart - active.startRow) + Math.max(0, filtered.length - MAX_LINES_PER_BLOCK);
+      const visible = filtered.length > MAX_LINES_PER_BLOCK ? filtered.slice(-MAX_LINES_PER_BLOCK) : filtered;
+      const sig = `${omitted}:${visible.length}:${visible.map((l) => l.plain).join("\n")}`;
       if (sig !== active.lastSig) {
         active.lastSig = sig;
-        if (filtered.length > 0) {
+        if (visible.length > 0 || omitted > 0) {
           active.outEl.hidden = false;
-          renderLinesInto(active.outEl, filtered);
+          renderLinesInto(active.outEl, visible, omitted);
         } else {
           active.outEl.hidden = true;
           active.outEl.replaceChildren();
@@ -404,7 +428,13 @@ export function createCommandBlocks(): CommandBlockView {
       active = null;
       preCommandStartRow = 0;
       empty.hidden = false;
-      root.replaceChildren(spacer, empty);
+      // Preserve any prepended project banner element when clearing command blocks.
+      const banner = root.querySelector(".proj-banner");
+      if (banner) {
+        root.replaceChildren(banner, spacer, empty);
+      } else {
+        root.replaceChildren(spacer, empty);
+      }
     },
   };
 }

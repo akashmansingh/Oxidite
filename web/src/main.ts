@@ -89,6 +89,10 @@ interface Tab {
   hasWriterControl: boolean;
   /** Server-assigned id of this tab's current connection; null until `Attached` (or on older servers). */
   myClientId: string | null;
+  /** Cleans up ResizeObserver and pending animation frames / timers on tab close. */
+  cleanup: () => void;
+  /** Forces a deferred blocks sync when returning to a visible blocks-mode tab. */
+  flushBlocksSync: () => void;
 }
 
 /** Git facts for the open session, shared by the changes panel and the input bar chips. */
@@ -150,10 +154,12 @@ let autoHid = false;
 const small = (): boolean => matchMedia("(max-width: 1100px)").matches;
 
 // Activity feed: real connection changes seen by this browser, newest first, capped at 20.
-const events: { at: Date; tab: Tab; text: string; b: string }[] = [];
+// Stores lightweight ids/labels instead of strong `Tab` references so closed terminals GC cleanly.
+const events: { at: Date; tabId: string | null; label: string; text: string; b: string }[] = [];
 function logEvent(tab: Tab, text: string): void {
-  if (events[0]?.tab === tab && events[0].text === text) return;
-  events.unshift({ at: new Date(), tab, text, b: tab.b });
+  const cap = tabCaption(tab, false).text;
+  if (events[0]?.tabId === tab.id && events[0]?.label === cap && events[0].text === text) return;
+  events.unshift({ at: new Date(), tabId: tab.id, label: cap, text, b: tab.b });
   events.length = Math.min(events.length, 20);
   renderActivity();
 }
@@ -169,9 +175,10 @@ function renderActivity(): void {
       const b = el("button", "ev"),
         when = e.at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       b.dataset.b = e.b;
-      b.append(el("i", "dot"), el("b", "", tabCaption(e.tab, false).text), el("span", "", `${e.text}, ${when}`));
+      b.append(el("i", "dot"), el("b", "", e.label), el("span", "", `${e.text}, ${when}`));
       b.onclick = () => {
-        if (tabs.includes(e.tab)) select(e.tab);
+        const live = e.tabId ? tabs.find((x) => x.id === e.tabId) : undefined;
+        if (live) select(live);
       };
       return b;
     }),
@@ -332,6 +339,7 @@ function select(t: Tab | null): void {
   } else if (t) {
     requestAnimationFrame(() => fitVisible());
   }
+  t?.flushBlocksSync();
   renderTabs();
   paint();
   void loadChanges();
@@ -341,6 +349,7 @@ function select(t: Tab | null): void {
 }
 
 function removeTabUi(t: Tab): void {
+  t.cleanup();
   t.banner.destroy();
   t.composer.destroy();
   t.term.dispose();
@@ -378,7 +387,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     blocks = createCommandBlocks(),
     banner = createProjectBanner({
       fetchJson: (url) => api(url),
-      version: "v0.1.0",
+      version: "v0.2.0",
       helpHint: "tab autocomplete · ctrl+shift+l raw terminal",
       commands: [
         {
@@ -473,10 +482,34 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     },
     { passive: false },
   );
-  // The input bar grows with its text, so the terminal above it refits whenever its own box changes.
-  new ResizeObserver(() => {
-    if (!pane.hidden) fit.fit();
-  }).observe(screen);
+  // Debounced ResizeObserver (prevents SIGWINCH storms on mobile keyboards / divider drags) with cleanup.
+  let fitTimer: number | undefined;
+  let blockSyncRaf = 0;
+  let blockSyncDirty = false;
+  const scheduleBlocksSync = (): void => {
+    if (pane.hidden || pane.dataset.mode === "raw") {
+      blockSyncDirty = true;
+      return;
+    }
+    if (blockSyncRaf) return;
+    blockSyncRaf = requestAnimationFrame(() => {
+      blockSyncRaf = 0;
+      blockSyncDirty = false;
+      if (!pane.hidden && pane.dataset.mode !== "raw") {
+        blocks.syncFromTerminal(term);
+      }
+    });
+  };
+  const resizeObserver = new ResizeObserver(() => {
+    if (pane.hidden) return;
+    window.clearTimeout(fitTimer);
+    const delayMs = matchMedia("(max-width: 900px), (pointer: coarse)").matches ? 100 : 40;
+    fitTimer = window.setTimeout(() => {
+      fitTimer = undefined;
+      if (!pane.hidden) fit.fit();
+    }, delayMs);
+  });
+  resizeObserver.observe(screen);
   const initialCwd =
     "spec" in t && "LocalPty" in t.spec && typeof t.spec.LocalPty.cwd === "string" && t.spec.LocalPty.cwd.trim()
       ? t.spec.LocalPty.cwd.trim()
@@ -510,6 +543,15 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     pair: null,
     blocks,
     banner,
+    cleanup: () => {
+      resizeObserver.disconnect();
+      window.clearTimeout(fitTimer);
+      if (blockSyncRaf) cancelAnimationFrame(blockSyncRaf);
+      blockSyncRaf = 0;
+    },
+    flushBlocksSync: () => {
+      if (blockSyncDirty) scheduleBlocksSync();
+    },
   } as unknown as Tab;
   const updateLiveCwd = (rawPath: string): void => {
     const cleaned = rawPath
@@ -538,7 +580,12 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
   term.parser.registerOscHandler(7, (data) => {
     const m = /^file:\/\/[^/]*(.*)$/i.exec(data.trim());
     if (m && m[1]) {
-      let decoded = decodeURIComponent(m[1]);
+      let decoded = m[1];
+      try {
+        decoded = decodeURIComponent(m[1]);
+      } catch {
+        // Malformed percent-encoding in OSC 7 path must never crash xterm parser
+      }
       if (/^\/[a-zA-Z]:/.test(decoded)) decoded = decoded.slice(1);
       updateLiveCwd(decoded);
       return true;
@@ -548,7 +595,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
   const h: Handlers = {
     output: (b, done) => {
       term.write(b, () => {
-        blocks.syncFromTerminal(term);
+        scheduleBlocksSync();
         done?.();
       });
       if (!raf)
@@ -718,6 +765,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       if (matchMedia("(max-width: 900px), (pointer: coarse)").matches) tab.composer.focusRaw();
       else term.focus();
     } else {
+      scheduleBlocksSync();
       tab.composer.focus();
     }
   });

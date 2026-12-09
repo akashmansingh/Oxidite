@@ -101,7 +101,13 @@ export class Connection {
     ws.binaryType = "arraybuffer";
     ws.onopen = () => ws.send(pack("Hello", { protocol_version: PROTOCOL_VERSION, token: this.token }));
     ws.onmessage = (e: MessageEvent<ArrayBuffer>) => this.on(parse(e.data));
-    ws.onclose = () => { clearInterval(this.pingT); if (!this.done) this.retry(); };
+    ws.onclose = () => {
+      clearInterval(this.pingT);
+      this.pingT = undefined;
+      // Reset pending create flag so a disconnect before `Created` retries cleanly on reconnect.
+      if (!this.id) this.creating = false;
+      if (!this.done) this.retry();
+    };
   }
 
   private retry(): void {
@@ -117,7 +123,7 @@ export class Connection {
   }
 
   private ackTo(n: number): void {
-    this.acked = n;
+    if (n > this.acked) this.acked = n;
     if (this.ackT) return;
     this.ackT = window.setTimeout(() => { this.ackT = undefined; this.tx(pack("Ack", { offset: this.acked })); }, 30);
   }
@@ -129,6 +135,7 @@ export class Connection {
     switch (m.t) {
       case "Welcome":
         this.attempt = 0; this.lastPong = Date.now(); this.pendingPingAt = null; this.h.link("ok"); this.h.error("");
+        clearInterval(this.pingT);
         this.pingT = window.setInterval(() => {
           const now = Date.now();
           if (this.pendingPingAt !== null && now - this.pendingPingAt > 20_000 && now - this.lastPong > 35_000) {
@@ -148,14 +155,17 @@ export class Connection {
       case "Attached": if ((m.start as Record<string, unknown>)["Snapshot"]) this.h.reset();
         this.h.attached?.(typeof m.client_id === "string" ? m.client_id : null);
         this.h.state("Running"); break;
-      case "Snapshot": { const b = bytesOf(m.bytes); this.offset = m.offset as number; this.h.output(b, () => this.ackTo(this.offset)); break; }
+      case "Snapshot": {
+        const b = bytesOf(m.bytes);
+        this.offset = m.offset as number;
+        this.acked = 0;
+        this.h.output(b, () => this.ackTo(this.offset));
+        break;
+      }
       case "Output": {
         const b = bytesOf(m.bytes), end = (m.offset as number) + b.length;
         this.offset = end;
         this.h.output(b, () => this.ackTo(end));
-        if (b.includes(0x1b) && new TextDecoder().decode(b).includes("\x1b[6n")) {
-          this.input(new TextEncoder().encode("\x1b[1;1R"));
-        }
         break;
       }
       case "State": this.h.state(m.state as SessionState); break;
