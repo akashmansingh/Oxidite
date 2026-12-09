@@ -2,7 +2,13 @@ import type { ThemeName } from "./terminal";
 
 export interface UserSettings {
   theme: ThemeName;
+  sync_with_os: boolean;
+  dim_inactive_panes: boolean;
+  font_family: string;
+  font_weight: "normal" | "500" | "bold";
   font_size: number;
+  line_height: number;
+  show_ligatures: boolean;
   cursor_style: "block" | "underline" | "bar";
   cursor_blink: boolean;
   gpu_rendering: boolean;
@@ -22,7 +28,13 @@ export interface UserSettings {
 
 export const DEFAULT_SETTINGS: UserSettings = {
   theme: "onyx",
+  sync_with_os: false,
+  dim_inactive_panes: false,
+  font_family: "JetBrains Mono",
+  font_weight: "normal",
   font_size: 14,
+  line_height: 1.2,
+  show_ligatures: false,
   cursor_style: "block",
   cursor_blink: true,
   gpu_rendering: true,

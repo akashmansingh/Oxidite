@@ -453,9 +453,13 @@ article.blk:first-of-type { border-top: 0; padding-top: 0; }
 @media (max-width: 720px) { .hint { display: none; } }
 
 .ico-img { display: block; object-fit: contain; pointer-events: none; }
-.ico-gear { filter: invert(0.88); opacity: .82; transition: opacity .15s, transform .2s; }
-[data-theme="patina"] .ico-gear { filter: none; opacity: .88; }
+.ico-gear, .ico-console { filter: invert(0.88); opacity: .82; transition: opacity .15s, transform .2s; }
+[data-theme="patina"] .ico-gear, [data-theme="patina"] .ico-console { filter: none; opacity: .88; }
 .settings-top-btn:hover .ico-gear { opacity: 1; transform: rotate(28deg); }
+
+/* Dim inactive split panes when enabled */
+[data-dim-inactive="true"] .pane:not(.active) { opacity: 0.62; transition: opacity .15s ease; }
+[data-dim-inactive="true"] .pane:not(.active):hover { opacity: 0.85; }
 
 [data-no-anim="1"] *, [data-no-anim="1"] ::before, [data-no-anim="1"] ::after { animation: none !important; transition: none !important; }
 #tabs { gap: var(--tab-gap, 6px); }

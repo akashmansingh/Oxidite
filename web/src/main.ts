@@ -1276,7 +1276,10 @@ function showTab(changes: boolean): void {
 function applySettings(next: UserSettings, persistRemote = true): void {
   userSettings = { ...DEFAULT_SETTINGS, ...next };
   saveLocalSettings(userSettings);
-  if (userSettings.theme in THEMES && userSettings.theme !== theme) {
+  if (userSettings.sync_with_os && window.matchMedia) {
+    const osTheme: ThemeName = window.matchMedia("(prefers-color-scheme: light)").matches ? "patina" : "onyx";
+    if (osTheme !== theme) setTheme(osTheme, false);
+  } else if (userSettings.theme in THEMES && userSettings.theme !== theme) {
     setTheme(userSettings.theme, false);
   }
   const tabsEl = $("#tabs");
@@ -1284,8 +1287,12 @@ function applySettings(next: UserSettings, persistRemote = true): void {
   tabsEl.style.setProperty("--tab-gap", `${userSettings.tab_spacing}px`);
   document.documentElement.dataset.noAnim = userSettings.pane_animations ? "0" : "1";
   document.documentElement.dataset.gridSnap = userSettings.snap_to_grid ? "1" : "0";
+  document.documentElement.dataset.dimInactive = userSettings.dim_inactive_panes ? "true" : "false";
   for (const t of tabs) {
+    t.term.options.fontFamily = `"${userSettings.font_family}", "JetBrains Mono", monospace`;
+    t.term.options.fontWeight = userSettings.font_weight;
     t.term.options.fontSize = userSettings.font_size;
+    t.term.options.lineHeight = userSettings.line_height;
     t.term.options.cursorStyle = userSettings.cursor_style;
     t.term.options.cursorBlink = userSettings.cursor_blink;
     t.term.options.wordSeparator = userSettings.word_delimiters;
@@ -1348,13 +1355,19 @@ const syncToggleLabels = (): void => {
 };
 const syncSettingsForm = (): void => {
   $<HTMLSelectElement>("#set-theme").value = userSettings.theme;
+  $<HTMLInputElement>("#set-sync-os").checked = userSettings.sync_with_os;
+  $<HTMLInputElement>("#set-dim-inactive").checked = userSettings.dim_inactive_panes;
   $<HTMLSelectElement>("#set-new-tab-pos").value = userSettings.new_tab_position;
   $<HTMLInputElement>("#set-always-tabs").checked = userSettings.always_show_tabs;
   $<HTMLInputElement>("#set-active-title").checked = userSettings.use_active_title;
   $<HTMLSelectElement>("#set-tab-width").value = userSettings.tab_width_mode;
   $<HTMLInputElement>("#set-tab-spacing").value = String(userSettings.tab_spacing);
   $<HTMLInputElement>("#set-pane-anim").checked = userSettings.pane_animations;
+  $<HTMLSelectElement>("#set-font-family").value = userSettings.font_family;
+  $<HTMLSelectElement>("#set-font-weight").value = userSettings.font_weight;
   $<HTMLInputElement>("#set-font-size").value = String(userSettings.font_size);
+  $<HTMLInputElement>("#set-line-height").value = String(userSettings.line_height);
+  $<HTMLInputElement>("#set-ligatures").checked = userSettings.show_ligatures;
   $<HTMLSelectElement>("#set-cursor-style").value = userSettings.cursor_style;
   $<HTMLInputElement>("#set-cursor-blink").checked = userSettings.cursor_blink;
   $<HTMLInputElement>("#set-gpu").checked = userSettings.gpu_rendering;
@@ -1386,13 +1399,19 @@ for (const tabBtn of document.querySelectorAll<HTMLButtonElement>(".set-tab")) {
 }
 const readSettingsForm = (): UserSettings => ({
   theme: $<HTMLSelectElement>("#set-theme").value as ThemeName,
+  sync_with_os: $<HTMLInputElement>("#set-sync-os").checked,
+  dim_inactive_panes: $<HTMLInputElement>("#set-dim-inactive").checked,
   new_tab_position: $<HTMLSelectElement>("#set-new-tab-pos").value as UserSettings["new_tab_position"],
   always_show_tabs: $<HTMLInputElement>("#set-always-tabs").checked,
   use_active_title: $<HTMLInputElement>("#set-active-title").checked,
   tab_width_mode: $<HTMLSelectElement>("#set-tab-width").value as UserSettings["tab_width_mode"],
   tab_spacing: Math.min(16, Math.max(2, Number($<HTMLInputElement>("#set-tab-spacing").value) || 6)),
   pane_animations: $<HTMLInputElement>("#set-pane-anim").checked,
+  font_family: $<HTMLSelectElement>("#set-font-family").value,
+  font_weight: $<HTMLSelectElement>("#set-font-weight").value as UserSettings["font_weight"],
   font_size: Math.min(28, Math.max(10, Number($<HTMLInputElement>("#set-font-size").value) || 14)),
+  line_height: Math.min(2.0, Math.max(1.0, Number($<HTMLInputElement>("#set-line-height").value) || 1.2)),
+  show_ligatures: $<HTMLInputElement>("#set-ligatures").checked,
   cursor_style: $<HTMLSelectElement>("#set-cursor-style").value as UserSettings["cursor_style"],
   cursor_blink: $<HTMLInputElement>("#set-cursor-blink").checked,
   gpu_rendering: $<HTMLInputElement>("#set-gpu").checked,
@@ -1405,13 +1424,19 @@ const readSettingsForm = (): UserSettings => ({
 });
 for (const sel of [
   "#set-theme",
+  "#set-sync-os",
+  "#set-dim-inactive",
   "#set-new-tab-pos",
   "#set-always-tabs",
   "#set-active-title",
   "#set-tab-width",
   "#set-tab-spacing",
   "#set-pane-anim",
+  "#set-font-family",
+  "#set-font-weight",
   "#set-font-size",
+  "#set-line-height",
+  "#set-ligatures",
   "#set-cursor-style",
   "#set-cursor-blink",
   "#set-gpu",

@@ -21,10 +21,11 @@
         <button id="rail-ws" class="ib" type="button" data-icon="sessions" title="Workspaces" aria-label="Workspaces" aria-pressed="true"></button>
         <button id="rail-files" class="ib" type="button" data-icon="folder" title="Files / Worktree" aria-label="Files and worktree" aria-pressed="false"></button>
         <button id="devs" class="ib" type="button" data-icon="devices" title="Machines &amp; paired devices" aria-label="Manage devices"></button>
-        <button id="console-btn" class="ib" type="button" data-icon="console" title="Admin Console" aria-label="Open Admin Console"></button>
+        <button id="console-btn" class="ib" type="button" title="Admin Console" aria-label="Open Admin Console"><img src="/icons/console.ico" alt="" class="ico-img ico-console" width="16" height="16"></button>
       </div>
       <div class="ph-acts">
         <button id="new" class="ib" type="button" title="New session" aria-label="New session"></button>
+        <button id="settings-btn" class="ib settings-top-btn" type="button" title="Settings (Ctrl+,)" aria-label="Settings"><img src="/icons/setting.ico" alt="" class="ico-img ico-gear" width="16" height="16"></button>
         <button id="side-close" class="ib small-only" type="button" data-icon="close" title="Hide sidebar" aria-label="Hide sidebar"></button>
       </div>
     </header>
@@ -54,8 +55,6 @@
         <button id="cg" class="ib" type="button" data-icon="sidebarRight" title="Toggle changes pane" aria-label="Toggle changes pane" aria-pressed="true"></button>
         <i class="rib-sep" aria-hidden="true"></i>
         <button id="fs" class="ib" type="button" data-icon="expand" title="Focus mode" aria-label="Toggle focus mode" aria-pressed="false"></button>
-        <i class="rib-sep" aria-hidden="true"></i>
-        <button id="settings-btn" class="ib settings-top-btn" type="button" title="Settings (Ctrl+,)" aria-label="Settings"><img src="/icons/setting.ico" alt="" class="ico-img ico-gear" width="16" height="16"></button>
       </div>
     </div>
     <div id="panes"><p class="empty"><b>Nothing attached</b><span class="empty-wide">Pick a session on the left, or press + to start one.</span><span class="empty-narrow">Tap Sessions in the top-left to pick or start one.</span></p></div>
@@ -268,6 +267,30 @@
 
           <div class="set-card">
             <div class="set-meta">
+              <label class="set-label" for="set-sync-os">Sync with OS</label>
+              <span class="set-desc">Automatically switch between light and dark themes when your system does.</span>
+            </div>
+            <label class="set-toggle">
+              <span class="set-toggle-text" data-for="set-sync-os">Off</span>
+              <input id="set-sync-os" type="checkbox">
+              <span class="set-switch" aria-hidden="true"></span>
+            </label>
+          </div>
+
+          <div class="set-card">
+            <div class="set-meta">
+              <label class="set-label" for="set-dim-inactive">Dim inactive panes</label>
+              <span class="set-desc">Dim inactive split panes so the active pane stands out.</span>
+            </div>
+            <label class="set-toggle">
+              <span class="set-toggle-text" data-for="set-dim-inactive">Off</span>
+              <input id="set-dim-inactive" type="checkbox">
+              <span class="set-switch" aria-hidden="true"></span>
+            </label>
+          </div>
+
+          <div class="set-card">
+            <div class="set-meta">
               <label class="set-label" for="set-new-tab-pos">Position of newly created tabs</label>
               <span class="set-desc">Specifies where new tabs appear in the tab row.</span>
             </div>
@@ -340,10 +363,56 @@
 
           <div class="set-card">
             <div class="set-meta">
+              <label class="set-label" for="set-font-family">Terminal font</label>
+              <span class="set-desc">Monospace font family used in terminal panes.</span>
+            </div>
+            <select id="set-font-family" class="set-select">
+              <option value="JetBrains Mono">JetBrains Mono</option>
+              <option value="Cascadia Code">Cascadia Code</option>
+              <option value="Fira Code">Fira Code</option>
+              <option value="Hack">Hack</option>
+              <option value="monospace">System Monospace</option>
+            </select>
+          </div>
+
+          <div class="set-card">
+            <div class="set-meta">
+              <label class="set-label" for="set-font-weight">Font weight</label>
+              <span class="set-desc">Weight of rendered terminal characters.</span>
+            </div>
+            <select id="set-font-weight" class="set-select">
+              <option value="normal">Normal</option>
+              <option value="500">Medium</option>
+              <option value="bold">Bold</option>
+            </select>
+          </div>
+
+          <div class="set-card">
+            <div class="set-meta">
               <label class="set-label" for="set-font-size">Font size</label>
               <span class="set-desc">Monospace terminal font size in pixels (10–28).</span>
             </div>
             <input id="set-font-size" class="set-num" type="number" min="10" max="28" value="14">
+          </div>
+
+          <div class="set-card">
+            <div class="set-meta">
+              <label class="set-label" for="set-line-height">Line height</label>
+              <span class="set-desc">Line height multiplier for terminal rows (1.0–2.0).</span>
+            </div>
+            <input id="set-line-height" class="set-num" type="number" min="1.0" max="2.0" step="0.1" value="1.2">
+          </div>
+
+          <div class="set-card">
+            <div class="set-meta">
+              <label class="set-label" for="set-ligatures">Show ligatures in terminal</label>
+              <span class="set-desc">Enable programming font ligatures when supported by the font.</span>
+            </div>
+            <label class="set-toggle">
+              <span class="set-toggle-text" data-for="set-ligatures">Off</span>
+              <input id="set-ligatures" type="checkbox">
+              <span class="set-switch" aria-hidden="true"></span>
+            </label>
           </div>
 
           <div class="set-card">
