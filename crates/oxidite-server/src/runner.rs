@@ -31,10 +31,22 @@ impl RunningGateway {
         }
     }
 
-    /// Waits until an OS shutdown signal arrives, then shuts down cleanly.
-    pub async fn wait_for_signal_and_shutdown(self) {
-        shutdown_signal().await;
-        self.shutdown().await;
+    /// Waits until either an OS shutdown signal arrives or `/api/admin/shutdown` stops the gateway task.
+    pub async fn wait_for_signal_and_shutdown(mut self) {
+        let mut task = self.task.take();
+        tokio::select! {
+            _ = shutdown_signal() => {
+                self.task = task;
+                self.shutdown().await;
+            }
+            _ = async {
+                if let Some(ref mut t) = task {
+                    let _ = t.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
     }
 }
 

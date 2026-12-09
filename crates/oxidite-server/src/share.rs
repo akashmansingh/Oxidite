@@ -6,10 +6,15 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub const MIN_SHARE_TTL_SECS: u64 = 10;
+pub const MAX_SHARE_TTL_SECS: u64 = 86_400;
+const MAX_STORED_SHARES: usize = 4096;
+
 #[derive(Debug, Clone)]
 pub struct ShareToken {
     pub token: String,
     pub session_id: SessionId,
+    pub owner_user_id: String,
     pub mode: AttachMode,
     pub expires_at: Instant,
     pub revoked: bool,
@@ -25,23 +30,52 @@ impl ShareStore {
         Self::default()
     }
 
-    /// Creates a new scoped share token.
+    /// Creates a new scoped share token owned by `"admin"` (backwards-compatible helper).
     pub fn create_share(
         &self,
         session_id: SessionId,
         mode: AttachMode,
         ttl: Duration,
     ) -> ShareToken {
+        self.create_share_for_owner(session_id, "admin", mode, ttl)
+    }
+
+    /// Creates a new scoped share token attributed to `owner_user_id`, with bounded TTL & pruning.
+    pub fn create_share_for_owner(
+        &self,
+        session_id: SessionId,
+        owner_user_id: &str,
+        mode: AttachMode,
+        ttl: Duration,
+    ) -> ShareToken {
+        let clamped_secs = ttl.as_secs().clamp(MIN_SHARE_TTL_SECS, MAX_SHARE_TTL_SECS);
+        let safe_ttl = Duration::from_secs(clamped_secs);
+        let now = Instant::now();
+        let expires_at = now
+            .checked_add(safe_ttl)
+            .unwrap_or_else(|| now + Duration::from_secs(3600));
         let token = format!("share_{}", Uuid::new_v4());
         let share = ShareToken {
             token: token.clone(),
             session_id,
+            owner_user_id: owner_user_id.to_string(),
             mode,
-            expires_at: Instant::now() + ttl,
+            expires_at,
             revoked: false,
         };
 
-        self.shares.write().unwrap().insert(token, share.clone());
+        let mut shares = self.shares.write().unwrap();
+        shares.retain(|_, s| !s.revoked && s.expires_at > now);
+        if shares.len() >= MAX_STORED_SHARES {
+            if let Some(oldest_key) = shares
+                .iter()
+                .min_by_key(|(_, s)| s.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                shares.remove(&oldest_key);
+            }
+        }
+        shares.insert(token, share.clone());
         share
     }
 
@@ -56,10 +90,18 @@ impl ShareStore {
         None
     }
 
-    /// Revokes a share token immediately.
+    /// Revokes a share token unconditionally (admin/internal helper).
     pub fn revoke_share(&self, token: &str) -> bool {
+        self.revoke_share_for_user(token, "admin")
+    }
+
+    /// Revokes a share token only if `user_id` is `"admin"` or owns the share token.
+    pub fn revoke_share_for_user(&self, token: &str, user_id: &str) -> bool {
         let mut shares = self.shares.write().unwrap();
         if let Some(share) = shares.get_mut(token) {
+            if user_id != "admin" && share.owner_user_id != user_id {
+                return false;
+            }
             share.revoked = true;
             true
         } else {

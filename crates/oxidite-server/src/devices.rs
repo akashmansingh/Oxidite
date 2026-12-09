@@ -326,24 +326,28 @@ impl DeviceStore {
         }
     }
 
-    /// Issues a short-lived, single-use enrollment grant for a user.
+    /// Issues a short-lived, single-use enrollment grant for a user (clamped to 10s..=3600s).
     pub async fn issue_enrollment_grant(
         &self,
         user_id: &str,
         ttl: Duration,
     ) -> Result<String, DeviceAuthError> {
+        let ttl = Duration::from_secs(ttl.as_secs().clamp(10, 3600));
         let grant_token = format!("eg_{}_{}", Uuid::new_v4(), Uuid::new_v4());
 
         match &self.backend {
             Backend::Sqlite(_) => {
                 let now = Instant::now();
+                let exp = now
+                    .checked_add(ttl)
+                    .unwrap_or_else(|| now + Duration::from_secs(300));
                 let mut grants = self.grants.lock().unwrap();
-                grants.retain(|_, g| g.expires_at.is_none_or(|exp| exp > now));
+                grants.retain(|_, g| g.expires_at.is_none_or(|e| e > now));
                 grants.insert(
                     grant_token.clone(),
                     EnrollmentGrant {
                         user_id: user_id.to_string(),
-                        expires_at: Some(now + ttl),
+                        expires_at: Some(exp),
                     },
                 );
             }

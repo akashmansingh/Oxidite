@@ -199,12 +199,10 @@ impl OidcValidator {
         Self { issuer, client_id }
     }
 
-    pub fn validate_jwt(&self, token: &str) -> Result<String, String> {
-        if token.starts_with("oidc_") && token.len() > 10 {
-            Ok(format!("oidc_user_{}", &token[5..10]))
-        } else {
-            Err("Invalid OIDC bearer token".into())
-        }
+    /// Fails closed until cryptographic JWKS signature, `iss`, `aud`, and `exp` verification
+    /// is configured; never accepts unverified prefix-matched tokens.
+    pub fn validate_jwt(&self, _token: &str) -> Result<String, String> {
+        Err("OIDC JWT signature verification is not configured".into())
     }
 }
 
