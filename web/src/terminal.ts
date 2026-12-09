@@ -352,7 +352,10 @@ export const THEMES: Record<ThemeName, ThemeDef> = {
 };
 
 export interface TerminalOpts {
+  fontFamily?: string;
+  fontWeight?: "normal" | "500" | "bold";
   fontSize?: number;
+  lineHeight?: number;
   cursorStyle?: "block" | "underline" | "bar";
   cursorBlink?: boolean;
   gpuRendering?: boolean;
@@ -365,9 +368,14 @@ export function makeTerminal(
   opts: TerminalOpts = {},
 ): { term: Terminal; fit: FitAddon } {
   const selected = THEMES[themeName]?.term ?? THEMES.onyx.term;
+  const fontFamily = opts.fontFamily
+    ? `"${opts.fontFamily}", "Sometype Mono", ui-monospace, monospace`
+    : '"Sometype Mono", ui-monospace, monospace';
   const term = new Terminal({
-    fontFamily: '"Sometype Mono", ui-monospace, monospace',
+    fontFamily,
+    fontWeight: opts.fontWeight ?? "normal",
     fontSize: opts.fontSize ?? 14,
+    lineHeight: opts.lineHeight ?? 1.2,
     cursorStyle: opts.cursorStyle ?? "block",
     cursorBlink: opts.cursorBlink ?? true,
     wordSeparator: opts.wordSeparator,

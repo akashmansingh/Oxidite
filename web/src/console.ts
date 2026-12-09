@@ -367,9 +367,10 @@ async function refreshGatewayData(): Promise<void> {
 }
 
 async function openRemoteInBrowser(sessionId: string | null): Promise<void> {
-  const token = state.authToken;
+  // Never pass raw bearer/master tokens in browser URLs or Windows ShellExecute command lines.
+  // Opening the clean gateway URL lets the browser unlock immediately with its Local Vault PIN.
   const baseUrl = resolvePreferredCopyUrl(state);
-  const targetUrl = buildBrowserLaunchUrl(baseUrl, sessionId, token);
+  const targetUrl = buildBrowserLaunchUrl(baseUrl, sessionId, null);
 
   if (hasTauriIpc()) {
     try {
@@ -1623,11 +1624,7 @@ async function bootstrap(): Promise<void> {
     }
   } else if (window.location.origin && !window.location.origin.includes("tauri.localhost")) {
     state.gatewayUrl = sanitizeGatewayUrl(window.location.origin);
-    try {
-      state.authToken = window.sessionStorage.getItem("oxidite.console_token");
-    } catch {
-      state.authToken = null;
-    }
+    state.authToken = null;
   }
 
   await Promise.all([refreshGatewayData(), refreshStartupTaskState(), runDiagnostics()]);

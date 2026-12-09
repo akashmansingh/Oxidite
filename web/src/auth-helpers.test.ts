@@ -5,7 +5,10 @@ import {
   classifyGatewayStatus,
   computeRefreshDelayMs,
   defaultDeviceLabel,
+  detectDeviceName,
   hasSettingsHash,
+  parseModelFromUserAgent,
+  sanitizeDeviceLabel,
   parsePairGrantFromHash,
   parseSessionFromHash,
 } from "./auth-helpers";
@@ -57,5 +60,33 @@ describe("auth-helpers", () => {
     expect(parseSessionFromHash("#session=abc-123")).toBe("abc-123");
     expect(hasSettingsHash("#settings")).toBe(true);
     expect(hasSettingsHash("#session=abc-123")).toBe(false);
+  });
+
+  test("detects real phone models and laptop hostname automatically", async () => {
+    expect(
+      await detectDeviceName({
+        savedLabel: null,
+        userAgent: "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36",
+        userAgentData: {
+          mobile: true,
+          getHighEntropyValues: async () => ({ model: "Redmi 14 5G", platform: "Android" }),
+        },
+        fetchHostHint: async () => "LAPTOP-ALT05MS",
+      }),
+    ).toBe("Redmi 14 5G");
+
+    expect(
+      await detectDeviceName({
+        savedLabel: null,
+        userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        userAgentData: { mobile: false },
+        fetchHostHint: async () => "LAPTOP-ALT05MS",
+      }),
+    ).toBe("LAPTOP-ALT05MS");
+
+    expect(parseModelFromUserAgent("Mozilla/5.0 (Linux; Android 14; Redmi 14 5G Build/UKQ1)")).toBe("Redmi 14 5G");
+    expect(parseModelFromUserAgent("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36")).toBeNull();
+    expect(parseModelFromUserAgent("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)")).toBe("iPhone");
+    expect(sanitizeDeviceLabel("  My\x00Laptop\n  ")).toBe("MyLaptop");
   });
 });

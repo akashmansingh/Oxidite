@@ -144,7 +144,7 @@ describe('DeviceVault', () => {
 
     await expect(
       DeviceVault.enroll('55555555-5555-5555-5555-555555555555', 'od1.test.secret', 'NoIDB', '123456')
-    ).rejects.toThrow(/IndexedDB is not available/i);
+    ).rejects.toThrow(/IndexedDB or Web Crypto is not available/i);
 
     expect((globalThis as any).localStorage.store.size).toBe(0);
     expect((globalThis as any).sessionStorage.store.size).toBe(0);
@@ -162,5 +162,51 @@ describe('DeviceVault', () => {
     expect(await DeviceVault.hasEnrolledDevice()).toBe(false);
     expect(await DeviceVault.getEnrolledInfo()).toBeNull();
     await expect(DeviceVault.unlock(pin)).rejects.toThrow();
+  });
+
+  test('tampering with deviceId breaks AES-GCM AAD verification', async () => {
+    const deviceId = '77777777-7777-7777-7777-777777777777';
+    const secretToken = 'od1.77777777-7777-7777-7777-777777777777.0123456789abcdef0123456789abcdef';
+    const pin = '654321';
+
+    await DeviceVault.enroll(deviceId, secretToken, 'Phone', pin);
+    const mockFactory = (globalThis as any).indexedDB as MockIDBFactory;
+    const record: EnrolledDeviceRecord = mockFactory.db.records.get('current_device');
+    record.deviceId = '88888888-8888-8888-8888-888888888888';
+
+    await expect(DeviceVault.unlock(pin)).rejects.toThrow(/Incorrect PIN/i);
+  });
+
+  test('enforces progressive lockout and wipes vault after 10 wrong PINs', async () => {
+    const deviceId = '99999999-9999-9999-9999-999999999999';
+    const secretToken = 'od1.99999999-9999-9999-9999-999999999999.0123456789abcdef0123456789abcdef';
+    await DeviceVault.enroll(deviceId, secretToken, 'Redmi 14 5G', '112233');
+
+    const mockFactory = (globalThis as any).indexedDB as MockIDBFactory;
+    for (let i = 1; i <= 9; i++) {
+      // Clear cooldown timestamp between test iterations so we can reach attempt 10 deterministically
+      const rec = mockFactory.db.records.get('current_device');
+      if (rec) rec.lockedUntilMs = 0;
+      await expect(DeviceVault.unlock('000000')).rejects.toThrow(/Incorrect PIN/i);
+    }
+
+    const recBeforeWipe = mockFactory.db.records.get('current_device');
+    expect(recBeforeWipe.failedAttempts).toBe(9);
+    expect(recBeforeWipe.lockedUntilMs).toBeGreaterThan(Date.now());
+
+    // 10th failure after cooldown expires wipes the local vault automatically
+    recBeforeWipe.lockedUntilMs = 0;
+    await expect(DeviceVault.unlock('000000')).rejects.toThrow(/wiped for security/i);
+    expect(await DeviceVault.hasEnrolledDevice()).toBe(false);
+  });
+
+  test('updateLabel updates cached non-secret device name without touching ciphertext', async () => {
+    const deviceId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+    const secretToken = 'od1.aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.0123456789abcdef0123456789abcdef';
+    await DeviceVault.enroll(deviceId, secretToken, 'Old Name', '123456');
+    await DeviceVault.updateLabel('LAPTOP-ALT05MS');
+    const info = await DeviceVault.getEnrolledInfo();
+    expect(info?.label).toBe('LAPTOP-ALT05MS');
+    expect(await DeviceVault.unlock('123456')).toBe(secretToken);
   });
 });

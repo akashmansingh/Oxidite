@@ -27,9 +27,12 @@ import {
   classifyGatewayStatus,
   computeRefreshDelayMs,
   defaultDeviceLabel,
+  detectDeviceName,
   hasSettingsHash,
   parsePairGrantFromHash,
   parseSessionFromHash,
+  rememberDeviceLabel,
+  sanitizeDeviceLabel,
 } from "./auth-helpers";
 
 // Gateway endpoints this UI expects:
@@ -442,7 +445,10 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
   pane.append(stage);
   $("#panes").append(pane);
   const { term, fit } = makeTerminal(screen, theme, {
+    fontFamily: userSettings.font_family,
+    fontWeight: userSettings.font_weight,
     fontSize: userSettings.font_size,
+    lineHeight: userSettings.line_height,
     cursorStyle: userSettings.cursor_style,
     cursorBlink: userSettings.cursor_blink,
     gpuRendering: userSettings.gpu_rendering,
@@ -1276,11 +1282,11 @@ function showTab(changes: boolean): void {
 function applySettings(next: UserSettings, persistRemote = true): void {
   userSettings = { ...DEFAULT_SETTINGS, ...next };
   saveLocalSettings(userSettings);
-  if (userSettings.sync_with_os && window.matchMedia) {
+  if (userSettings.sync_with_os && typeof window.matchMedia === "function") {
     const osTheme: ThemeName = window.matchMedia("(prefers-color-scheme: light)").matches ? "patina" : "onyx";
-    if (osTheme !== theme) setTheme(osTheme, false);
+    if (osTheme !== theme) setTheme(osTheme, false, true);
   } else if (userSettings.theme in THEMES && userSettings.theme !== theme) {
-    setTheme(userSettings.theme, false);
+    setTheme(userSettings.theme, false, false);
   }
   const tabsEl = $("#tabs");
   tabsEl.dataset.tabWidth = userSettings.tab_width_mode;
@@ -1288,8 +1294,9 @@ function applySettings(next: UserSettings, persistRemote = true): void {
   document.documentElement.dataset.noAnim = userSettings.pane_animations ? "0" : "1";
   document.documentElement.dataset.gridSnap = userSettings.snap_to_grid ? "1" : "0";
   document.documentElement.dataset.dimInactive = userSettings.dim_inactive_panes ? "true" : "false";
+  document.documentElement.dataset.ligatures = userSettings.show_ligatures ? "1" : "0";
   for (const t of tabs) {
-    t.term.options.fontFamily = `"${userSettings.font_family}", "JetBrains Mono", monospace`;
+    t.term.options.fontFamily = `"${userSettings.font_family}", "Sometype Mono", ui-monospace, monospace`;
     t.term.options.fontWeight = userSettings.font_weight;
     t.term.options.fontSize = userSettings.font_size;
     t.term.options.lineHeight = userSettings.line_height;
@@ -1304,23 +1311,32 @@ function applySettings(next: UserSettings, persistRemote = true): void {
   }
 }
 
-function setTheme(n: ThemeName, persist = true): void {
+function setTheme(n: ThemeName, persist = true, preserveUserTheme = false): void {
   theme = n;
   document.documentElement.dataset.theme = n;
-  localStorage.setItem("oxidite.theme", n);
-  if (userSettings.theme !== n) {
-    userSettings.theme = n;
-    saveLocalSettings(userSettings);
-    if (persist && token) {
-      void api<UserSettings>("/api/settings", userSettings, "PUT").catch(() => {});
+  if (!preserveUserTheme) {
+    localStorage.setItem("oxidite.theme", n);
+    if (userSettings.theme !== n) {
+      userSettings.theme = n;
+      saveLocalSettings(userSettings);
+      if (persist && token) {
+        void api<UserSettings>("/api/settings", userSettings, "PUT").catch(() => {});
+      }
     }
+    const selectEl = document.querySelector<HTMLSelectElement>("#set-theme");
+    if (selectEl) selectEl.value = n;
   }
-  const selectEl = document.querySelector<HTMLSelectElement>("#set-theme");
-  if (selectEl) selectEl.value = n;
   for (const t of tabs) t.term.options.theme = THEMES[n].term;
   for (const b of document.querySelectorAll<HTMLButtonElement>(".sw-card")) {
     b.setAttribute("aria-pressed", String(b.dataset.t === n));
   }
+}
+
+if (typeof window.matchMedia === "function") {
+  window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", (ev) => {
+    if (!userSettings.sync_with_os) return;
+    setTheme(ev.matches ? "patina" : "onyx", false, true);
+  });
 }
 
 // Render theme swatches inside Settings -> Appearance (footer #themes removed)
@@ -2062,11 +2078,28 @@ const vaultDlg = $<HTMLDialogElement>("#vault-unlock-dlg");
 const vaultForm = $<HTMLFormElement>("#vault-unlock-dlg form");
 const vaultErr = $("#vault-err");
 const devicesDlg = $<HTMLDialogElement>("#devicesdlg");
+const ephemeralCheck = $<HTMLInputElement>("#tok-ephemeral");
+const tokPinWrap = $("#tok-pin-wrap");
+const tokPinInput = $<HTMLInputElement>("#tok-pin");
 
-function applyAuthenticatedToken(newToken: string): void {
+let activeDeviceId: string | null = null;
+
+function syncPinRequirement(): void {
+  const ephemeral = ephemeralCheck.checked || !DeviceVault.isAvailable() || !window.isSecureContext;
+  tokPinWrap.hidden = ephemeral;
+  tokPinInput.required = !ephemeral;
+  if (ephemeral) tokPinInput.value = "";
+}
+ephemeralCheck.addEventListener("change", syncPinRequirement);
+
+function applyAuthenticatedToken(newToken: string, deviceIdHint: string | null = null): void {
   token = newToken;
-  if (sessionStorage.getItem(CONSOLE_TOKEN_KEY) !== null) {
-    sessionStorage.setItem(CONSOLE_TOKEN_KEY, newToken);
+  activeDeviceId = deviceIdHint ?? (newToken.startsWith("od1.") ? newToken.split(".")[1] ?? null : null);
+  // Invariant: NEVER write raw tokens to sessionStorage or localStorage.
+  try {
+    sessionStorage.removeItem(CONSOLE_TOKEN_KEY);
+  } catch {
+    // Ignore storage access errors
   }
   authPrompted = false;
   for (const t of tabs) {
@@ -2077,16 +2110,26 @@ function applyAuthenticatedToken(newToken: string): void {
   void loadChanges();
 }
 
-async function tryStoreInVault(deviceId: string | null, tokVal: string, label: string, pin: string): Promise<string | null> {
+async function tryStoreInVault(
+  deviceId: string | null,
+  tokVal: string,
+  label: string,
+  pin: string,
+): Promise<string | null> {
   if (!pin) return null;
   if (pin.length < 6) return "PIN must be at least 6 characters.";
-  if (!deviceId) return null;
+  if (!deviceId) return "Could not resolve a persistent device ID for local vault storage.";
   if (!DeviceVault.isAvailable() || !window.isSecureContext) {
-    $("#msg").textContent = "Browser vault requires HTTPS or localhost; token held in memory only for this tab.";
+    $("#msg").textContent = "Local vault requires HTTPS or localhost; token held in memory only for this tab.";
     return null;
   }
-  await DeviceVault.enroll(deviceId, tokVal, label, pin);
-  return null;
+  try {
+    await DeviceVault.enroll(deviceId, tokVal, label, pin);
+    rememberDeviceLabel(label);
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : "Failed to save encrypted token in local vault.";
+  }
 }
 
 function bindVisibilityToggle(btnSel: string, inputSel: string): void {
@@ -2114,18 +2157,25 @@ gateForm.onsubmit = async (e) => {
   e.preventDefault();
   gateErr.hidden = true;
   const raw = $<HTMLInputElement>("#tok").value.trim();
-  const label = $<HTMLInputElement>("#tok-label").value.trim() || defaultDeviceLabel();
-  const pin = $<HTMLInputElement>("#tok-pin").value;
+  const label = sanitizeDeviceLabel($<HTMLInputElement>("#tok-label").value) || defaultDeviceLabel();
+  const ephemeral = ephemeralCheck.checked || !DeviceVault.isAvailable() || !window.isSecureContext;
+  const pin = ephemeral ? "" : tokPinInput.value;
+
   if (!raw) {
-    gateErr.textContent = "Enter a token or pairing grant.";
+    gateErr.textContent = "Enter a gateway token or single-use pairing grant.";
     gateErr.hidden = false;
     return;
   }
-  if (pin && pin.length < 6) {
-    gateErr.textContent = "Local vault PIN must be at least 6 characters (or leave blank).";
+  if (!ephemeral && pin.length < 6) {
+    gateErr.textContent = "Choose a local vault PIN of at least 6 characters (or check 'Temporary tab only').";
     gateErr.hidden = false;
+    tokPinInput.focus();
     return;
   }
+
+  let enrolledToken: string | null = null;
+  let enrolledDeviceId: string | null = null;
+  let enrolledLabel = label;
 
   try {
     // 1. Try treating input directly as a single-use pairing grant (bootstrap or issued eg_...)
@@ -2141,64 +2191,72 @@ gateForm.onsubmit = async (e) => {
     }
     if (enrollRes.ok) {
       const enrolled = (await enrollRes.json()) as { device_id: string; token: string; label: string };
-      await tryStoreInVault(enrolled.device_id, enrolled.token, enrolled.label, pin);
-      $<HTMLInputElement>("#tok").value = "";
-      $<HTMLInputElement>("#tok-pin").value = "";
-      gate.close();
-      applyAuthenticatedToken(enrolled.token);
-      return;
-    }
+      enrolledToken = enrolled.token;
+      enrolledDeviceId = enrolled.device_id;
+      enrolledLabel = enrolled.label || label;
+    } else {
+      // 2. Otherwise verify raw as an existing bearer / od1 device / gateway token
+      const verifyRes = await fetch("/api/sessions", {
+        headers: { Authorization: `Bearer ${raw}` },
+      });
+      if (!verifyRes.ok) {
+        gateErr.textContent =
+          verifyRes.status === 401
+            ? "Token rejected. Check the startup token or generate a fresh pairing link from a paired device."
+            : `Gateway error (HTTP ${verifyRes.status}). Make sure oxidited is running on the same port as this UI / Vite proxy.`;
+        gateErr.hidden = false;
+        return;
+      }
 
-    // 2. Otherwise verify raw as an existing bearer / od1 device / gateway token
-    const verifyRes = await fetch("/api/sessions", {
-      headers: { Authorization: `Bearer ${raw}` },
-    });
-    if (!verifyRes.ok) {
-      gateErr.textContent =
-        verifyRes.status === 401
-          ? "Token rejected. Check the startup token or ask another paired device for a fresh pairing link."
-          : `Gateway error (HTTP ${verifyRes.status}). Make sure oxidited is running on the same port as this UI / Vite proxy.`;
-      gateErr.hidden = false;
-      return;
-    }
-
-    let finalToken = raw;
-    let finalDeviceId: string | null = raw.startsWith("od1.") ? raw.split(".")[1] ?? null : null;
-    if (!raw.startsWith("od1.")) {
-      // Automatically convert a bootstrap/gateway token into a unique persistent token for this device
-      try {
-        const grantRes = await fetch("/api/devices/grant", {
-          method: "POST",
-          headers: { Authorization: `Bearer ${raw}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ ttl_secs: 300 }),
-        });
-        if (grantRes.ok) {
-          const { grant } = (await grantRes.json()) as { grant: string };
-          const devRes = await fetch("/api/devices/enroll", {
+      enrolledToken = raw;
+      enrolledDeviceId = raw.startsWith("od1.") ? raw.split(".")[1] ?? null : null;
+      if (!raw.startsWith("od1.")) {
+        // Automatically convert a bootstrap/gateway token into a unique persistent od1. token for this device
+        try {
+          const grantRes = await fetch("/api/devices/grant", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ grant, label }),
+            headers: { Authorization: `Bearer ${raw}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ ttl_secs: 300 }),
           });
-          if (devRes.ok) {
-            const enrolled = (await devRes.json()) as { device_id: string; token: string };
-            finalToken = enrolled.token;
-            finalDeviceId = enrolled.device_id;
+          if (grantRes.ok) {
+            const { grant } = (await grantRes.json()) as { grant: string };
+            const devRes = await fetch("/api/devices/enroll", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ grant, label }),
+            });
+            if (devRes.ok) {
+              const enrolled = (await devRes.json()) as { device_id: string; token: string; label?: string };
+              enrolledToken = enrolled.token;
+              enrolledDeviceId = enrolled.device_id;
+              if (enrolled.label) enrolledLabel = enrolled.label;
+            }
           }
+        } catch {
+          // Fallback: keep raw verified token in memory
         }
-      } catch {
-        // Fallback: keep raw verified token in memory
       }
     }
-
-    await tryStoreInVault(finalDeviceId, finalToken, label, pin);
-    $<HTMLInputElement>("#tok").value = "";
-    $<HTMLInputElement>("#tok-pin").value = "";
-    gate.close();
-    applyAuthenticatedToken(finalToken);
   } catch {
     gateErr.textContent = "Cannot reach the gateway server. Is oxidited running?";
     gateErr.hidden = false;
+    return;
   }
+
+  if (!enrolledToken) return;
+
+  rememberDeviceLabel(enrolledLabel);
+  if (!ephemeral && pin) {
+    const vaultErrMsg = await tryStoreInVault(enrolledDeviceId, enrolledToken, enrolledLabel, pin);
+    if (vaultErrMsg) {
+      $("#msg").textContent = `Paired in memory, but local vault could not save: ${vaultErrMsg}`;
+    }
+  }
+
+  $<HTMLInputElement>("#tok").value = "";
+  tokPinInput.value = "";
+  gate.close();
+  applyAuthenticatedToken(enrolledToken, enrolledDeviceId);
 };
 
 gate.oncancel = () => {
@@ -2210,14 +2268,38 @@ vaultForm.onsubmit = async (e) => {
   e.preventDefault();
   vaultErr.hidden = true;
   const pinInput = $<HTMLInputElement>("#vault-pin");
+  const unlockBtn = $<HTMLButtonElement>("#vault-unlock-btn");
+  const enteredPin = pinInput.value;
+  pinInput.value = "";
+  unlockBtn.disabled = true;
+
   try {
-    const unlocked = await DeviceVault.unlock(pinInput.value);
-    pinInput.value = "";
+    const unlocked = await DeviceVault.unlock(enteredPin);
+    const info = await DeviceVault.getEnrolledInfo();
+
+    // Verify unlocked od1. token with gateway so revoked devices don't trap the user in a PIN loop
+    try {
+      const verifyRes = await fetch("/api/sessions", {
+        headers: { Authorization: `Bearer ${unlocked}` },
+      });
+      if (verifyRes.status === 401 || verifyRes.status === 403) {
+        vaultErr.textContent =
+          "This paired device was revoked or the gateway database was reset. Click 'Re-pair / switch device' to pair again.";
+        vaultErr.hidden = false;
+        return;
+      }
+    } catch {
+      // Gateway is temporarily offline; keep local vault intact and let offline reconnect handle it
+    }
+
     vaultDlg.close();
-    applyAuthenticatedToken(unlocked);
+    applyAuthenticatedToken(unlocked, info?.deviceId ?? null);
   } catch (err) {
     vaultErr.textContent = err instanceof Error ? err.message : "Could not unlock device vault.";
     vaultErr.hidden = false;
+    pinInput.focus();
+  } finally {
+    unlockBtn.disabled = false;
   }
 };
 
@@ -2239,21 +2321,52 @@ function openGate(errText = "", prefillGrant = ""): void {
   gateErr.textContent = errText;
   $<HTMLInputElement>("#tok").value = prefillGrant;
   const lblInput = $<HTMLInputElement>("#tok-label");
-  if (!lblInput.value) lblInput.value = defaultDeviceLabel();
+  ephemeralCheck.checked = !DeviceVault.isAvailable() || !window.isSecureContext;
+  syncPinRequirement();
+  if (!DeviceVault.isAvailable() || !window.isSecureContext) {
+    $("#tok-pin-note").textContent =
+      "Local encrypted vault requires HTTPS (Tailscale) or localhost. Token will be held in memory for this tab only.";
+  } else {
+    $("#tok-pin-note").textContent =
+      "Your PIN never leaves this browser or phone. It encrypts your unique device token locally with AES-256-GCM in IndexedDB.";
+  }
+
+  // Auto-detect real device name (laptop hostname on localhost, exact phone model on Android/iOS)
+  if (!lblInput.value) {
+    lblInput.value = defaultDeviceLabel();
+    void detectDeviceName().then((detected) => {
+      if (gate.open && (!lblInput.value || lblInput.value === defaultDeviceLabel())) {
+        lblInput.value = detected;
+      }
+    });
+  }
+
   if (!gate.open) gate.showModal();
-  $<HTMLInputElement>(prefillGrant ? "#tok-label" : "#tok").focus();
+  if (prefillGrant) {
+    (tokPinWrap.hidden ? lblInput : tokPinInput).focus();
+  } else {
+    $<HTMLInputElement>("#tok").focus();
+  }
 }
 
 async function promptUnlock(errText = "", forceGate = false): Promise<void> {
   if (authPrompted && !forceGate) return;
   authPrompted = true;
   if (!forceGate && DeviceVault.isAvailable() && window.isSecureContext && (await DeviceVault.hasEnrolledDevice())) {
-    const info = await DeviceVault.getEnrolledInfo();
+    const [info, lockout] = await Promise.all([
+      DeviceVault.getEnrolledInfo(),
+      DeviceVault.getLockoutStatus(),
+    ]);
     $("#vault-device-label").textContent = info
-      ? `Paired device: ${info.label} (${info.deviceId.slice(0, 8)})`
+      ? `Device: ${info.label} (${info.deviceId.slice(0, 8)}) — encrypted locally`
       : "Unlock your encrypted local device token.";
-    vaultErr.hidden = !errText;
-    vaultErr.textContent = errText;
+    const effectiveErr =
+      errText ||
+      (lockout.remainingMs > 0
+        ? `Too many incorrect PIN attempts. Try again in ${Math.ceil(lockout.remainingMs / 1000)}s.`
+        : "");
+    vaultErr.hidden = !effectiveErr;
+    vaultErr.textContent = effectiveErr;
     if (!vaultDlg.open) vaultDlg.showModal();
     $<HTMLInputElement>("#vault-pin").focus();
     return;
@@ -2288,23 +2401,57 @@ async function loadDevicesList(): Promise<void> {
       ...list.map((d) => {
         const row = el("div", "dev-row");
         const meta = el("div", "dev-meta");
+        const isCurrent = activeDeviceId === d.device_id;
         meta.append(
-          el("strong", "", `${d.label} (${d.device_id.slice(0, 8)})`),
+          el("strong", "", `${d.label}${isCurrent ? " (This device)" : ""} (${d.device_id.slice(0, 8)})`),
           el("span", "", d.revoked ? "Revoked" : `Active • ${d.user_id}`),
         );
-        const btn = el("button", "btn alt", d.revoked ? "Revoked" : "Revoke");
-        btn.type = "button";
-        btn.disabled = d.revoked;
-        btn.onclick = async () => {
+        const acts = el("div", "dev-acts");
+
+        if (!d.revoked) {
+          const renameBtn = el("button", "btn alt", "Rename");
+          renameBtn.type = "button";
+          renameBtn.onclick = async () => {
+            const proposed = window.prompt("Rename device:", d.label);
+            if (proposed === null) return;
+            const clean = sanitizeDeviceLabel(proposed);
+            if (!clean || clean === d.label) return;
+            try {
+              const updated = await api<{ device_id: string; label: string }>(
+                `/api/devices/${encodeURIComponent(d.device_id)}`,
+                { label: clean },
+                "PATCH",
+              );
+              if (isCurrent) {
+                rememberDeviceLabel(updated.label);
+                await DeviceVault.updateLabel(updated.label);
+              }
+              await loadDevicesList();
+            } catch {
+              devErr.textContent = "Could not rename device.";
+              devErr.hidden = false;
+            }
+          };
+          acts.append(renameBtn);
+        }
+
+        const revokeBtn = el("button", "btn alt", d.revoked ? "Revoked" : "Revoke");
+        revokeBtn.type = "button";
+        revokeBtn.disabled = d.revoked;
+        revokeBtn.onclick = async () => {
           try {
             await api(`/api/devices/${encodeURIComponent(d.device_id)}`, undefined, "DELETE");
+            if (isCurrent) {
+              await DeviceVault.forget();
+            }
             await loadDevicesList();
           } catch {
             devErr.textContent = "Could not revoke device.";
             devErr.hidden = false;
           }
         };
-        row.append(meta, btn);
+        acts.append(revokeBtn);
+        row.append(meta, acts);
         return row;
       }),
     );
@@ -2324,7 +2471,6 @@ $("#devs").onclick = () => {
 };
 
 $("#console-btn").onclick = () => {
-  if (token) sessionStorage.setItem(CONSOLE_TOKEN_KEY, token);
   location.assign("/console");
 };
 
@@ -2355,34 +2501,48 @@ $("#switch-tok-btn").onclick = () => {
 };
 
 async function initAuth(): Promise<void> {
-  const pairGrant = parsePairGrantFromHash(location.hash);
-  if (pairGrant) {
+  // Scrub any legacy plaintext console token from sessionStorage immediately
+  try {
+    sessionStorage.removeItem(CONSOLE_TOKEN_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
+
+  const rawHash = location.hash;
+  const pairGrant = parsePairGrantFromHash(rawHash);
+  const hashTok = new URLSearchParams(rawHash.startsWith("#") ? rawHash.slice(1) : rawHash).get("tok")?.trim() || null;
+
+  // Always scrub sensitive hash parameters from the URL bar/history BEFORE any async work
+  if (pairGrant || pendingSessionId || pendingSettingsOpen || hashTok) {
     history.replaceState(null, "", location.pathname + location.search);
-    openGate("Pairing link detected. Give this device a name and optional PIN.", pairGrant);
+  }
+
+  if (pairGrant) {
+    openGate("Pairing link detected. Confirm your device name and choose a local PIN.", pairGrant);
     return;
   }
-  const hashTok = new URLSearchParams(location.hash.startsWith("#") ? location.hash.slice(1) : location.hash).get("tok")?.trim();
+
+  // If this device already has a local encrypted PIN vault, always prefer fast PIN unlock
+  if (DeviceVault.isAvailable() && window.isSecureContext && (await DeviceVault.hasEnrolledDevice())) {
+    await promptUnlock();
+    return;
+  }
+
+  // Legacy #tok= launch (held strictly in memory, never written to sessionStorage)
   if (hashTok) {
-    sessionStorage.setItem(CONSOLE_TOKEN_KEY, hashTok);
-  }
-  if (pendingSessionId || pendingSettingsOpen || hashTok) {
-    history.replaceState(null, "", location.pathname + location.search);
-  }
-  const consoleTok = sessionStorage.getItem(CONSOLE_TOKEN_KEY);
-  if (consoleTok) {
     try {
       const verifyRes = await fetch("/api/sessions", {
-        headers: { Authorization: `Bearer ${consoleTok}` },
+        headers: { Authorization: `Bearer ${hashTok}` },
       });
       if (verifyRes.ok) {
-        applyAuthenticatedToken(consoleTok);
+        applyAuthenticatedToken(hashTok);
         return;
       }
     } catch {
-      // Fall through to standard unlock flow.
+      // Fall through to standard unlock/pair flow
     }
-    sessionStorage.removeItem(CONSOLE_TOKEN_KEY);
   }
+
   await promptUnlock();
 }
 

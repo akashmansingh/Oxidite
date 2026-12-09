@@ -25,7 +25,6 @@
       </div>
       <div class="ph-acts">
         <button id="new" class="ib" type="button" title="New session" aria-label="New session"></button>
-        <button id="settings-btn" class="ib settings-top-btn" type="button" title="Settings (Ctrl+,)" aria-label="Settings"><img src="/icons/setting.ico" alt="" class="ico-img ico-gear" width="16" height="16"></button>
         <button id="side-close" class="ib small-only" type="button" data-icon="close" title="Hide sidebar" aria-label="Hide sidebar"></button>
       </div>
     </header>
@@ -55,6 +54,8 @@
         <button id="cg" class="ib" type="button" data-icon="sidebarRight" title="Toggle changes pane" aria-label="Toggle changes pane" aria-pressed="true"></button>
         <i class="rib-sep" aria-hidden="true"></i>
         <button id="fs" class="ib" type="button" data-icon="expand" title="Focus mode" aria-label="Toggle focus mode" aria-pressed="false"></button>
+        <i class="rib-sep" aria-hidden="true"></i>
+        <button id="settings-btn" class="ib settings-top-btn" type="button" title="Settings (Ctrl+,)" aria-label="Settings"><img src="/icons/setting.ico" alt="" class="ico-img ico-gear" width="16" height="16"></button>
       </div>
     </div>
     <div id="panes"><p class="empty"><b>Nothing attached</b><span class="empty-wide">Pick a session on the left, or press + to start one.</span><span class="empty-narrow">Tap Sessions in the top-left to pick or start one.</span></p></div>
@@ -133,39 +134,40 @@
 
 <dialog id="gate">
   <form method="dialog">
-    <h2 id="gate-title">Pair or unlock gateway</h2>
-    <p id="gate-help">Paste the startup gateway token printed by <code>oxidited</code>, a single-use pairing grant (<code>eg_…</code>), or a paired device token (<code>od1.…</code>).</p>
-    <label for="tok">Access token or pairing grant</label>
+    <h2 id="gate-title">Pair this device once</h2>
+    <p id="gate-help">Paste the startup gateway token printed by <code>oxidited</code> or a single-use pairing link grant (<code>eg_…</code>). Once paired with a local PIN, you will only need your PIN to unlock this terminal.</p>
+    <label for="tok">Gateway token or pairing grant</label>
     <div class="field-row">
-      <input id="tok" type="text" placeholder="Paste gateway token or pairing grant" autocomplete="off" spellcheck="false" autocapitalize="off" required aria-label="Access token">
-      <button id="tok-vis" class="btn alt vis-btn" type="button" aria-label="Toggle token visibility">Hide</button>
+      <input id="tok" type="password" placeholder="Paste gateway token or pairing grant" autocomplete="off" spellcheck="false" autocapitalize="off" required aria-label="Access token">
+      <button id="tok-vis" class="btn alt vis-btn" type="button" aria-label="Toggle token visibility">Show</button>
     </div>
-    <label for="tok-label">Device name (optional)</label>
-    <input id="tok-label" type="text" placeholder="e.g. Work Laptop, Phone" autocomplete="off">
+    <label for="tok-label">Device name (auto-detected, editable)</label>
+    <input id="tok-label" type="text" maxlength="64" placeholder="Detecting device name…" autocomplete="off">
     <div id="tok-pin-wrap">
-      <label for="tok-pin">Local vault PIN (optional, min 6 chars)</label>
+      <label for="tok-pin">Create local vault PIN (min 6 chars)</label>
       <div class="field-row">
-        <input id="tok-pin" type="password" minlength="6" placeholder="Encrypts unique device token locally" autocomplete="new-password">
+        <input id="tok-pin" type="password" minlength="6" placeholder="Used to quickly unlock on this device" autocomplete="new-password">
         <button id="pin-vis" class="btn alt vis-btn" type="button" aria-label="Toggle PIN visibility">Show</button>
       </div>
     </div>
-    <p id="tok-pin-note" class="note">Each device gets its own persistent token for terminal, SSH, PowerShell, and Git access. Leave PIN blank to hold in memory for this tab only.</p>
+    <label class="pick"><input id="tok-ephemeral" type="checkbox"> Temporary tab only (do not save encrypted token on this device)</label>
+    <p id="tok-pin-note" class="note">Your PIN never leaves this browser or phone. It encrypts your unique device token locally with AES-256-GCM in IndexedDB.</p>
     <p id="gate-err" class="dlg-err" role="alert" hidden></p>
-    <div class="row"><button class="btn" value="go">Connect &amp; Pair</button></div>
+    <div class="row"><button class="btn" value="go">Pair &amp; Unlock</button></div>
   </form>
 </dialog>
 
 <dialog id="vault-unlock-dlg">
   <form method="dialog">
-    <h2>Unlock paired device</h2>
+    <h2>Unlock with local PIN</h2>
     <p id="vault-device-label" class="note"></p>
-    <label for="vault-pin">Device PIN</label>
+    <label for="vault-pin">Local vault PIN</label>
     <div class="field-row">
-      <input id="vault-pin" type="password" minlength="6" placeholder="Enter your vault PIN" autocomplete="current-password" required>
+      <input id="vault-pin" type="password" minlength="6" placeholder="Enter your local PIN" autocomplete="current-password" required>
       <button id="vault-pin-vis" class="btn alt vis-btn" type="button" aria-label="Toggle PIN visibility">Show</button>
     </div>
     <p id="vault-err" class="dlg-err" role="alert" hidden></p>
-    <div class="row"><button id="vault-forget-btn" class="btn alt" type="button">Forget / use different token</button><button class="btn" value="go">Unlock</button></div>
+    <div class="row"><button id="vault-forget-btn" class="btn alt" type="button">Re-pair / switch device</button><button id="vault-unlock-btn" class="btn" value="go">Unlock</button></div>
   </form>
 </dialog>
 

@@ -469,9 +469,21 @@ article.blk:first-of-type { border-top: 0; padding-top: 0; }
 [data-theme="high-contrast-light"] .ico-gear, [data-theme="high-contrast-light"] .ico-console { filter: none; opacity: .88; }
 .settings-top-btn:hover .ico-gear { opacity: 1; transform: rotate(28deg); }
 
-/* Dim inactive split panes when enabled */
-[data-dim-inactive="true"] .pane:not(.active) { opacity: 0.62; transition: opacity .15s ease; }
-[data-dim-inactive="true"] .pane:not(.active):hover { opacity: 0.85; }
+/* Dim inactive split panes when enabled (only when split so active/single panes stay 100%) */
+[data-dim-inactive="true"] #panes.split .pane:not(:focus-within) { opacity: 0.62; transition: opacity .15s ease; }
+[data-dim-inactive="true"] #panes.split .pane:not(:focus-within):hover { opacity: 0.88; }
+
+/* Terminal font ligatures toggle */
+[data-ligatures="1"] .xterm,
+[data-ligatures="1"] .blk-out,
+[data-ligatures="1"] .blk-cmd,
+[data-ligatures="1"] .editor textarea { font-variant-ligatures: contextual common-ligatures; }
+[data-ligatures="0"] .xterm,
+[data-ligatures="0"] .blk-out,
+[data-ligatures="0"] .blk-cmd,
+[data-ligatures="0"] .editor textarea { font-variant-ligatures: none; }
+
+.dev-acts { display: flex; align-items: center; gap: .4rem; flex: none; }
 
 [data-no-anim="1"] *, [data-no-anim="1"] ::before, [data-no-anim="1"] ::after { animation: none !important; transition: none !important; }
 #tabs { gap: var(--tab-gap, 6px); }
