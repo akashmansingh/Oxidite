@@ -7,6 +7,12 @@ use unicode_width::UnicodeWidthChar;
 
 /// Default maximum number of lines preserved in the scrollback buffer.
 pub const DEFAULT_MAX_SCROLLBACK: usize = 10_000;
+/// Hard upper bounds on visible grid dimensions to prevent remote OOM via huge resize frames.
+pub const MAX_GRID_COLS: usize = 500;
+pub const MAX_GRID_ROWS: usize = 200;
+/// Maximum unique OSC 8 hyperlinks retained per grid and maximum bytes per URL.
+pub const MAX_HYPERLINK_POOL: usize = 1024;
+pub const MAX_HYPERLINK_URL_BYTES: usize = 2048;
 
 /// Cell foreground / background color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -283,8 +289,8 @@ impl Grid {
     /// Creates a new grid with visible dimensions and a custom scrollback line limit.
     #[must_use]
     pub fn with_scrollback(cols: usize, rows: usize, max_scrollback: usize) -> Self {
-        let cols = cols.max(1);
-        let rows = rows.max(1);
+        let cols = cols.clamp(1, MAX_GRID_COLS);
+        let rows = rows.clamp(1, MAX_GRID_ROWS);
         Self {
             cols,
             rows,
@@ -300,13 +306,18 @@ impl Grid {
         }
     }
 
-    /// Registers a hyperlink in the pool, returning its 1-based identifier.
+    /// Registers a hyperlink in the bounded pool, returning its 1-based identifier (or 0 if rejected/full).
     pub fn register_hyperlink(&mut self, url: String) -> u16 {
+        if url.is_empty() || url.len() > MAX_HYPERLINK_URL_BYTES {
+            return 0;
+        }
         if let Some(pos) = self.hyperlink_pool.iter().position(|u| u == &url) {
-            u16::try_from(pos + 1).unwrap_or(u16::MAX)
-        } else {
+            u16::try_from(pos + 1).unwrap_or(0)
+        } else if self.hyperlink_pool.len() < MAX_HYPERLINK_POOL {
             self.hyperlink_pool.push(url);
-            u16::try_from(self.hyperlink_pool.len()).unwrap_or(u16::MAX)
+            u16::try_from(self.hyperlink_pool.len()).unwrap_or(0)
+        } else {
+            0
         }
     }
 
@@ -410,8 +421,8 @@ impl Grid {
     /// Resizes the grid to new column and row dimensions, adjusting visible rows,
     /// scrollback rows, scroll regions, and clamping the cursor.
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
-        let new_cols = new_cols.max(1);
-        let new_rows = new_rows.max(1);
+        let new_cols = new_cols.clamp(1, MAX_GRID_COLS);
+        let new_rows = new_rows.clamp(1, MAX_GRID_ROWS);
 
         if new_cols == self.cols && new_rows == self.rows {
             return;

@@ -397,35 +397,59 @@ impl Handler for Terminal {
         self.mark_all_dirty();
     }
 
-    /// Sets the window title from an OSC sequence.
+    /// Sets the window title from an OSC sequence (bounded to prevent memory/WS bloat).
     fn set_title(&mut self, title: String) {
-        self.title = title;
+        const MAX_TITLE_CHARS: usize = 512;
+        if title.chars().count() > MAX_TITLE_CHARS {
+            self.title = title.chars().take(MAX_TITLE_CHARS).collect();
+        } else {
+            self.title = title;
+        }
     }
 
     /// Sets the current working directory from an OSC 7 or OSC 9;9 sequence.
+    ///
+    /// Security: Rejects remote `file://<remote-host>/...` URIs and UNC paths (`\\...`, `//...`)
+    /// so malicious escape sequences from remote SSH sessions or untrusted output can never trigger
+    /// outbound Windows SMB lookups (NTLM hash leak + blocking stall).
     fn set_working_directory(&mut self, uri: &str) {
         let stripped = uri.trim();
+        if stripped.is_empty() || stripped.len() > 4096 || stripped.contains('\0') {
+            return;
+        }
         let raw_path = if let Some(after_scheme) = stripped.strip_prefix("file://") {
-            if let Some(slash_idx) = after_scheme.find('/') {
-                &after_scheme[slash_idx..]
-            } else {
-                after_scheme
+            let Some(slash_idx) = after_scheme.find('/') else {
+                return;
+            };
+            let host = &after_scheme[..slash_idx];
+            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+                return;
             }
+            &after_scheme[slash_idx..]
         } else {
             stripped
         };
         let decoded = percent_decode_utf8(raw_path);
+        if decoded.starts_with('\\') || decoded.starts_with("//") || decoded.contains('\0') {
+            return;
+        }
         #[cfg(windows)]
-        let path_str =
-            if decoded.starts_with('/') && decoded.len() > 3 && decoded.as_bytes()[2] == b':' {
-                &decoded[1..]
-            } else {
-                decoded.as_str()
-            };
+        let path_str = if decoded.starts_with('/')
+            && decoded.len() >= 3
+            && decoded.as_bytes()[1].is_ascii_alphabetic()
+            && decoded.as_bytes()[2] == b':'
+        {
+            &decoded[1..]
+        } else {
+            decoded.as_str()
+        };
         #[cfg(not(windows))]
         let path_str = decoded.as_str();
+        if path_str.is_empty() || path_str.starts_with('\\') || path_str.starts_with("//") {
+            return;
+        }
         let p = std::path::PathBuf::from(path_str);
-        if p.is_dir() {
+        if p.is_absolute() && p.is_dir() {
             self.cwd = Some(p);
         }
     }
@@ -495,9 +519,13 @@ impl Handler for Terminal {
 
     /// Marks the start of a command prompt (`OSC 133 ; A`).
     fn shell_prompt_start(&mut self) {
+        const MAX_COMMAND_MARKERS: usize = 512;
         if let Some(mut prev) = self.active_command.take() {
             if prev.end_line.is_none() {
                 prev.end_line = Some(self.current_abs_line());
+            }
+            while self.command_markers.len() >= MAX_COMMAND_MARKERS {
+                self.command_markers.remove(0);
             }
             self.command_markers.push(prev);
         }
@@ -906,5 +934,21 @@ mod tests {
         for i in 7..16 {
             assert_eq!(row[i].hyperlink_id, 0);
         }
+    }
+
+    #[test]
+    fn rejects_unc_and_remote_host_osc7_paths_and_caps_grid_and_title() {
+        let mut term = Terminal::new(99_999, 99_999);
+        assert_eq!(term.grid.cols, crate::grid::MAX_GRID_COLS);
+        assert_eq!(term.grid.rows, crate::grid::MAX_GRID_ROWS);
+
+        term.set_working_directory("file://evil.attacker.invalid/share/drop");
+        assert!(term.cwd.is_none());
+        term.set_working_directory(r"\\evil.attacker.invalid\share");
+        assert!(term.cwd.is_none());
+
+        let long_title = "A".repeat(2000);
+        term.set_title(long_title);
+        assert_eq!(term.title.chars().count(), 512);
     }
 }

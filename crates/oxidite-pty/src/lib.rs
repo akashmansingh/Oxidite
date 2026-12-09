@@ -412,6 +412,7 @@ mod win_peb {
             inherit_handle: i32,
             process_id: u32,
         ) -> *mut c_void;
+        pub fn IsWow64Process(process: *mut c_void, wow64_process: *mut i32) -> i32;
         fn ReadProcessMemory(
             process: *mut c_void,
             base_address: *const c_void,
@@ -469,7 +470,7 @@ fn query_process_cwd(pid: u32) -> Option<std::path::PathBuf> {
     use core::ffi::c_void;
     use std::mem::size_of;
     use win_peb::{
-        NtQueryInformationProcess, OpenProcess, PROCESS_BASIC_INFORMATION_CLASS,
+        IsWow64Process, NtQueryInformationProcess, OpenProcess, PROCESS_BASIC_INFORMATION_CLASS,
         PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, ProcessBasicInformation, ProcessHandle,
         UnicodeString64, read_exact,
     };
@@ -479,6 +480,12 @@ fn query_process_cwd(pid: u32) -> Option<std::path::PathBuf> {
         return None;
     }
     let handle = ProcessHandle(raw);
+
+    // Skip WoW64 (32-bit) child processes cleanly so x64 PEB offsets never read invalid pointers.
+    let mut is_wow64: i32 = 0;
+    if unsafe { IsWow64Process(handle.0, &raw mut is_wow64) } == 0 || is_wow64 != 0 {
+        return None;
+    }
 
     let mut pbi = ProcessBasicInformation::default();
     let mut ret_len = 0u32;
