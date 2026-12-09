@@ -744,9 +744,20 @@ impl KnownHostsStore {
     }
 
     pub fn trust(&self, host: String, fingerprint: String) {
+        let clean_host: String = host
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\r' | '\n' | '\0'))
+            .collect();
+        let clean_fp: String = fingerprint
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\r' | '\n' | '\0'))
+            .collect();
+        if clean_host.is_empty() || clean_fp.is_empty() {
+            return;
+        }
         let snapshot = {
             let mut hosts = self.hosts.write();
-            hosts.insert(host, fingerprint);
+            hosts.insert(clean_host, clean_fp);
             self.path.as_ref().map(|p| {
                 let mut lines: Vec<String> =
                     hosts.iter().map(|(h, f)| format!("{h}\t{f}")).collect();
@@ -756,7 +767,30 @@ impl KnownHostsStore {
         };
 
         if let Some((path, body)) = snapshot {
-            let _ = std::fs::write(path, body);
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp_name = format!(
+                ".{}.{}.tmp",
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("known_hosts"),
+                uuid::Uuid::new_v4()
+            );
+            let tmp_path = path.with_file_name(tmp_name);
+            if std::fs::write(&tmp_path, body).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+                }
+                if std::fs::rename(&tmp_path, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+            }
         }
     }
 }
