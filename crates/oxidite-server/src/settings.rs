@@ -73,7 +73,18 @@ impl UserSettings {
     pub fn sanitized(mut self) -> Self {
         if !matches!(
             self.theme.as_str(),
-            "onyx" | "verdigris" | "cuprite" | "patina"
+            "onyx"
+                | "verdigris"
+                | "cuprite"
+                | "patina"
+                | "dracula"
+                | "gruvbox-dark"
+                | "nord"
+                | "one-dark"
+                | "solarized-dark"
+                | "solarized-light"
+                | "high-contrast-dark"
+                | "high-contrast-light"
         ) {
             self.theme = "onyx".to_string();
         }
