@@ -128,6 +128,7 @@ export interface TerminalOpts {
   cursorStyle?: "block" | "underline" | "bar";
   cursorBlink?: boolean;
   gpuRendering?: boolean;
+  wordSeparator?: string;
 }
 
 export function makeTerminal(
@@ -141,6 +142,7 @@ export function makeTerminal(
     fontSize: opts.fontSize ?? 14,
     cursorStyle: opts.cursorStyle ?? "block",
     cursorBlink: opts.cursorBlink ?? true,
+    wordSeparator: opts.wordSeparator,
     scrollback: 5000,
     theme: selected,
   });

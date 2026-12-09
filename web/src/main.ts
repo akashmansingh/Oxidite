@@ -295,6 +295,12 @@ function renderTabs(): void {
     }),
     add,
   );
+  $("#tabs").classList.toggle("single-hidden", !userSettings.always_show_tabs && tabs.length <= 1);
+  if (userSettings.use_active_title && cur) {
+    document.title = `${tabCaption(cur, false).text} — Oxidite`;
+  } else {
+    document.title = "Oxidite";
+  }
   $("#tabs").querySelector('[aria-selected="true"]')?.scrollIntoView({ inline: "nearest", block: "nearest" });
 }
 
@@ -440,7 +446,27 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     cursorStyle: userSettings.cursor_style,
     cursorBlink: userSettings.cursor_blink,
     gpuRendering: userSettings.gpu_rendering,
+    wordSeparator: userSettings.word_delimiters,
   });
+  term.onSelectionChange(() => {
+    if (!userSettings.auto_copy_selection) return;
+    const sel = term.getSelection();
+    if (sel && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(sel).catch(() => {});
+    }
+  });
+  screen.addEventListener(
+    "wheel",
+    (e) => {
+      if (!userSettings.ctrl_scroll_zoom || !e.ctrlKey) return;
+      e.preventDefault();
+      const nextSize = Math.min(28, Math.max(10, userSettings.font_size + (e.deltaY > 0 ? -1 : 1)));
+      if (nextSize !== userSettings.font_size) {
+        applySettings({ ...userSettings, font_size: nextSize }, true);
+      }
+    },
+    { passive: false },
+  );
   // The input bar grows with its text, so the terminal above it refits whenever its own box changes.
   new ResizeObserver(() => {
     if (!pane.hidden) fit.fit();
@@ -668,6 +694,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       pane.dataset.scrollLocked = locked ? "1" : "0";
       term.options.disableStdin = locked;
     },
+    shouldTrimPaste: () => userSettings.trim_paste_whitespace,
   });
   pane.append(tab.composer.el);
   screen.addEventListener("click", () => {
@@ -690,7 +717,13 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
   });
   term.onBinary((d) => tab.conn.input(Uint8Array.from(d, (c) => c.charCodeAt(0))));
   term.onResize(({ rows, cols }) => tab.conn.resize({ rows, cols }));
-  tabs.push(tab);
+  if (userSettings.new_tab_position === "afterCurrent" && cur) {
+    const curIdx = tabs.indexOf(cur);
+    if (curIdx >= 0) tabs.splice(curIdx + 1, 0, tab);
+    else tabs.push(tab);
+  } else {
+    tabs.push(tab);
+  }
   tab.conn.open(t);
   if (splitNext && cur) {
     splitNext = false;
@@ -1244,63 +1277,97 @@ function applySettings(next: UserSettings, persistRemote = true): void {
   userSettings = { ...DEFAULT_SETTINGS, ...next };
   saveLocalSettings(userSettings);
   if (userSettings.theme in THEMES && userSettings.theme !== theme) {
-    setTheme(userSettings.theme);
+    setTheme(userSettings.theme, false);
   }
   const tabsEl = $("#tabs");
   tabsEl.dataset.tabWidth = userSettings.tab_width_mode;
   tabsEl.style.setProperty("--tab-gap", `${userSettings.tab_spacing}px`);
+  document.documentElement.dataset.noAnim = userSettings.pane_animations ? "0" : "1";
+  document.documentElement.dataset.gridSnap = userSettings.snap_to_grid ? "1" : "0";
   for (const t of tabs) {
     t.term.options.fontSize = userSettings.font_size;
     t.term.options.cursorStyle = userSettings.cursor_style;
     t.term.options.cursorBlink = userSettings.cursor_blink;
+    t.term.options.wordSeparator = userSettings.word_delimiters;
     if (!t.el.hidden) t.fit.fit();
   }
+  renderTabs();
   if (persistRemote && token) {
     void api<UserSettings>("/api/settings", userSettings, "PUT").catch(() => {});
   }
 }
 
-function setTheme(n: ThemeName): void {
+function setTheme(n: ThemeName, persist = true): void {
   theme = n;
   document.documentElement.dataset.theme = n;
   localStorage.setItem("oxidite.theme", n);
   if (userSettings.theme !== n) {
     userSettings.theme = n;
     saveLocalSettings(userSettings);
+    if (persist && token) {
+      void api<UserSettings>("/api/settings", userSettings, "PUT").catch(() => {});
+    }
   }
+  const selectEl = document.querySelector<HTMLSelectElement>("#set-theme");
+  if (selectEl) selectEl.value = n;
   for (const t of tabs) t.term.options.theme = THEMES[n].term;
-  for (const b of document.querySelectorAll<HTMLButtonElement>(".sw"))
+  for (const b of document.querySelectorAll<HTMLButtonElement>(".sw-card")) {
     b.setAttribute("aria-pressed", String(b.dataset.t === n));
+  }
 }
 
-$("#themes").replaceChildren(
+// Render theme swatches inside Settings -> Appearance (footer #themes removed)
+$("#set-theme-swatches").replaceChildren(
   ...(Object.keys(THEMES) as ThemeName[]).map((n) => {
-    const b = el("button", "sw");
+    const b = el("button", "sw-card");
+    b.type = "button";
     b.dataset.t = n;
     b.title = THEMES[n].label;
     b.setAttribute("aria-label", `${THEMES[n].label} theme`);
-    b.style.setProperty("--sw", THEMES[n].acc);
-    b.style.setProperty("--sw2", THEMES[n].acc2);
-    b.onclick = () => setTheme(n);
+    b.setAttribute("aria-pressed", String(n === theme));
+    const dot = el("span", "sw");
+    dot.style.setProperty("--sw", THEMES[n].acc);
+    dot.style.setProperty("--sw2", THEMES[n].acc2);
+    const lbl = el("span", "sw-lbl", THEMES[n].label);
+    b.append(dot, lbl);
+    b.onclick = () => setTheme(n, true);
     return b;
   }),
 );
-setTheme(theme);
+setTheme(theme, false);
 applySettings(userSettings, false);
 
 const settingsDlg = $<HTMLDialogElement>("#settings-dlg");
+const syncToggleLabels = (): void => {
+  for (const span of document.querySelectorAll<HTMLElement>(".set-toggle-text")) {
+    const id = span.dataset.for;
+    if (!id) continue;
+    const inp = document.getElementById(id) as HTMLInputElement | null;
+    if (inp) span.textContent = inp.checked ? "On" : "Off";
+  }
+};
 const syncSettingsForm = (): void => {
   $<HTMLSelectElement>("#set-theme").value = userSettings.theme;
+  $<HTMLSelectElement>("#set-new-tab-pos").value = userSettings.new_tab_position;
+  $<HTMLInputElement>("#set-always-tabs").checked = userSettings.always_show_tabs;
+  $<HTMLInputElement>("#set-active-title").checked = userSettings.use_active_title;
   $<HTMLSelectElement>("#set-tab-width").value = userSettings.tab_width_mode;
   $<HTMLInputElement>("#set-tab-spacing").value = String(userSettings.tab_spacing);
+  $<HTMLInputElement>("#set-pane-anim").checked = userSettings.pane_animations;
   $<HTMLInputElement>("#set-font-size").value = String(userSettings.font_size);
   $<HTMLSelectElement>("#set-cursor-style").value = userSettings.cursor_style;
   $<HTMLInputElement>("#set-cursor-blink").checked = userSettings.cursor_blink;
   $<HTMLInputElement>("#set-gpu").checked = userSettings.gpu_rendering;
-  $<HTMLInputElement>("#set-snap").checked = userSettings.snap_to_grid;
   $<HTMLInputElement>("#set-autocopy").checked = userSettings.auto_copy_selection;
   $<HTMLInputElement>("#set-trim-paste").checked = userSettings.trim_paste_whitespace;
   $<HTMLInputElement>("#set-delimiters").value = userSettings.word_delimiters;
+  $<HTMLInputElement>("#set-snap").checked = userSettings.snap_to_grid;
+  $<HTMLInputElement>("#set-ctrl-zoom").checked = userSettings.ctrl_scroll_zoom;
+  $<HTMLInputElement>("#set-detect-urls").checked = userSettings.detect_urls;
+  for (const b of document.querySelectorAll<HTMLButtonElement>(".sw-card")) {
+    b.setAttribute("aria-pressed", String(b.dataset.t === userSettings.theme));
+  }
+  syncToggleLabels();
 };
 const openSettings = (): void => {
   syncSettingsForm();
@@ -1319,31 +1386,46 @@ for (const tabBtn of document.querySelectorAll<HTMLButtonElement>(".set-tab")) {
 }
 const readSettingsForm = (): UserSettings => ({
   theme: $<HTMLSelectElement>("#set-theme").value as ThemeName,
+  new_tab_position: $<HTMLSelectElement>("#set-new-tab-pos").value as UserSettings["new_tab_position"],
+  always_show_tabs: $<HTMLInputElement>("#set-always-tabs").checked,
+  use_active_title: $<HTMLInputElement>("#set-active-title").checked,
   tab_width_mode: $<HTMLSelectElement>("#set-tab-width").value as UserSettings["tab_width_mode"],
-  tab_spacing: Number($<HTMLInputElement>("#set-tab-spacing").value) || 6,
-  font_size: Number($<HTMLInputElement>("#set-font-size").value) || 14,
+  tab_spacing: Math.min(16, Math.max(2, Number($<HTMLInputElement>("#set-tab-spacing").value) || 6)),
+  pane_animations: $<HTMLInputElement>("#set-pane-anim").checked,
+  font_size: Math.min(28, Math.max(10, Number($<HTMLInputElement>("#set-font-size").value) || 14)),
   cursor_style: $<HTMLSelectElement>("#set-cursor-style").value as UserSettings["cursor_style"],
   cursor_blink: $<HTMLInputElement>("#set-cursor-blink").checked,
   gpu_rendering: $<HTMLInputElement>("#set-gpu").checked,
-  snap_to_grid: $<HTMLInputElement>("#set-snap").checked,
   auto_copy_selection: $<HTMLInputElement>("#set-autocopy").checked,
   trim_paste_whitespace: $<HTMLInputElement>("#set-trim-paste").checked,
   word_delimiters: $<HTMLInputElement>("#set-delimiters").value,
+  snap_to_grid: $<HTMLInputElement>("#set-snap").checked,
+  ctrl_scroll_zoom: $<HTMLInputElement>("#set-ctrl-zoom").checked,
+  detect_urls: $<HTMLInputElement>("#set-detect-urls").checked,
 });
 for (const sel of [
   "#set-theme",
+  "#set-new-tab-pos",
+  "#set-always-tabs",
+  "#set-active-title",
   "#set-tab-width",
   "#set-tab-spacing",
+  "#set-pane-anim",
   "#set-font-size",
   "#set-cursor-style",
   "#set-cursor-blink",
   "#set-gpu",
-  "#set-snap",
   "#set-autocopy",
   "#set-trim-paste",
   "#set-delimiters",
+  "#set-snap",
+  "#set-ctrl-zoom",
+  "#set-detect-urls",
 ]) {
-  $(sel).addEventListener("change", () => applySettings(readSettingsForm(), true));
+  $(sel).addEventListener("change", () => {
+    syncToggleLabels();
+    applySettings(readSettingsForm(), true);
+  });
 }
 $("#set-sc-search").addEventListener("input", () => {
   renderShortcutsList($("#set-sc-list"), $<HTMLInputElement>("#set-sc-search").value);

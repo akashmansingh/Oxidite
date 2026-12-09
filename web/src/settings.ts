@@ -8,10 +8,16 @@ export interface UserSettings {
   gpu_rendering: boolean;
   tab_width_mode: "equal" | "title" | "compact";
   tab_spacing: number;
+  new_tab_position: "afterLast" | "afterCurrent";
+  always_show_tabs: boolean;
+  use_active_title: boolean;
+  pane_animations: boolean;
   trim_paste_whitespace: boolean;
   auto_copy_selection: boolean;
   word_delimiters: string;
   snap_to_grid: boolean;
+  ctrl_scroll_zoom: boolean;
+  detect_urls: boolean;
 }
 
 export const DEFAULT_SETTINGS: UserSettings = {
@@ -22,10 +28,16 @@ export const DEFAULT_SETTINGS: UserSettings = {
   gpu_rendering: true,
   tab_width_mode: "equal",
   tab_spacing: 6,
+  new_tab_position: "afterLast",
+  always_show_tabs: true,
+  use_active_title: true,
+  pane_animations: true,
   trim_paste_whitespace: true,
   auto_copy_selection: false,
-  word_delimiters: "/\\()\"'-.,:;<>~!@#$%^&*|+=[]{}~?|",
+  word_delimiters: "/\\()\"' -.,:;<>~!@#$%^&*|+=[]{}~?|".replace(" ", ""),
   snap_to_grid: true,
+  ctrl_scroll_zoom: true,
+  detect_urls: true,
 };
 
 export interface ShortcutEntry {
@@ -36,10 +48,10 @@ export interface ShortcutEntry {
 export const KEYBOARD_SHORTCUTS: ShortcutEntry[] = [
   { action: "Clear buffer", keys: ["ctrl+shift+k"] },
   { action: "Close pane / tab", keys: ["ctrl+shift+w"] },
-  { action: "Copy text", keys: ["ctrl+c"] },
-  { action: "Decrease font size", keys: ["ctrl+minus"] },
+  { action: "Copy text", keys: ["ctrl+c", "ctrl+shift+c"] },
+  { action: "Decrease font size", keys: ["ctrl+minus", "ctrl+wheel-down"] },
   { action: "Duplicate / split pane", keys: ["ctrl+shift+d"] },
-  { action: "Increase font size", keys: ["ctrl+equal"] },
+  { action: "Increase font size", keys: ["ctrl+equal", "ctrl+wheel-up"] },
   { action: "Move focus left (switch tab)", keys: ["alt+left"] },
   { action: "Move focus right (switch tab)", keys: ["alt+right"] },
   { action: "Open settings", keys: ["ctrl+,"] },
@@ -88,11 +100,19 @@ export function renderShortcutsList(container: HTMLElement, filter = ""): void {
       label.textContent = s.action;
       const keys = document.createElement("span");
       keys.className = "set-sc-keys";
-      for (const k of s.keys) {
+      const primary = s.keys[0];
+      if (primary) {
         const kbd = document.createElement("kbd");
         kbd.className = "set-kbd";
-        kbd.textContent = k;
+        kbd.textContent = primary;
         keys.append(kbd);
+      }
+      if (s.keys.length > 1) {
+        const extra = document.createElement("kbd");
+        extra.className = "set-kbd set-kbd-more";
+        extra.textContent = `+${s.keys.length - 1}`;
+        extra.title = s.keys.slice(1).join(", ");
+        keys.append(extra);
       }
       row.append(label, keys);
       return row;

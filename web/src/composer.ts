@@ -37,6 +37,8 @@ export interface ComposerOptions {
   openChanges(): void;
   /** Called when the mobile Scroll-Lock / Read-Only mode toggles. */
   onScrollLockChange?(locked: boolean): void;
+  /** Returns whether pasted text should strip trailing whitespace per line. */
+  shouldTrimPaste?(): boolean;
 }
 
 export interface Composer {
@@ -96,6 +98,23 @@ export function createComposer(opts: ComposerOptions): Composer {
   ta.className = "oxidite-composer-input";
   ta.rows = 1;
   ta.placeholder = PLACEHOLDER;
+  ta.addEventListener("paste", (e) => {
+    if (!opts.shouldTrimPaste?.()) return;
+    const raw = e.clipboardData?.getData("text/plain");
+    if (raw === undefined) return;
+    const trimmed = raw
+      .split(/\r?\n/)
+      .map((line) => line.replace(/[ \t]+$/g, ""))
+      .join("\n");
+    if (trimmed === raw) return;
+    e.preventDefault();
+    const start = ta.selectionStart ?? ta.value.length;
+    const end = ta.selectionEnd ?? start;
+    ta.value = ta.value.slice(0, start) + trimmed + ta.value.slice(end);
+    const nextPos = start + trimmed.length;
+    ta.setSelectionRange(nextPos, nextPos);
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+  });
   ta.spellcheck = false;
   ta.autocomplete = "off";
   ta.autocapitalize = "off";
