@@ -1,25 +1,33 @@
 <#
 .SYNOPSIS
     Starts oxidited and the Vite web dev server together, and cleanly stops oxidited on exit.
+    Shares %USERPROFILE%\.oxidite\oxidite.db and gateway.token by default so paired devices
+    and Local Vault PINs work seamlessly across dev runs, oxidited.exe, and oxidite-console.
 #>
 [CmdletBinding()]
 param(
     [string]$BindHost = "127.0.0.1",
     [int]$Port = 3030,
-    [int]$IdleSuspendSecs = 21600
+    [int]$IdleSuspendSecs = 21600,
+    [switch]$IsolatedDb
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $WebDir = Join-Path $RepoRoot "web"
 $OxiditeDir = Join-Path $env:USERPROFILE ".oxidite"
-$DbPath = Join-Path $OxiditeDir "oxidite-dev.db"
+$DbName = if ($IsolatedDb) { "oxidite-dev.db" } else { "oxidite.db" }
+$DbPath = Join-Path $OxiditeDir $DbName
+$TokenFile = Join-Path $OxiditeDir "gateway.token"
+$KnownHostsFile = Join-Path $OxiditeDir "known_hosts"
 
 New-Item -ItemType Directory -Path $OxiditeDir -Force | Out-Null
 
 $env:OXIDITE_HOST = $BindHost
 $env:OXIDITE_PORT = "$Port"
 $env:OXIDITE_DB_PATH = $DbPath
+$env:OXIDITE_TOKEN_FILE = $TokenFile
+$env:OXIDITE_KNOWN_HOSTS = $KnownHostsFile
 $env:OXIDITE_IDLE_SUSPEND_SECS = "$IdleSuspendSecs"
 
 Write-Host "[dev] Building oxidited..." -ForegroundColor Cyan
@@ -42,7 +50,6 @@ Write-Host "[dev] Starting oxidited on http://${BindHost}:${Port} (DB: $DbPath)"
 $ServerProc = Start-Process -FilePath $Binary -WorkingDirectory $RepoRoot -NoNewWindow -PassThru
 
 try {
-    # Wait briefly for loopback listener
     $ready = $false
     for ($i = 0; $i -lt 30; $i++) {
         if ($ServerProc.HasExited) {
@@ -76,12 +83,25 @@ try {
     }
 } finally {
     if ($ServerProc -and -not $ServerProc.HasExited) {
-        Write-Host "`n[dev] Stopping oxidited (PID $($ServerProc.Id))..." -ForegroundColor Yellow
-        try {
-            Stop-Process -Id $ServerProc.Id -Force -ErrorAction SilentlyContinue
-            $ServerProc.WaitForExit(3000) | Out-Null
-        } catch {
-            # Ignore already exited
+        Write-Host "`n[dev] Gracefully stopping oxidited (PID $($ServerProc.Id))..." -ForegroundColor Yellow
+        $stoppedCleanly = $false
+        $shutdownToken = if ($env:OXIDITE_TOKEN) { $env:OXIDITE_TOKEN.Trim() } elseif (Test-Path $TokenFile) { (Get-Content -Path $TokenFile -Raw).Trim() } else { "" }
+        if ($shutdownToken) {
+            try {
+                Invoke-WebRequest -Method Post -Uri "http://${BindHost}:${Port}/api/admin/shutdown" `
+                    -Headers @{ Authorization = "Bearer $shutdownToken" } -TimeoutSec 2 -UseBasicParsing | Out-Null
+                $stoppedCleanly = $ServerProc.WaitForExit(3000)
+            } catch {
+                $stoppedCleanly = $false
+            }
+        }
+        if (-not $stoppedCleanly -and -not $ServerProc.HasExited) {
+            try {
+                Stop-Process -Id $ServerProc.Id -Force -ErrorAction SilentlyContinue
+                $ServerProc.WaitForExit(3000) | Out-Null
+            } catch {
+                # Ignore already exited
+            }
         }
     }
 }

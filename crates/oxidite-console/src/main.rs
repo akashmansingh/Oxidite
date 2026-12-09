@@ -120,7 +120,127 @@ impl ConsoleRuntimeState {
             .or_else(|| std::env::var("OXIDITE_TOKEN").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
+            .or_else(read_persisted_gateway_token)
     }
+}
+
+fn oxidite_data_dir() -> PathBuf {
+    let user_home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(user_home).join(".oxidite")
+}
+
+fn gateway_token_file_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("OXIDITE_TOKEN_FILE")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit.trim());
+    }
+    oxidite_data_dir().join("gateway.token")
+}
+
+fn read_persisted_gateway_token() -> Option<String> {
+    let path = gateway_token_file_path();
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.len() >= 16 && !trimmed.chars().any(char::is_control) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let len = u32::try_from(buf.len()).map_err(|_| "buffer too large".to_string())?;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "BCryptGenRandom failed with NTSTATUS 0x{status:08x}"
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| format!("failed to open /dev/urandom: {e}"))?;
+        f.read_exact(buf)
+            .map_err(|e| format!("failed to read /dev/urandom: {e}"))
+    }
+}
+
+fn generate_csprng_gateway_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    fill_os_random(&mut bytes)?;
+    let mut out = String::with_capacity(4 + 64);
+    out.push_str("oxg_");
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn load_or_create_gateway_token() -> Result<String, String> {
+    if let Some(existing) = read_persisted_gateway_token() {
+        return Ok(existing);
+    }
+    let path = gateway_token_file_path();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let token = generate_csprng_gateway_token()?;
+    let tmp_path = path.with_extension("token.tmp");
+    std::fs::write(&tmp_path, format!("{token}\n"))
+        .map_err(|e| format!("failed to write token file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to persist token file: {e}"));
+    }
+    #[cfg(windows)]
+    if let Ok(user) = std::env::var("USERNAME")
+        && !user.trim().is_empty()
+    {
+        let grant = format!("{}:(R,W)", user.trim());
+        let _ = run_capture(
+            "icacls.exe",
+            &[
+                path.to_string_lossy().as_ref(),
+                "/inheritance:r",
+                "/grant:r",
+                &grant,
+            ],
+        );
+    }
+    Ok(token)
 }
 
 fn gateway_host_port() -> (String, u16) {
@@ -300,14 +420,31 @@ fn start_gateway_with_state(state: &ConsoleRuntimeState) -> FixActionResult {
         let _ = std::fs::create_dir_all(&data_dir);
         let db_path = data_dir.join("oxidite.db");
 
-        let token = state
-            .current_token()
-            .unwrap_or_else(|| format!("oxd_{}", std::process::id()));
+        let token = match state.current_token() {
+            Some(t) => t,
+            None => match load_or_create_gateway_token() {
+                Ok(t) => t,
+                Err(e) => {
+                    return FixActionResult {
+                        ok: false,
+                        message: format!("Failed to initialize persistent gateway token: {e}"),
+                        output: String::new(),
+                    };
+                }
+            },
+        };
+        let token_file = gateway_token_file_path();
+        let known_hosts_file = data_dir.join("known_hosts");
 
         let mut cmd = Command::new(&bin);
         cmd.env("OXIDITE_HOST", &host)
             .env("OXIDITE_PORT", port.to_string())
             .env("OXIDITE_DB_PATH", db_path.to_string_lossy().as_ref())
+            .env("OXIDITE_TOKEN_FILE", token_file.to_string_lossy().as_ref())
+            .env(
+                "OXIDITE_KNOWN_HOSTS",
+                known_hosts_file.to_string_lossy().as_ref(),
+            )
             .env("OXIDITE_IDLE_SUSPEND_SECS", "21600")
             .env("OXIDITE_TOKEN", &token)
             .stdin(Stdio::null())
@@ -1057,10 +1194,14 @@ fn register_startup_task_blocking() -> StartupTaskState {
         // Write a plain .cmd launcher setting persistent DB, 6h idle timeout, and Tailscale Origin
         // (avoids PowerShell ExecutionPolicy bypass completely).
         let launcher_path = data_dir.join("start-oxidited.cmd");
+        let token_file = gateway_token_file_path();
+        let known_hosts_file = data_dir.join("known_hosts");
         let allowed_origins = detect_tailscale_serve_url().unwrap_or_default();
         let mut launcher = format!(
-            "@echo off\r\nset \"OXIDITE_HOST={host}\"\r\nset \"OXIDITE_PORT={port}\"\r\nset \"OXIDITE_DB_PATH={}\"\r\nset \"OXIDITE_LOG_DIR={}\"\r\nset \"OXIDITE_IDLE_SUSPEND_SECS=21600\"\r\n",
+            "@echo off\r\nset \"OXIDITE_HOST={host}\"\r\nset \"OXIDITE_PORT={port}\"\r\nset \"OXIDITE_DB_PATH={}\"\r\nset \"OXIDITE_TOKEN_FILE={}\"\r\nset \"OXIDITE_KNOWN_HOSTS={}\"\r\nset \"OXIDITE_LOG_DIR={}\"\r\nset \"OXIDITE_IDLE_SUSPEND_SECS=21600\"\r\n",
             db_path.display(),
+            token_file.display(),
+            known_hosts_file.display(),
             log_dir.display(),
         );
         if !allowed_origins.is_empty() {
@@ -1573,5 +1714,14 @@ mod tests {
             parse_schtasks_status("Scheduled Task State: Ready\n"),
             "Ready"
         );
+    }
+
+    #[test]
+    fn generates_distinct_256bit_csprng_gateway_tokens() {
+        let a = generate_csprng_gateway_token().expect("csprng ok");
+        let b = generate_csprng_gateway_token().expect("csprng ok");
+        assert!(a.starts_with("oxg_"));
+        assert_eq!(a.len(), 68);
+        assert_ne!(a, b);
     }
 }
