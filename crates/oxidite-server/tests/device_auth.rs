@@ -333,3 +333,126 @@ async fn test_device_api_endpoints_and_websocket_auth() {
         panic!("Expected Unauthorized error for revoked device");
     }
 }
+
+#[tokio::test]
+async fn test_device_rename_owner_isolation_and_loopback_device_hint() {
+    use oxidite_directory::InMemoryDirectory;
+    use oxidite_server::{
+        AppState,
+        auth::UserStore,
+        create_app,
+        security::{RateLimiter, SecurityConfig},
+        share::ShareStore,
+    };
+    use oxidite_session::manager::SessionManager;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let store = DeviceStore::open_in_memory().await.unwrap();
+    let g_alice = store
+        .issue_enrollment_grant("alice", Duration::from_secs(300))
+        .await
+        .unwrap();
+    let alice = store.enroll(&g_alice, "  Old Name  ").await.unwrap();
+    assert_eq!(alice.label, "OldName");
+
+    let g_bob = store
+        .issue_enrollment_grant("bob", Duration::from_secs(300))
+        .await
+        .unwrap();
+    let bob = store.enroll(&g_bob, "Bob Phone").await.unwrap();
+
+    // Bob cannot rename Alice's device
+    assert!(
+        store
+            .rename("bob", alice.device_id, "Hijacked")
+            .await
+            .is_err()
+    );
+
+    // Alice can rename her own device
+    let renamed = store
+        .rename("alice", alice.device_id, "LAPTOP-ALT05MS")
+        .await
+        .unwrap();
+    assert_eq!(renamed, "LAPTOP-ALT05MS");
+    let listed = store.list_for_user("alice").await.unwrap();
+    assert_eq!(listed[0].label, "LAPTOP-ALT05MS");
+
+    // HTTP test for PATCH /api/devices/:id and loopback-only GET /api/runtime/device-hint
+    let state = AppState {
+        manager: SessionManager::new(),
+        token: "admin-secret".into(),
+        static_dir: "web/dist".into(),
+        known_hosts: oxidite_ssh::KnownHostsStore::new(),
+        security: SecurityConfig::default(),
+        auth: UserStore::new(),
+        shares: ShareStore::new(),
+        rate_limiter: RateLimiter::new(),
+        metrics: oxidite_server::metrics::MetricsCollector::new(),
+        node_id: "node-dev-rename".into(),
+        directory: Arc::new(InMemoryDirectory::new()),
+        devices: store,
+        device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            create_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    // 1. PATCH /api/devices/:id succeeds for owner and rejects Bob
+    let body = serde_json::json!({ "label": "Redmi 14 5G" }).to_string();
+    let mut s_ok = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req_ok = format!(
+        "PATCH /api/devices/{} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        alice.device_id,
+        alice.token,
+        body.len(),
+        body
+    );
+    s_ok.write_all(req_ok.as_bytes()).await.unwrap();
+    let mut raw_ok = String::new();
+    s_ok.read_to_string(&mut raw_ok).await.unwrap();
+    assert!(
+        raw_ok.starts_with("HTTP/1.1 200"),
+        "expected 200 OK: {raw_ok}"
+    );
+    assert!(raw_ok.contains("Redmi 14 5G"));
+
+    let mut s_bob = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req_bob = format!(
+        "PATCH /api/devices/{} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        alice.device_id,
+        bob.token,
+        body.len(),
+        body
+    );
+    s_bob.write_all(req_bob.as_bytes()).await.unwrap();
+    let mut raw_bob = String::new();
+    s_bob.read_to_string(&mut raw_bob).await.unwrap();
+    assert!(
+        raw_bob.starts_with("HTTP/1.1 401"),
+        "expected 401 for non-owner rename: {raw_bob}"
+    );
+
+    // 2. GET /api/runtime/device-hint hides hostname when X-Forwarded-For / Tailscale proxy header is present
+    let mut s_proxied = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req_proxied = format!(
+        "GET /api/runtime/device-hint HTTP/1.1\r\nHost: {addr}\r\nX-Forwarded-For: 100.64.0.9\r\nConnection: close\r\n\r\n"
+    );
+    s_proxied.write_all(req_proxied.as_bytes()).await.unwrap();
+    let mut raw_proxied = String::new();
+    s_proxied.read_to_string(&mut raw_proxied).await.unwrap();
+    assert!(
+        raw_proxied.contains(r#""hostname":null"#),
+        "proxied request must not leak hostname: {raw_proxied}"
+    );
+}

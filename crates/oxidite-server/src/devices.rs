@@ -13,8 +13,13 @@ use argon2::{
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row, SqlitePool, postgres::PgPoolOptions, sqlite::SqlitePoolOptions};
+use sqlx::{
+    PgPool, Row, SqlitePool,
+    postgres::PgPoolOptions,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -134,6 +139,22 @@ fn grant_hash(grant: &str) -> String {
         .collect()
 }
 
+pub fn sanitize_device_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed: String = cleaned.chars().take(64).collect();
+    if trimmed.is_empty() {
+        "Default Device".to_string()
+    } else {
+        trimmed
+    }
+}
+
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -164,15 +185,25 @@ impl DeviceStore {
 
     /// Opens or creates a durable SQLite store at `db_path`.
     pub async fn open(db_path: &str) -> Result<Self, DeviceAuthError> {
-        let connection_url = if db_path.starts_with("sqlite:") {
-            db_path.to_string()
+        let connect_opts = if db_path.starts_with("sqlite:") {
+            SqliteConnectOptions::from_str(db_path)
+                .map_err(db_err)?
+                .create_if_missing(true)
         } else {
-            format!("sqlite:{db_path}?mode=rwc")
+            let path = std::path::Path::new(db_path);
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
         };
 
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
-            .connect(&connection_url)
+            .connect_with(connect_opts)
             .await
             .map_err(db_err)?;
 
@@ -303,7 +334,7 @@ impl DeviceStore {
         match &self.backend {
             Backend::Sqlite(_) => {
                 self.grants.lock().unwrap().insert(
-                    token.to_string(),
+                    grant_hash(token),
                     EnrollmentGrant {
                         user_id: user_id.to_string(),
                         expires_at: None,
@@ -343,8 +374,17 @@ impl DeviceStore {
                     .unwrap_or_else(|| now + Duration::from_secs(300));
                 let mut grants = self.grants.lock().unwrap();
                 grants.retain(|_, g| g.expires_at.is_none_or(|e| e > now));
+                if grants.len() >= 1024
+                    && let Some(oldest) = grants
+                        .iter()
+                        .filter_map(|(k, g)| g.expires_at.map(|e| (k.clone(), e)))
+                        .min_by_key(|(_, e)| *e)
+                        .map(|(k, _)| k)
+                {
+                    grants.remove(&oldest);
+                }
                 grants.insert(
-                    grant_token.clone(),
+                    grant_hash(&grant_token),
                     EnrollmentGrant {
                         user_id: user_id.to_string(),
                         expires_at: Some(exp),
@@ -380,7 +420,7 @@ impl DeviceStore {
     async fn take_grant(&self, grant: &str) -> Result<Option<String>, DeviceAuthError> {
         match &self.backend {
             Backend::Sqlite(_) => {
-                let info = self.grants.lock().unwrap().remove(grant);
+                let info = self.grants.lock().unwrap().remove(&grant_hash(grant));
                 Ok(info.and_then(|g| match g.expires_at {
                     Some(exp) if Instant::now() > exp => None,
                     _ => Some(g.user_id),
@@ -426,11 +466,8 @@ impl DeviceStore {
         let secret_hash = hash_secret(secret.clone()).await?;
 
         let device_id = Uuid::new_v4();
-        let clean_label = if label.trim().is_empty() {
-            "Default Device"
-        } else {
-            label.trim()
-        };
+        let clean_label_owned = sanitize_device_label(label);
+        let clean_label = clean_label_owned.as_str();
 
         match &self.backend {
             Backend::Sqlite(pool) => {
@@ -579,6 +616,47 @@ impl DeviceStore {
             device_id,
             role: "user".to_string(),
         })
+    }
+
+    /// Renames a paired device. Enforces owner isolation and rejects revoked devices.
+    pub async fn rename(
+        &self,
+        user_id: &str,
+        device_id: Uuid,
+        new_label: &str,
+    ) -> Result<String, DeviceAuthError> {
+        self.ensure_migrated().await?;
+        let (owner, _, revoked) = match self.fetch_auth_row(device_id).await? {
+            Some(row) => row,
+            None => return Err(DeviceAuthError::NotFound),
+        };
+        if owner != user_id {
+            return Err(DeviceAuthError::Unauthorized);
+        }
+        if revoked {
+            return Err(DeviceAuthError::Unauthorized);
+        }
+
+        let clean_label = sanitize_device_label(new_label);
+        match &self.backend {
+            Backend::Sqlite(pool) => {
+                sqlx::query("UPDATE devices SET label = ? WHERE device_id = ?")
+                    .bind(&clean_label)
+                    .bind(device_id.to_string())
+                    .execute(pool)
+                    .await
+                    .map_err(db_err)?;
+            }
+            Backend::Postgres(pool) => {
+                sqlx::query("UPDATE devices SET label = $1 WHERE device_id = $2")
+                    .bind(&clean_label)
+                    .bind(device_id)
+                    .execute(pool)
+                    .await
+                    .map_err(db_err)?;
+            }
+        }
+        Ok(clean_label)
     }
 
     /// Revokes a device. Ensures user isolation (cannot revoke another user's device).

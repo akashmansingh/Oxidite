@@ -244,7 +244,10 @@ mod tests {
     fn sanitizes_bounds_invalid_enums_and_multibyte_utf8() {
         let s = UserSettings {
             theme: "unknown".into(),
+            font_family: "Comic Sans".into(),
+            font_weight: "900".into(),
             font_size: 99,
+            line_height: f32::NAN,
             cursor_style: "star".into(),
             tab_width_mode: "giant".into(),
             new_tab_position: "somewhere".into(),
@@ -254,11 +257,21 @@ mod tests {
         }
         .sanitized();
         assert_eq!(s.theme, "onyx");
+        assert_eq!(s.font_family, "JetBrains Mono");
+        assert_eq!(s.font_weight, "normal");
         assert_eq!(s.font_size, 28);
+        assert!((s.line_height - 1.2).abs() < f32::EPSILON);
         assert_eq!(s.cursor_style, "block");
         assert_eq!(s.tab_width_mode, "equal");
         assert_eq!(s.new_tab_position, "afterLast");
         assert_eq!(s.tab_spacing, 2);
         assert_eq!(s.word_delimiters.chars().count(), 128);
+
+        let clamped = UserSettings {
+            line_height: 9.5,
+            ..Default::default()
+        }
+        .sanitized();
+        assert!((clamped.line_height - 2.0).abs() < f32::EPSILON);
     }
 }

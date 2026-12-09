@@ -1,7 +1,9 @@
 //! Reusable gateway runner shared between the `oxidited` daemon and desktop launchers.
 
 use anyhow::Result;
+use rand::RngCore;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Notify, oneshot};
 
@@ -53,12 +55,151 @@ impl RunningGateway {
 /// Starts the Oxidite session gateway using standard `OXIDITE_*` environment variables.
 ///
 /// When `bind_override` is `Some`, binds that address instead of `OXIDITE_HOST`/`OXIDITE_PORT`.
+fn default_oxidite_dir() -> PathBuf {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(|h| {
+            let dir = Path::new(&h).join(".oxidite");
+            let _ = std::fs::create_dir_all(&dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            dir
+        })
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn default_token_file_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("OXIDITE_TOKEN_FILE")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit.trim());
+    }
+    default_oxidite_dir().join("gateway.token")
+}
+
+fn generate_csprng_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(4 + 64);
+    out.push_str("oxg_");
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn restrict_token_file_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(user) = std::env::var("USERNAME")
+            && !user.trim().is_empty()
+        {
+            let grant = format!("{}:(R,W)", user.trim());
+            let _ = std::process::Command::new("icacls.exe")
+                .args([
+                    path.to_string_lossy().as_ref(),
+                    "/inheritance:r",
+                    "/grant:r",
+                    &grant,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// Loads the persisted gateway master token from `path`, or atomically generates and persists
+/// a new 256-bit CSPRNG token (`oxg_<64 hex>`) with owner-only permissions.
+/// Returns `(token, newly_created)`.
+pub fn load_or_create_persisted_token(path: &Path) -> Result<(String, bool)> {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        let existing = raw.trim();
+        if existing.len() >= 16 && !existing.chars().any(char::is_control) {
+            return Ok((existing.to_string(), false));
+        }
+    }
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let generated = generate_csprng_token();
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("gateway.token"),
+        uuid::Uuid::new_v4()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    std::fs::write(
+        &tmp_path,
+        format!(
+            "{generated}
+"
+        ),
+    )?;
+    restrict_token_file_permissions(&tmp_path);
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    restrict_token_file_permissions(path);
+    Ok((generated, true))
+}
+
 pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<RunningGateway> {
-    let token = std::env::var("OXIDITE_TOKEN").unwrap_or_else(|_| {
-        let generated_token = uuid::Uuid::new_v4().to_string();
-        println!("Generated gateway access token: {generated_token}");
-        generated_token
-    });
+    let token = match std::env::var("OXIDITE_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit) => explicit,
+        None => {
+            let token_path = default_token_file_path();
+            match load_or_create_persisted_token(&token_path) {
+                Ok((tok, true)) => {
+                    println!(
+                        "Generated persistent gateway access token (saved to {}): {tok}",
+                        token_path.display()
+                    );
+                    tok
+                }
+                Ok((tok, false)) => {
+                    println!(
+                        "Loaded persistent gateway access token from {} (paired devices stay valid across restarts)",
+                        token_path.display()
+                    );
+                    tok
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        path = %token_path.display(),
+                        "Could not persist gateway token file; falling back to ephemeral session token"
+                    );
+                    let generated_token = generate_csprng_token();
+                    println!("Generated gateway access token: {generated_token}");
+                    generated_token
+                }
+            }
+        }
+    };
 
     let static_dir = std::env::var("OXIDITE_WEB_DIR").unwrap_or_else(|_| "web/dist".into());
     let node_id = std::env::var("OXIDITE_NODE_ID")
@@ -95,23 +236,29 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
         tracing::info!(node_id = %node_id, "Using shared Postgres for device auth and session directory");
         (devices, Arc::new(directory))
     } else {
-        let db_path = std::env::var("OXIDITE_DB_PATH").unwrap_or_else(|_| {
-            std::env::var("USERPROFILE")
-                .or_else(|_| std::env::var("HOME"))
-                .map(|h| {
-                    let dir = std::path::Path::new(&h).join(".oxidite");
-                    let _ = std::fs::create_dir_all(&dir);
-                    dir.join("oxidite.db").to_string_lossy().into_owned()
-                })
-                .unwrap_or_else(|_| "oxidite.db".into())
+        let explicit_db = std::env::var("OXIDITE_DB_PATH")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let db_path = explicit_db.clone().unwrap_or_else(|| {
+            default_oxidite_dir()
+                .join("oxidite.db")
+                .to_string_lossy()
+                .into_owned()
         });
         let devices = match crate::devices::DeviceStore::open(&db_path).await {
-            Ok(store) => store,
+            Ok(store) => {
+                tracing::info!(path = %db_path, "Opened durable SQLite device store");
+                store
+            }
+            Err(err) if explicit_db.is_some() => {
+                anyhow::bail!("failed to open configured OXIDITE_DB_PATH '{db_path}': {err}");
+            }
             Err(err) => {
-                tracing::warn!(
+                tracing::error!(
                     error = %err,
                     path = %db_path,
-                    "Failed to open SQLite device store; using ephemeral in-memory store (paired devices will not survive restarts)"
+                    "Failed to open SQLite device store; using ephemeral in-memory store (paired devices will NOT survive restarts)"
                 );
                 crate::devices::DeviceStore::default()
             }
@@ -123,8 +270,16 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
     };
     devices.register_bootstrap_grant(&token, "admin").await;
 
-    let known_hosts_path =
-        std::env::var("OXIDITE_KNOWN_HOSTS").unwrap_or_else(|_| "oxidite_known_hosts".into());
+    let known_hosts_path = std::env::var("OXIDITE_KNOWN_HOSTS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            default_oxidite_dir()
+                .join("known_hosts")
+                .to_string_lossy()
+                .into_owned()
+        });
     let known_hosts = oxidite_ssh::KnownHostsStore::open(&known_hosts_path);
 
     let addr = match bind_override {
@@ -457,4 +612,34 @@ async fn serve_tls(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_gateway_token_survives_restarts_and_regenerates_if_corrupt() {
+        let dir = std::env::temp_dir().join(format!("oxidite_tok_test_{}", uuid::Uuid::new_v4()));
+        let tok_path = dir.join("gateway.token");
+
+        let (first, created1) = load_or_create_persisted_token(&tok_path).unwrap();
+        assert!(created1);
+        assert!(first.starts_with("oxg_"));
+        assert_eq!(first.len(), 68);
+
+        // Simulated reboot: must return exact same token
+        let (second, created2) = load_or_create_persisted_token(&tok_path).unwrap();
+        assert!(!created2);
+        assert_eq!(first, second);
+
+        // Corrupt/too-short file regenerates a fresh CSPRNG token cleanly
+        std::fs::write(&tok_path, "short").unwrap();
+        let (third, created3) = load_or_create_persisted_token(&tok_path).unwrap();
+        assert!(created3);
+        assert_ne!(third, first);
+        assert_eq!(third.len(), 68);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

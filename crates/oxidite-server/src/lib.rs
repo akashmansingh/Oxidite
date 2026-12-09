@@ -31,7 +31,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
 };
 use futures_util::{SinkExt, StreamExt};
 use oxidite_proto::{
@@ -216,7 +216,13 @@ pub fn create_app(state: AppState) -> Router {
             .map(str::trim);
             cors_sec.is_origin_allowed_for_host(Some(origin_str), host)
         }))
-        .allow_methods([Method::GET, Method::POST, Method::DELETE])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
 
     Router::new()
@@ -234,8 +240,12 @@ pub fn create_app(state: AppState) -> Router {
         .route("/api/devices/enroll", post(enroll_device_handler))
         .route("/api/devices/grant", post(issue_device_grant_handler))
         .route("/api/devices", get(list_devices_handler))
-        .route("/api/devices/:id", delete(revoke_device_handler))
+        .route(
+            "/api/devices/:id",
+            patch(rename_device_handler).delete(revoke_device_handler),
+        )
         .route("/api/runtime/shells", get(runtime_shells_handler))
+        .route("/api/runtime/device-hint", get(runtime_device_hint_handler))
         .route(
             "/api/settings",
             get(settings::get_settings_handler).put(settings::put_settings_handler),
@@ -600,6 +610,92 @@ async fn list_devices_handler(
         Ok(devices) => Ok(Json(devices)),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
+}
+
+#[derive(Deserialize)]
+pub struct RenameDeviceRequest {
+    pub label: String,
+}
+
+#[derive(Serialize)]
+pub struct RenameDeviceResponse {
+    pub device_id: String,
+    pub label: String,
+}
+
+async fn rename_device_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Path(device_id_str): Path<String>,
+    headers: HeaderMap,
+    Json(payload): Json<RenameDeviceRequest>,
+) -> Result<Json<RenameDeviceResponse>, StatusCode> {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "device_rename");
+    if !state
+        .rate_limiter
+        .check_limit(&rl_key, 30, Duration::from_secs(60))
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let user_id = authorize_session_rest(&state, &headers).await?;
+    let device_id = uuid::Uuid::parse_str(&device_id_str).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if payload.label.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    match state
+        .devices
+        .rename(&user_id, device_id, &payload.label)
+        .await
+    {
+        Ok(label) => Ok(Json(RenameDeviceResponse {
+            device_id: device_id.to_string(),
+            label,
+        })),
+        Err(devices::DeviceAuthError::NotFound) => Err(StatusCode::NOT_FOUND),
+        Err(devices::DeviceAuthError::Unauthorized) => Err(StatusCode::UNAUTHORIZED),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[derive(Serialize)]
+struct RuntimeDeviceHintResponse {
+    hostname: Option<String>,
+}
+
+/// Returns the local OS hostname ONLY to direct loopback callers (never to proxied Tailscale/LAN
+/// clients) so a laptop opening its own localhost UI auto-detects its machine name cleanly without
+/// leaking the host name over the network.
+async fn runtime_device_hint_handler(
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
+) -> Json<RuntimeDeviceHintResponse> {
+    let is_direct_loopback = peer.is_some_and(|p| p.0.ip().is_loopback());
+    let has_proxy_headers = headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-forwarded-host")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("tailscale-user-login");
+    if !is_direct_loopback || has_proxy_headers {
+        return Json(RuntimeDeviceHintResponse { hostname: None });
+    }
+    let hostname = local_machine_hostname();
+    Json(RuntimeDeviceHintResponse { hostname })
+}
+
+fn local_machine_hostname() -> Option<String> {
+    if let Ok(name) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+        let clean = devices::sanitize_device_label(&name);
+        if !clean.is_empty() && clean != "Default Device" {
+            return Some(clean);
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let clean = devices::sanitize_device_label(&raw);
+        if !clean.is_empty() && clean != "Default Device" {
+            return Some(clean);
+        }
+    }
+    None
 }
 
 async fn revoke_device_handler(
