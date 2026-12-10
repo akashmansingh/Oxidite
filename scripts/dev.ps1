@@ -23,6 +23,24 @@ $KnownHostsFile = Join-Path $OxiditeDir "known_hosts"
 
 New-Item -ItemType Directory -Path $OxiditeDir -Force | Out-Null
 
+# Load optional .env from repo root or ~/.oxidite/.env without overwriting explicit shell env vars.
+foreach ($envFile in @((Join-Path $RepoRoot ".env"), (Join-Path $OxiditeDir ".env"))) {
+    if (Test-Path $envFile) {
+        foreach ($line in Get-Content -Path $envFile) {
+            $t = $line.Trim()
+            if (-not $t -or $t.StartsWith("#")) { continue }
+            if ($t.StartsWith("export ")) { $t = $t.Substring(7).Trim() }
+            $idx = $t.IndexOf("=")
+            if ($idx -le 0) { continue }
+            $k = $t.Substring(0, $idx).Trim()
+            $v = $t.Substring($idx + 1).Trim().Trim('"').Trim("'")
+            if ($k -match '^[A-Za-z0-9_]+$' -and -not (Test-Path "Env:$k")) {
+                Set-Item -Path "Env:$k" -Value $v
+            }
+        }
+    }
+}
+
 $env:OXIDITE_HOST = $BindHost
 $env:OXIDITE_PORT = "$Port"
 $env:OXIDITE_DB_PATH = $DbPath

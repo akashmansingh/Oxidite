@@ -50,14 +50,28 @@ message, 60 s idle timeout.
 `deploy/docker-compose.yml` runs Postgres and two gateways:
 
 ```bash
+cp .env.example .env   # edit secrets in .env (gitignored)
+set -a && source .env && set +a
 docker compose -f deploy/docker-compose.yml up -d --build postgres gateway-1 gateway-2
 python3 -m pip install websockets msgpack
 python3 scripts/e2e/two-gateway.py --gw1 https://127.0.0.1:3030 --gw2 https://127.0.0.1:3031 \
-    --token dev-secret-token-12345 --insecure    # shared device auth
+    --token "$OXIDITE_TOKEN" --insecure    # shared device auth
 python3 scripts/e2e/cross-node.py  --gw1 https://127.0.0.1:3030 --gw2 https://127.0.0.1:3031 \
-    --token dev-secret-token-12345 --insecure    # cross-node routing
+    --token "$OXIDITE_TOKEN" --insecure    # cross-node routing
 docker compose -f deploy/docker-compose.yml down -v
 ```
+
+## Dynamic IPs & DHCP Networks
+
+Oxidite is an application-layer gateway and intentionally does **not** run a DHCP server. On DHCP Wi-Fi or
+LAN networks where host IPv4 addresses change across leases:
+
+- Keep `OXIDITE_HOST=127.0.0.1` and expose HTTPS through **Tailscale Serve** (`https://<machine>.ts.net`),
+  whose MagicDNS hostname stays stable regardless of underlying DHCP lease churn.
+- For multi-node LAN/Docker clusters, configure `OXIDITE_PEERS` with stable DNS or mDNS hostnames (for
+  example `gateway-1`, `node1.local`, or `*.ts.net`) rather than raw DHCP IP addresses.
+- If binding directly on a LAN interface with TLS, bind `OXIDITE_HOST=0.0.0.0` so a DHCP IP renewal never
+  requires restarting `oxidited`.
 
 A published container port is a non-loopback bind, which requires TLS, so the one-shot `tls-init` service
 creates a development CA and certificate (`deploy/gen-dev-certs.sh`) in a shared volume. Gateways serve with

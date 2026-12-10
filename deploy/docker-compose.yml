@@ -20,15 +20,18 @@ x-gateway-build: &gateway-build
 x-gateway: &gateway
   image: oxidite-gateway:local
   build: *gateway-build
+  env_file:
+    - path: ../.env
+      required: false
   environment: &gateway-env
-    OXIDITE_TOKEN: ${OXIDITE_TOKEN:-dev-secret-token-12345}
+    OXIDITE_TOKEN: ${OXIDITE_TOKEN:?Copy .env.example to .env and set OXIDITE_TOKEN}
     OXIDITE_HOST: 0.0.0.0
     OXIDITE_PORT: "3030"
     OXIDITE_TLS_CERT: /certs/gateway.pem
     OXIDITE_TLS_KEY: /certs/gateway.key
-    OXIDITE_DATABASE_URL: postgres://oxidite:oxidite_secret@postgres:5432/oxidite_directory
+    OXIDITE_DATABASE_URL: postgres://${POSTGRES_USER:-oxidite}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-oxidite_directory}
     # Cross-node routing: shared secret, peer addresses, and the CA that verifies them.
-    OXIDITE_CLUSTER_TOKEN: ${OXIDITE_CLUSTER_TOKEN:-dev-cluster-token-0123456789}
+    OXIDITE_CLUSTER_TOKEN: ${OXIDITE_CLUSTER_TOKEN:?Copy .env.example to .env and set OXIDITE_CLUSTER_TOKEN}
     OXIDITE_PEERS: gateway-node-1=https://gateway-1:3030,gateway-node-2=https://gateway-2:3030
     OXIDITE_PEER_CA: /certs/ca.pem
     # Local shells for the demo, confined to the container user's home.
@@ -79,10 +82,13 @@ services:
   postgres:
     image: postgres:16-alpine
     container_name: oxidite-postgres
+    env_file:
+      - path: ../.env
+        required: false
     environment:
-      - POSTGRES_USER=oxidite
-      - POSTGRES_PASSWORD=oxidite_secret
-      - POSTGRES_DB=oxidite_directory
+      - POSTGRES_USER=${POSTGRES_USER:-oxidite}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      - POSTGRES_DB=${POSTGRES_DB:-oxidite_directory}
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
@@ -97,12 +103,15 @@ services:
   test-sshd:
     image: lscr.io/linuxserver/openssh-server:latest
     container_name: oxidite-test-sshd
+    env_file:
+      - path: ../.env
+        required: false
     environment:
       - PUID=1000
       - PGID=1000
       - PASSWORD_ACCESS=true
-      - USER_NAME=developer
-      - USER_PASSWORD=hunter2
+      - USER_NAME=${TEST_SSHD_USER:-developer}
+      - USER_PASSWORD=${TEST_SSHD_PASSWORD:?Set TEST_SSHD_PASSWORD in .env}
     ports:
       - "2222:2222"
     restart: unless-stopped
