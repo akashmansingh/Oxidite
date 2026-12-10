@@ -250,6 +250,7 @@ pub fn create_app(state: AppState) -> Router {
             )
             .route("/runtime/shells", get(runtime_shells_handler))
             .route("/runtime/device-hint", get(runtime_device_hint_handler))
+            .route("/runtime/open-console", post(runtime_open_console_handler))
             .route(
                 "/settings",
                 get(settings::get_settings_handler).put(settings::put_settings_handler),
@@ -287,6 +288,7 @@ pub fn create_app(state: AppState) -> Router {
             security_headers_middleware,
         ))
         .layer(cors)
+        .layer(axum::extract::DefaultBodyLimit::max(256 * 1024))
         .with_state(state)
 }
 
@@ -494,6 +496,8 @@ async fn revoke_share_handler(
 pub struct EnrollDeviceRequest {
     pub grant: String,
     pub label: Option<String>,
+    #[serde(default)]
+    pub replace_device_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -537,8 +541,21 @@ async fn enroll_device_handler(
     let label = payload
         .label
         .unwrap_or_else(|| "Browser Device".to_string());
-    match state.devices.enroll(&payload.grant, &label).await {
+    let replace_id = payload
+        .replace_device_id
+        .as_deref()
+        .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok());
+    match state
+        .devices
+        .enroll_with_replace(&payload.grant, &label, replace_id)
+        .await
+    {
         Ok(res) => {
+            if let Some(old_id) = replace_id
+                && old_id != res.device_id
+            {
+                state.device_connections.close_local(old_id);
+            }
             let dev_id_str = res.device_id.to_string();
             AuditLogger::record(AuditEvent::DeviceEnrolled {
                 device_id: &dev_id_str,
@@ -760,6 +777,108 @@ fn local_machine_hostname() -> Option<String> {
     None
 }
 
+#[derive(Serialize)]
+struct OpenConsoleResponse {
+    launched: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+fn find_oxidite_console_binary() -> Option<std::path::PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "oxidite-console.exe"
+    } else {
+        "oxidite-console"
+    };
+    if let Ok(cur_exe) = std::env::current_exe()
+        && let Some(dir) = cur_exe.parent()
+    {
+        let sibling = dir.join(exe_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let installed = std::path::PathBuf::from(local_app)
+            .join("Oxidite")
+            .join("bin")
+            .join(exe_name);
+        if installed.is_file() {
+            return Some(installed);
+        }
+    }
+    None
+}
+
+/// Launches or focuses the native desktop `oxidite-console` binary ONLY for authenticated
+/// direct loopback callers (never over Tailscale or LAN proxies).
+async fn runtime_open_console_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<OpenConsoleResponse>, api_error::ApiError> {
+    let peer_addr = peer.map(|c| c.0);
+    let is_direct_loopback = peer_addr.is_some_and(|p| p.ip().is_loopback());
+    let has_proxy_headers = headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-forwarded-host")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("tailscale-user-login");
+    if !is_direct_loopback || has_proxy_headers {
+        return Err(api_error::ApiError::forbidden(
+            "Desktop console launch is restricted to direct local loopback sessions",
+        ));
+    }
+
+    let rl_key = security::rate_limit_key_for_peer(peer_addr, &headers, "open_console");
+    if !state
+        .rate_limiter
+        .check_limit(&rl_key, 15, Duration::from_secs(60))
+    {
+        return Err(api_error::ApiError::rate_limited(
+            "Too many console launch requests",
+        ));
+    }
+    let _principal = authz::authenticate_bearer(&state, &headers).await?;
+
+    let Some(bin) = find_oxidite_console_binary() else {
+        return Ok(Json(OpenConsoleResponse {
+            launched: false,
+            reason: Some("oxidite-console executable not found beside oxidited".into()),
+        }));
+    };
+
+    let spawn_res = tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .env_remove("OXIDITE_TOKEN")
+            .env_remove("OXIDITE_DEVICE_TOKEN")
+            .env_remove("OXIDITE_CLUSTER_TOKEN");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            cmd.creation_flags(DETACHED_PROCESS);
+        }
+        cmd.spawn().map(|_| ())
+    })
+    .await
+    .map_err(|_| api_error::ApiError::internal("Failed to spawn desktop console task"))?;
+
+    match spawn_res {
+        Ok(()) => Ok(Json(OpenConsoleResponse {
+            launched: true,
+            reason: None,
+        })),
+        Err(e) => Ok(Json(OpenConsoleResponse {
+            launched: false,
+            reason: Some(format!("Could not launch desktop console: {e}")),
+        })),
+    }
+}
+
 async fn revoke_device_handler(
     State(state): State<AppState>,
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
@@ -823,10 +942,11 @@ pub struct FsReadResponse {
 
 async fn fs_list_handler(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<FsListQuery>,
 ) -> Result<Json<FsListResponse>, StatusCode> {
-    let user_id = git_api::check_auth(&state, &headers).await?;
+    let user_id = git_api::check_auth(&state, peer.map(|c| c.0), &headers).await?;
     let cwd = match git_api::resolve_session_cwd(&state, &user_id, q.session.as_deref()).await? {
         Some(dir) => dir,
         None => {
@@ -890,11 +1010,12 @@ async fn fs_list_handler(
 
 async fn fs_read_handler(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<FsListQuery>,
 ) -> Result<Json<FsReadResponse>, StatusCode> {
     const MAX_PREVIEW_BYTES: usize = 256 * 1024;
-    let user_id = git_api::check_auth(&state, &headers).await?;
+    let user_id = git_api::check_auth(&state, peer.map(|c| c.0), &headers).await?;
     let cwd = match git_api::resolve_session_cwd(&state, &user_id, q.session.as_deref()).await? {
         Some(dir) => dir,
         None => {
@@ -965,10 +1086,11 @@ struct ProjectScanQuery {
 
 async fn api_project_scan(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<ProjectScanQuery>,
 ) -> Result<Json<project_scan::ProjectReport>, StatusCode> {
-    let user_id = git_api::check_auth(&state, &headers).await?;
+    let user_id = git_api::check_auth(&state, peer.map(|c| c.0), &headers).await?;
     let Some(cwd) = git_api::resolve_session_cwd(&state, &user_id, q.sid.as_deref()).await? else {
         return Err(StatusCode::BAD_REQUEST);
     };

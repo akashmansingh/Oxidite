@@ -128,7 +128,10 @@ async fn serve_from_disk(base: &Path, requested: &str, is_head: bool) -> Respons
         return status_response(StatusCode::BAD_REQUEST);
     };
 
-    let candidate = base.join(&rel);
+    let Ok(canon_base) = tokio::fs::canonicalize(base).await else {
+        return status_response(StatusCode::NOT_FOUND);
+    };
+    let candidate = canon_base.join(&rel);
     let target = if tokio::fs::metadata(&candidate)
         .await
         .map(|m| m.is_file())
@@ -138,10 +141,18 @@ async fn serve_from_disk(base: &Path, requested: &str, is_head: bool) -> Respons
     } else if looks_like_file_asset(requested) {
         return status_response(StatusCode::NOT_FOUND);
     } else {
-        ("index.html".to_string(), base.join("index.html"))
+        ("index.html".to_string(), canon_base.join("index.html"))
     };
 
-    let Ok(bytes) = tokio::fs::read(&target.1).await else {
+    // Prevent symlink escape outside OXIDITE_WEB_DIR
+    let Ok(canon_target) = tokio::fs::canonicalize(&target.1).await else {
+        return status_response(StatusCode::NOT_FOUND);
+    };
+    if !canon_target.starts_with(&canon_base) {
+        return status_response(StatusCode::FORBIDDEN);
+    }
+
+    let Ok(bytes) = tokio::fs::read(&canon_target).await else {
         return status_response(StatusCode::NOT_FOUND);
     };
 
@@ -166,7 +177,14 @@ fn sanitize_relative_path(raw: &str) -> Option<PathBuf> {
     let mut clean = PathBuf::new();
     for comp in Path::new(raw).components() {
         match comp {
-            Component::Normal(seg) => clean.push(seg),
+            Component::Normal(seg) => {
+                // Never serve hidden dotfiles (e.g. .env, .git/config) except .well-known
+                let s = seg.to_str()?;
+                if s.starts_with('.') && s != ".well-known" {
+                    return None;
+                }
+                clean.push(seg);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
         }
@@ -251,8 +269,11 @@ mod tests {
     }
 
     #[test]
-    fn blocks_path_traversal_for_disk_override() {
+    fn blocks_path_traversal_and_dotfiles_for_disk_override() {
         assert!(sanitize_relative_path("../../etc/passwd").is_none());
+        assert!(sanitize_relative_path(".env").is_none());
+        assert!(sanitize_relative_path(".git/config").is_none());
+        assert!(sanitize_relative_path(".well-known/security.txt").is_some());
         assert!(sanitize_relative_path("assets/app.js").is_some());
     }
 }

@@ -2,13 +2,14 @@
 
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{ConnectInfo, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
 use oxidite_session::actor::ActorCmd;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
@@ -97,18 +98,27 @@ pub struct GitFetchRequest {
 
 pub(crate) async fn check_auth(
     state: &AppState,
+    peer: Option<SocketAddr>,
     headers: &HeaderMap,
 ) -> Result<String, StatusCode> {
-    check_auth_with_limit(state, headers, "git", state.security.rate_limit_per_minute).await
+    check_auth_with_limit(
+        state,
+        peer,
+        headers,
+        "git",
+        state.security.rate_limit_per_minute,
+    )
+    .await
 }
 
 pub(crate) async fn check_auth_with_limit(
     state: &AppState,
+    peer: Option<SocketAddr>,
     headers: &HeaderMap,
     bucket: &str,
     max_per_minute: u32,
 ) -> Result<String, StatusCode> {
-    let rl_key = security::rate_limit_key(headers, bucket);
+    let rl_key = security::rate_limit_key_for_peer(peer, headers, bucket);
     if !state
         .rate_limiter
         .check_limit(&rl_key, max_per_minute, Duration::from_secs(60))
@@ -295,10 +305,11 @@ fn parse_numstat(text: &str, into: &mut HashMap<String, (u32, u32)>) {
 
 pub async fn git_changes_handler(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Query(q): Query<GitSessionQuery>,
 ) -> Result<Json<GitChangesResponse>, StatusCode> {
-    let user_id = check_auth(&state, &headers).await?;
+    let user_id = check_auth(&state, peer.map(|c| c.0), &headers).await?;
     let Some(cwd) = resolve_session_cwd(&state, &user_id, q.session.as_deref()).await? else {
         return Ok(Json(GitChangesResponse {
             is_repo: false,
@@ -435,10 +446,11 @@ pub async fn git_changes_handler(
 
 pub async fn git_diff_handler(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Query(q): Query<GitSessionQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let user_id = check_auth(&state, &headers).await?;
+    let user_id = check_auth(&state, peer.map(|c| c.0), &headers).await?;
     let path_str = match q.path {
         Some(ref p) if !p.trim().is_empty() => p.as_str(),
         _ => return Err(StatusCode::BAD_REQUEST),
@@ -534,10 +546,11 @@ pub async fn git_diff_handler(
 
 pub async fn git_log_handler(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Query(q): Query<GitSessionQuery>,
 ) -> Result<Json<Vec<GitCommitSummary>>, StatusCode> {
-    let user_id = check_auth(&state, &headers).await?;
+    let user_id = check_auth(&state, peer.map(|c| c.0), &headers).await?;
     let Some(cwd) = resolve_session_cwd(&state, &user_id, q.session.as_deref()).await? else {
         return Ok(Json(Vec::new()));
     };
@@ -576,10 +589,11 @@ pub async fn git_log_handler(
 
 pub async fn git_stage_handler(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(payload): Json<GitStageRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    let user_id = check_auth(&state, &headers).await?;
+    let user_id = check_auth(&state, peer.map(|c| c.0), &headers).await?;
     let Some(cwd) = resolve_session_cwd(&state, &user_id, payload.session.as_deref()).await? else {
         return Err(StatusCode::BAD_REQUEST);
     };
@@ -616,10 +630,11 @@ pub async fn git_stage_handler(
 
 pub async fn git_commit_handler(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(payload): Json<GitCommitRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    let user_id = check_auth(&state, &headers).await?;
+    let user_id = check_auth(&state, peer.map(|c| c.0), &headers).await?;
     let Some(cwd) = resolve_session_cwd(&state, &user_id, payload.session.as_deref()).await? else {
         return Err(StatusCode::BAD_REQUEST);
     };
@@ -657,10 +672,11 @@ pub async fn git_commit_handler(
 
 pub async fn git_branches_handler(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Query(q): Query<GitSessionQuery>,
 ) -> Result<Json<GitBranchesResponse>, StatusCode> {
-    let user_id = check_auth(&state, &headers).await?;
+    let user_id = check_auth(&state, peer.map(|c| c.0), &headers).await?;
     let Some(cwd) = resolve_session_cwd(&state, &user_id, q.session.as_deref()).await? else {
         return Ok(Json(GitBranchesResponse {
             is_repo: false,
@@ -700,10 +716,11 @@ pub async fn git_branches_handler(
 
 pub async fn git_checkout_handler(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(payload): Json<GitCheckoutRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    let user_id = check_auth(&state, &headers).await?;
+    let user_id = check_auth(&state, peer.map(|c| c.0), &headers).await?;
     let Some(cwd) = resolve_session_cwd(&state, &user_id, payload.session.as_deref()).await? else {
         return Err(StatusCode::BAD_REQUEST);
     };
@@ -726,10 +743,11 @@ pub async fn git_checkout_handler(
 
 pub async fn git_fetch_handler(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(payload): Json<GitFetchRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    let user_id = check_auth(&state, &headers).await?;
+    let user_id = check_auth(&state, peer.map(|c| c.0), &headers).await?;
     let repo_root = resolve_verified_repo_root(&state, &user_id, payload.session.as_deref())
         .await
         .map_err(|(st, _)| st)?;
@@ -837,18 +855,21 @@ async fn resolve_verified_repo_root(
 
 pub async fn git_pull_handler(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(payload): Json<GitFetchRequest>,
 ) -> Result<Json<GitOpResponse>, (StatusCode, Json<GitOpResponse>)> {
-    let user_id = check_auth(&state, &headers).await.map_err(|st| {
-        (
-            st,
-            Json(GitOpResponse {
-                ok: false,
-                message: "Unauthorized or rate-limited".into(),
-            }),
-        )
-    })?;
+    let user_id = check_auth(&state, peer.map(|c| c.0), &headers)
+        .await
+        .map_err(|st| {
+            (
+                st,
+                Json(GitOpResponse {
+                    ok: false,
+                    message: "Unauthorized or rate-limited".into(),
+                }),
+            )
+        })?;
     let repo_root =
         resolve_verified_repo_root(&state, &user_id, payload.session.as_deref()).await?;
     let out = git_network::git_pull_ff_only(repo_op_locks(), &repo_root)
@@ -862,18 +883,21 @@ pub async fn git_pull_handler(
 
 pub async fn git_push_handler(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(payload): Json<GitFetchRequest>,
 ) -> Result<Json<GitOpResponse>, (StatusCode, Json<GitOpResponse>)> {
-    let user_id = check_auth(&state, &headers).await.map_err(|st| {
-        (
-            st,
-            Json(GitOpResponse {
-                ok: false,
-                message: "Unauthorized or rate-limited".into(),
-            }),
-        )
-    })?;
+    let user_id = check_auth(&state, peer.map(|c| c.0), &headers)
+        .await
+        .map_err(|st| {
+            (
+                st,
+                Json(GitOpResponse {
+                    ok: false,
+                    message: "Unauthorized or rate-limited".into(),
+                }),
+            )
+        })?;
     let repo_root =
         resolve_verified_repo_root(&state, &user_id, payload.session.as_deref()).await?;
     let out = git_network::git_push(repo_op_locks(), &repo_root)

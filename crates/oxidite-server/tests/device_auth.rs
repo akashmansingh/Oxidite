@@ -456,3 +456,100 @@ async fn test_device_rename_owner_isolation_and_loopback_device_hint() {
         "proxied request must not leak hostname: {raw_proxied}"
     );
 }
+
+#[tokio::test]
+async fn test_enroll_with_replace_prevents_duplicate_devices_and_open_console_blocks_proxy() {
+    use oxidite_directory::InMemoryDirectory;
+    use oxidite_server::{
+        AppState,
+        auth::UserStore,
+        create_app,
+        security::{RateLimiter, SecurityConfig},
+        share::ShareStore,
+    };
+    use oxidite_session::manager::SessionManager;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let store = DeviceStore::open_in_memory().await.unwrap();
+    let g1 = store
+        .issue_enrollment_grant("admin", Duration::from_secs(300))
+        .await
+        .unwrap();
+    let first = store.enroll(&g1, "LAPTOP-A107HDC").await.unwrap();
+    assert_eq!(store.list_for_user("admin").await.unwrap().len(), 1);
+
+    // Re-enrolling same browser with replace_device_id atomically revokes the old entry -> no duplicates!
+    let g2 = store
+        .issue_enrollment_grant("admin", Duration::from_secs(300))
+        .await
+        .unwrap();
+    let second = store
+        .enroll_with_replace(&g2, "LAPTOP-A107HDC", Some(first.device_id))
+        .await
+        .unwrap();
+    let active = store.list_for_user("admin").await.unwrap();
+    assert_eq!(
+        active.len(),
+        1,
+        "re-pair must not leave duplicate device entries"
+    );
+    assert_eq!(active[0].device_id, second.device_id);
+    assert!(store.is_revoked(first.device_id).await.unwrap());
+
+    // Cross-user safety: Bob passing Alice's device_id as replace_device_id MUST NOT revoke Alice's device!
+    let g_bob = store
+        .issue_enrollment_grant("bob", Duration::from_secs(300))
+        .await
+        .unwrap();
+    let _bob = store
+        .enroll_with_replace(&g_bob, "Bob PC", Some(second.device_id))
+        .await
+        .unwrap();
+    assert!(
+        !store.is_revoked(second.device_id).await.unwrap(),
+        "another user must never be able to revoke admin's device via replace_device_id"
+    );
+
+    // Verify POST /api/v1/runtime/open-console rejects proxied (Tailscale/LAN) requests with 403
+    let state = AppState {
+        manager: SessionManager::new(),
+        token: "admin-secret".into(),
+        static_dir: "web/dist".into(),
+        known_hosts: oxidite_ssh::KnownHostsStore::new(),
+        security: SecurityConfig::default(),
+        auth: UserStore::new(),
+        shares: ShareStore::new(),
+        rate_limiter: RateLimiter::new(),
+        metrics: oxidite_server::metrics::MetricsCollector::new(),
+        node_id: "node-console-launch".into(),
+        directory: Arc::new(InMemoryDirectory::new()),
+        devices: store,
+        device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            create_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST /api/v1/runtime/open-console HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nX-Forwarded-For: 100.64.0.12\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        second.token
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).await.unwrap();
+    assert!(
+        raw.starts_with("HTTP/1.1 403"),
+        "proxied open-console must return 403 Forbidden: {raw}"
+    );
+}

@@ -451,6 +451,17 @@ impl DeviceStore {
         grant: &str,
         label: &str,
     ) -> Result<EnrollmentResult, DeviceAuthError> {
+        self.enroll_with_replace(grant, label, None).await
+    }
+
+    /// Enrolls a new device and, when `replace_device_id` is supplied and belongs to the same
+    /// user, revokes the superseded device atomically so re-pairing never leaves duplicate rows.
+    pub async fn enroll_with_replace(
+        &self,
+        grant: &str,
+        label: &str,
+        replace_device_id: Option<Uuid>,
+    ) -> Result<EnrollmentResult, DeviceAuthError> {
         self.ensure_migrated().await?;
         let user_id = self
             .take_grant(grant)
@@ -497,6 +508,31 @@ impl DeviceStore {
                 .execute(pool)
                 .await
                 .map_err(db_err)?;
+            }
+        }
+
+        if let Some(old_id) = replace_device_id
+            && old_id != device_id
+        {
+            match &self.backend {
+                Backend::Sqlite(pool) => {
+                    let _ = sqlx::query(
+                        "UPDATE devices SET revoked = 1 WHERE device_id = ? AND user_id = ?",
+                    )
+                    .bind(old_id.to_string())
+                    .bind(&user_id)
+                    .execute(pool)
+                    .await;
+                }
+                Backend::Postgres(pool) => {
+                    let _ = sqlx::query(
+                        "UPDATE devices SET revoked = TRUE WHERE device_id = $1 AND user_id = $2",
+                    )
+                    .bind(old_id)
+                    .bind(&user_id)
+                    .execute(pool)
+                    .await;
+                }
             }
         }
 

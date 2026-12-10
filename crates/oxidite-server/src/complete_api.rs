@@ -2,11 +2,12 @@
 
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{ConnectInfo, Query, State},
     http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -535,6 +536,7 @@ fn complete_commands(prefix: &str) -> Vec<CompletionItem> {
 
 pub async fn complete_handler(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Query(q): Query<CompleteQuery>,
 ) -> Result<Json<CompleteResponse>, StatusCode> {
@@ -543,7 +545,14 @@ pub async fn complete_handler(
         .rate_limit_per_minute
         .saturating_mul(5)
         .max(COMPLETE_RATE_LIMIT_MIN);
-    let user_id = check_auth_with_limit(&state, &headers, "complete", complete_limit).await?;
+    let user_id = check_auth_with_limit(
+        &state,
+        peer.map(|c| c.0),
+        &headers,
+        "complete",
+        complete_limit,
+    )
+    .await?;
     let Some(cwd) = resolve_session_cwd(&state, &user_id, q.session.as_deref()).await? else {
         return Ok(Json(CompleteResponse {
             replace_start: 0,
