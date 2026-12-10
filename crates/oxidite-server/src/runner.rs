@@ -92,6 +92,23 @@ fn generate_csprng_token() -> String {
     out
 }
 
+/// Returns the resolved Windows principal (`DOMAIN\USER` or `USER`) for NTFS ACL scoping.
+#[cfg(windows)]
+fn current_windows_principal() -> Option<String> {
+    let user = std::env::var("USERNAME").ok()?.trim().to_string();
+    if user.is_empty() {
+        return None;
+    }
+    match std::env::var("USERDOMAIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(dom) => Some(format!("{dom}\\{user}")),
+        None => Some(user),
+    }
+}
+
 fn restrict_token_file_permissions(path: &Path) {
     #[cfg(unix)]
     {
@@ -102,10 +119,10 @@ fn restrict_token_file_permissions(path: &Path) {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if let Ok(user) = std::env::var("USERNAME")
-            && !user.trim().is_empty()
-        {
-            let grant = format!("{}:(R,W)", user.trim());
+        // Grant Full Control (F) strictly to the current user (includes Read, Write, Delete, Rename)
+        // so the owner can rotate or replace gateway.token without NTFS Access Denied lockouts.
+        if let Some(principal) = current_windows_principal() {
+            let grant = format!("{principal}:(F)");
             let _ = std::process::Command::new("icacls.exe")
                 .args([
                     path.to_string_lossy().as_ref(),
@@ -119,6 +136,61 @@ fn restrict_token_file_permissions(path: &Path) {
                 .status();
         }
     }
+}
+
+/// Loads `KEY=VALUE` pairs from a `.env` file without overwriting existing process environment variables.
+/// Returns the number of variables applied.
+pub fn load_dotenv_file(path: &Path) -> usize {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    let mut loaded = 0usize;
+    for raw_line in contents.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line = trimmed
+            .strip_prefix("export ")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            continue;
+        }
+        if std::env::var_os(key).is_some() {
+            continue;
+        }
+        let mut val = raw_val.trim();
+        if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            val = &val[1..val.len() - 1];
+        } else if let Some((before_comment, _)) = val.split_once(" #") {
+            val = before_comment.trim_end();
+        }
+        // Called once at CLI startup before spawning Tokio worker threads.
+        unsafe {
+            std::env::set_var(key, val);
+        }
+        loaded += 1;
+    }
+    loaded
+}
+
+/// Loads `.env` from the current working directory and `~/.oxidite/.env` if present.
+pub fn load_dotenv_from_default_locations() {
+    let _ = load_dotenv_file(Path::new(".env"));
+    let home_env = default_oxidite_dir().join(".env");
+    let _ = load_dotenv_file(&home_env);
+}
+
+/// Resolves the active persisted gateway token path (`OXIDITE_TOKEN_FILE` or `~/.oxidite/gateway.token`).
+pub fn resolved_token_file_path() -> PathBuf {
+    default_token_file_path()
 }
 
 /// Loads the persisted gateway master token from `path`, or atomically generates and persists
@@ -139,6 +211,16 @@ pub fn load_or_create_persisted_token(path: &Path) -> Result<(String, bool)> {
     }
 
     let generated = generate_csprng_token();
+    write_token_atomically(path, &generated)?;
+    Ok((generated, true))
+}
+
+fn write_token_atomically(path: &Path, token: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
     let tmp_name = format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -147,29 +229,35 @@ pub fn load_or_create_persisted_token(path: &Path) -> Result<(String, bool)> {
         uuid::Uuid::new_v4()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    std::fs::write(
-        &tmp_path,
-        format!(
-            "{generated}
-"
-        ),
-    )?;
+    std::fs::write(&tmp_path, format!("{token}\n"))?;
     restrict_token_file_permissions(&tmp_path);
+    // Ensure any pre-existing target file has owner Full Control so atomic replace never fails.
+    if path.exists() {
+        restrict_token_file_permissions(path);
+    }
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err.into());
     }
     restrict_token_file_permissions(path);
-    Ok((generated, true))
+    Ok(())
+}
+
+/// Atomically rotates the persisted gateway master token in `path` with a fresh 256-bit CSPRNG token.
+/// Previously paired `od1.` devices remain valid because they authenticate against the device database.
+pub fn rotate_persisted_token(path: &Path) -> Result<String> {
+    let generated = generate_csprng_token();
+    write_token_atomically(path, &generated)?;
+    Ok(generated)
 }
 
 pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<RunningGateway> {
-    let token = match std::env::var("OXIDITE_TOKEN")
+    let (token, loaded_existing_token_file) = match std::env::var("OXIDITE_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
-        Some(explicit) => explicit,
+        Some(explicit) => (explicit, false),
         None => {
             let token_path = default_token_file_path();
             match load_or_create_persisted_token(&token_path) {
@@ -178,14 +266,14 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
                         "Generated persistent gateway access token (saved to {}): {tok}",
                         token_path.display()
                     );
-                    tok
+                    (tok, false)
                 }
                 Ok((tok, false)) => {
                     println!(
                         "Loaded persistent gateway access token from {} (paired devices stay valid across restarts)",
                         token_path.display()
                     );
-                    tok
+                    (tok, true)
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -195,7 +283,7 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
                     );
                     let generated_token = generate_csprng_token();
                     println!("Generated gateway access token: {generated_token}");
-                    generated_token
+                    (generated_token, false)
                 }
             }
         }
@@ -269,6 +357,11 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
         )
     };
     devices.register_bootstrap_grant(&token, "admin").await;
+    if loaded_existing_token_file && let Ok(0) = devices.count_active_devices().await {
+        println!(
+            "No active paired devices found. Run `oxidited token` to display the bootstrap token for first-time pairing."
+        );
+    }
 
     let known_hosts_path = std::env::var("OXIDITE_KNOWN_HOSTS")
         .ok()
@@ -640,6 +733,51 @@ mod tests {
         assert_ne!(third, first);
         assert_eq!(third.len(), 68);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_persisted_token_replaces_existing_file_cleanly() {
+        let dir = std::env::temp_dir().join(format!("oxidite_rot_test_{}", uuid::Uuid::new_v4()));
+        let tok_path = dir.join("gateway.token");
+
+        let (first, _) = load_or_create_persisted_token(&tok_path).unwrap();
+        let rotated = rotate_persisted_token(&tok_path).unwrap();
+        assert_ne!(first, rotated);
+        assert!(rotated.starts_with("oxg_"));
+        assert_eq!(rotated.len(), 68);
+
+        let (loaded, created) = load_or_create_persisted_token(&tok_path).unwrap();
+        assert!(!created);
+        assert_eq!(loaded, rotated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dotenv_loader_parses_values_without_overwriting_existing_env() {
+        let dir = std::env::temp_dir().join(format!("oxidite_dotenv_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env_path = dir.join(".env");
+        let unique_key = format!("OXIDITE_TEST_DOTENV_{}", uuid::Uuid::new_v4().simple());
+        let preset_key = format!("OXIDITE_TEST_PRESET_{}", uuid::Uuid::new_v4().simple());
+        unsafe {
+            std::env::set_var(&preset_key, "from_process");
+        }
+        std::fs::write(
+            &env_path,
+            format!("# comment\n{unique_key}=\"hello-world\"\nexport {preset_key}=from_file\n"),
+        )
+        .unwrap();
+
+        let count = load_dotenv_file(&env_path);
+        assert!(count >= 1);
+        assert_eq!(std::env::var(&unique_key).unwrap(), "hello-world");
+        assert_eq!(std::env::var(&preset_key).unwrap(), "from_process");
+
+        unsafe {
+            std::env::remove_var(&unique_key);
+            std::env::remove_var(&preset_key);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

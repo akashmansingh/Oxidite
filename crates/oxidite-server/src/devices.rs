@@ -700,6 +700,99 @@ impl DeviceStore {
         }
     }
 
+    /// Counts all active (non-revoked) enrolled devices across the store.
+    pub async fn count_active_devices(&self) -> Result<i64, DeviceAuthError> {
+        self.ensure_migrated().await?;
+        match &self.backend {
+            Backend::Sqlite(pool) => {
+                let row = sqlx::query("SELECT COUNT(*) AS cnt FROM devices WHERE revoked = 0")
+                    .fetch_one(pool)
+                    .await
+                    .map_err(db_err)?;
+                row.try_get("cnt").map_err(db_err)
+            }
+            Backend::Postgres(pool) => {
+                let row = sqlx::query("SELECT COUNT(*) AS cnt FROM devices WHERE revoked = FALSE")
+                    .fetch_one(pool)
+                    .await
+                    .map_err(db_err)?;
+                row.try_get("cnt").map_err(db_err)
+            }
+        }
+    }
+
+    /// Lists devices for a user, optionally including revoked devices for filtered queries.
+    pub async fn list_for_user_with_revoked(
+        &self,
+        user_id: &str,
+        include_revoked: bool,
+    ) -> Result<Vec<DeviceInfo>, DeviceAuthError> {
+        if !include_revoked {
+            return self.list_for_user(user_id).await;
+        }
+        self.ensure_migrated().await?;
+        let mut devices = Vec::new();
+        match &self.backend {
+            Backend::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    "SELECT device_id, user_id, label, created_at, last_seen_at, revoked
+                     FROM devices
+                     WHERE user_id = ?
+                     ORDER BY created_at DESC",
+                )
+                .bind(user_id)
+                .fetch_all(pool)
+                .await
+                .map_err(db_err)?;
+                for r in rows {
+                    let id_str: String = r.try_get("device_id").map_err(db_err)?;
+                    let Ok(device_id) = Uuid::parse_str(&id_str) else {
+                        continue;
+                    };
+                    devices.push(DeviceInfo {
+                        device_id,
+                        user_id: r.try_get("user_id").map_err(db_err)?,
+                        label: r.try_get("label").map_err(db_err)?,
+                        created_at_secs: r.try_get::<i64, _>("created_at").map_err(db_err)?.max(0)
+                            as u64,
+                        last_seen_at_secs: r
+                            .try_get::<Option<i64>, _>("last_seen_at")
+                            .map_err(db_err)?
+                            .map(|v| v.max(0) as u64),
+                        revoked: r.try_get::<i64, _>("revoked").map_err(db_err)? != 0,
+                    });
+                }
+            }
+            Backend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT device_id, user_id, label, created_at, last_seen_at, revoked
+                     FROM devices
+                     WHERE user_id = $1
+                     ORDER BY created_at DESC",
+                )
+                .bind(user_id)
+                .fetch_all(pool)
+                .await
+                .map_err(db_err)?;
+                for r in rows {
+                    devices.push(DeviceInfo {
+                        device_id: r.try_get("device_id").map_err(db_err)?,
+                        user_id: r.try_get("user_id").map_err(db_err)?,
+                        label: r.try_get("label").map_err(db_err)?,
+                        created_at_secs: r.try_get::<i64, _>("created_at").map_err(db_err)?.max(0)
+                            as u64,
+                        last_seen_at_secs: r
+                            .try_get::<Option<i64>, _>("last_seen_at")
+                            .map_err(db_err)?
+                            .map(|v| v.max(0) as u64),
+                        revoked: r.try_get("revoked").map_err(db_err)?,
+                    });
+                }
+            }
+        }
+        Ok(devices)
+    }
+
     /// Lists all active (non-revoked) devices for a user.
     pub async fn list_for_user(&self, user_id: &str) -> Result<Vec<DeviceInfo>, DeviceAuthError> {
         self.ensure_migrated().await?;

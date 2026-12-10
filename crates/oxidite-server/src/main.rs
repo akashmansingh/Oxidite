@@ -1,8 +1,67 @@
 use anyhow::Result;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn handle_cli_subcommand() -> Result<bool> {
+    let mut args = std::env::args().skip(1);
+    let Some(cmd) = args.next() else {
+        return Ok(false);
+    };
+    match cmd.as_str() {
+        "token" => {
+            if let Ok(explicit) = std::env::var("OXIDITE_TOKEN")
+                && !explicit.trim().is_empty()
+            {
+                println!("{}", explicit.trim());
+                return Ok(true);
+            }
+            let path = oxidite_server::runner::resolved_token_file_path();
+            let (tok, created) = oxidite_server::runner::load_or_create_persisted_token(&path)?;
+            if created {
+                eprintln!("Created new persistent gateway token at {}", path.display());
+            }
+            println!("{tok}");
+            Ok(true)
+        }
+        "rotate-token" => {
+            let path = oxidite_server::runner::resolved_token_file_path();
+            let tok = oxidite_server::runner::rotate_persisted_token(&path)?;
+            println!("Rotated persistent gateway token at {}:", path.display());
+            println!("{tok}");
+            println!(
+                "Existing paired devices (od1. + Local Vault PIN) remain valid. Restart oxidited for the new master token to take effect."
+            );
+            Ok(true)
+        }
+        "-h" | "--help" | "help" => {
+            println!("oxidited {}", env!("CARGO_PKG_VERSION"));
+            println!();
+            println!("Usage:");
+            println!("  oxidited                Start the Oxidite session gateway");
+            println!("  oxidited token          Print the persistent gateway bootstrap token");
+            println!("  oxidited rotate-token   Rotate gateway.token (keeps paired devices valid)");
+            Ok(true)
+        }
+        other => {
+            anyhow::bail!("Unknown command '{other}'. Run `oxidited --help` for usage.");
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    // Load optional `.env` before spinning up Tokio worker threads (safe single-threaded env mutation).
+    oxidite_server::runner::load_dotenv_from_default_locations();
+
+    if handle_cli_subcommand()? {
+        return Ok(());
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_server())
+}
+
+async fn run_server() -> Result<()> {
     let default_log_dir = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .map(|h| std::path::Path::new(&h).join(".oxidite").join("logs"))

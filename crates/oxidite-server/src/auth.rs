@@ -147,6 +147,19 @@ impl UserStore {
         None
     }
 
+    /// Returns the assigned [`UserRole`] for `user_id` (defaults to [`UserRole::User`]).
+    pub fn role_for_user_id(&self, user_id: &str) -> UserRole {
+        if user_id == "admin" {
+            return UserRole::Admin;
+        }
+        let users = self.users.read().unwrap();
+        users
+            .values()
+            .find(|u| u.id == user_id)
+            .map(|u| u.role.clone())
+            .unwrap_or(UserRole::User)
+    }
+
     /// Claims session ownership for a user.
     pub fn set_session_owner(&self, session_id: SessionId, user_id: &str) {
         self.session_owners

@@ -280,10 +280,15 @@ pub async fn renew_session_lease_fenced(
 }
 
 /// Atomically claims an orphaned SSH+tmux session for `adopting_node_id` using CAS + epoch bump.
+///
+/// Enforces ownership authorization (`is_admin || s.owner_user_id == caller_user_id`) inside the
+/// SQL `WHERE` predicate so an unauthorized user can NEVER mutate or kill another user's orphan.
 pub async fn try_claim_orphaned_session(
     pool: &PgPool,
     session_id: &str,
     adopting_node_id: &str,
+    caller_user_id: &str,
+    is_admin: bool,
 ) -> Result<AdoptableSshTarget, AdoptionError> {
     let row = sqlx::query(
         r#"
@@ -297,6 +302,7 @@ pub async fn try_claim_orphaned_session(
           AND s.adoption_state IN ('active', 'adopting')
           AND s.ssh_host IS NOT NULL
           AND s.tmux_session_name IS NOT NULL
+          AND ($5::BOOLEAN OR s.owner_user_id = $6)
           AND (
               s.lease_expires_at < NOW()
               OR NOT EXISTS (
@@ -320,6 +326,8 @@ pub async fn try_claim_orphaned_session(
     .bind(adopting_node_id)
     .bind(DEFAULT_SESSION_LEASE_SECS)
     .bind(DEFAULT_NODE_STALE_SECS)
+    .bind(is_admin)
+    .bind(caller_user_id)
     .fetch_optional(pool)
     .await?;
 

@@ -2,7 +2,9 @@
 
 #![allow(clippy::collapsible_if, clippy::useless_conversion)]
 
+pub mod api_error;
 pub mod auth;
+pub mod authz;
 pub mod cluster;
 pub mod cluster_adoption;
 pub mod complete_api;
@@ -56,6 +58,9 @@ pub(crate) fn graceful_shutdown_notify() -> &'static Arc<tokio::sync::Notify> {
     static SHUTDOWN: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
     SHUTDOWN.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
 }
+
+const WS_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+static PRE_AUTH_WS_HANDSHAKES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
 
 fn origin_policy_for(state: &AppState) -> origin_guard::OriginPolicy {
     origin_guard::OriginPolicy::from_csv(&state.security.allowed_origins.join(","))
@@ -225,45 +230,52 @@ pub fn create_app(state: AppState) -> Router {
         ])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
 
+    let api_routes = || {
+        Router::new()
+            .route("/version", get(api_version_handler))
+            .route("/login", post(login_handler))
+            .route("/admin/shutdown", post(admin_shutdown_handler))
+            .route("/sessions", get(list_sessions))
+            .route("/sessions/:id/suspend", post(suspend_session_handler))
+            .route("/sessions/:id", delete(kill_session_handler))
+            .route("/nodes", get(list_nodes_handler))
+            .route("/sessions/:id/share", post(create_share_handler))
+            .route("/shares/:token", delete(revoke_share_handler))
+            .route("/devices/enroll", post(enroll_device_handler))
+            .route("/devices/grant", post(issue_device_grant_handler))
+            .route("/devices", get(list_devices_handler))
+            .route(
+                "/devices/:id",
+                patch(rename_device_handler).delete(revoke_device_handler),
+            )
+            .route("/runtime/shells", get(runtime_shells_handler))
+            .route("/runtime/device-hint", get(runtime_device_hint_handler))
+            .route(
+                "/settings",
+                get(settings::get_settings_handler).put(settings::put_settings_handler),
+            )
+            .route("/fs/list", get(fs_list_handler))
+            .route("/fs/read", get(fs_read_handler))
+            .route("/project/scan", get(api_project_scan))
+            .route("/git/changes", get(git_api::git_changes_handler))
+            .route("/git/diff", get(git_api::git_diff_handler))
+            .route("/git/log", get(git_api::git_log_handler))
+            .route("/git/stage", post(git_api::git_stage_handler))
+            .route("/git/commit", post(git_api::git_commit_handler))
+            .route("/git/branches", get(git_api::git_branches_handler))
+            .route("/git/checkout", post(git_api::git_checkout_handler))
+            .route("/git/fetch", post(git_api::git_fetch_handler))
+            .route("/git/pull", post(git_api::git_pull_handler))
+            .route("/git/push", post(git_api::git_push_handler))
+            .route("/complete", get(complete_api::complete_handler))
+    };
+
     Router::new()
         .route("/health", get(health_check))
         .route("/ready", get(metrics::readiness_handler))
         .route("/metrics", get(metrics::prometheus_metrics_handler))
-        .route("/api/login", post(login_handler))
-        .route("/api/admin/shutdown", post(admin_shutdown_handler))
-        .route("/api/sessions", get(list_sessions))
-        .route("/api/sessions/:id/suspend", post(suspend_session_handler))
-        .route("/api/sessions/:id", delete(kill_session_handler))
-        .route("/api/nodes", get(list_nodes_handler))
-        .route("/api/sessions/:id/share", post(create_share_handler))
-        .route("/api/shares/:token", delete(revoke_share_handler))
-        .route("/api/devices/enroll", post(enroll_device_handler))
-        .route("/api/devices/grant", post(issue_device_grant_handler))
-        .route("/api/devices", get(list_devices_handler))
-        .route(
-            "/api/devices/:id",
-            patch(rename_device_handler).delete(revoke_device_handler),
-        )
-        .route("/api/runtime/shells", get(runtime_shells_handler))
-        .route("/api/runtime/device-hint", get(runtime_device_hint_handler))
-        .route(
-            "/api/settings",
-            get(settings::get_settings_handler).put(settings::put_settings_handler),
-        )
-        .route("/api/fs/list", get(fs_list_handler))
-        .route("/api/fs/read", get(fs_read_handler))
-        .route("/api/project/scan", get(api_project_scan))
-        .route("/api/git/changes", get(git_api::git_changes_handler))
-        .route("/api/git/diff", get(git_api::git_diff_handler))
-        .route("/api/git/log", get(git_api::git_log_handler))
-        .route("/api/git/stage", post(git_api::git_stage_handler))
-        .route("/api/git/commit", post(git_api::git_commit_handler))
-        .route("/api/git/branches", get(git_api::git_branches_handler))
-        .route("/api/git/checkout", post(git_api::git_checkout_handler))
-        .route("/api/git/fetch", post(git_api::git_fetch_handler))
-        .route("/api/git/pull", post(git_api::git_pull_handler))
-        .route("/api/git/push", post(git_api::git_push_handler))
-        .route("/api/complete", get(complete_api::complete_handler))
+        .nest("/api/v1", api_routes())
+        .nest("/api", api_routes())
         .route("/ws", get(ws_handler))
         .fallback(embedded_web::serve_embedded_web)
         .layer(middleware::from_fn_with_state(
@@ -304,6 +316,12 @@ async fn route_metrics_middleware(
             response.headers_mut().insert(header::CACHE_CONTROL, val);
         }
     }
+    if route_class == routing::RouteClass::Api {
+        response.headers_mut().insert(
+            header::HeaderName::from_static(api_error::API_VERSION_HEADER),
+            header::HeaderValue::from_static(api_error::API_CURRENT_VERSION),
+        );
+    }
 
     response
 }
@@ -312,25 +330,37 @@ async fn health_check() -> &'static str {
     "OK"
 }
 
+#[derive(Serialize)]
+struct ApiVersionResponse {
+    api_version: &'static str,
+    server_version: &'static str,
+    protocol_version: u16,
+    base_paths: [&'static str; 2],
+}
+
+async fn api_version_handler() -> Json<ApiVersionResponse> {
+    Json(ApiVersionResponse {
+        api_version: "v1",
+        server_version: env!("CARGO_PKG_VERSION"),
+        protocol_version: PROTOCOL_VERSION,
+        base_paths: ["/api/v1", "/api"],
+    })
+}
+
 async fn admin_shutdown_handler(
     State(state): State<AppState>,
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
-) -> StatusCode {
+) -> Result<StatusCode, api_error::ApiError> {
     if !peer.is_some_and(|p| p.0.ip().is_loopback()) {
-        return StatusCode::FORBIDDEN;
+        return Err(api_error::ApiError::forbidden(
+            "Daemon shutdown is restricted to loopback callers",
+        ));
     }
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .map(str::trim)
-        .unwrap_or("");
-    if !security::is_master_token(token, &state.token) {
-        return StatusCode::UNAUTHORIZED;
-    }
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    authz::authorize(&principal, authz::Action::AdminShutdown)?;
     graceful_shutdown_notify().notify_waiters();
-    StatusCode::ACCEPTED
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn login_handler(
@@ -338,7 +368,7 @@ async fn login_handler(
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
     Json(payload): Json<LoginRequest>,
-) -> Result<Json<LoginResponse>, StatusCode> {
+) -> Result<Json<LoginResponse>, api_error::ApiError> {
     let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "login");
 
     if !state.rate_limiter.check_limit(
@@ -350,7 +380,9 @@ async fn login_handler(
             reason: "Rate limit exceeded on login",
             remote_ip: &rl_key,
         });
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(api_error::ApiError::rate_limited(
+            "Too many login attempts; please wait before retrying",
+        ));
     }
 
     let ttl = Duration::from_secs(3600);
@@ -375,43 +407,33 @@ async fn login_handler(
             success: false,
             remote_ip: &rl_key,
         });
-        Err(StatusCode::UNAUTHORIZED)
+        Err(api_error::ApiError::unauthorized(
+            "Invalid username or password",
+        ))
     }
 }
 
 async fn create_share_handler(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
     Json(payload): Json<CreateShareRequest>,
-) -> Result<Json<CreateShareResponse>, StatusCode> {
-    let auth_header = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok());
-
-    let sid = match uuid::Uuid::parse_str(&session_id) {
-        Ok(s) => s,
-        Err(_) => return Err(StatusCode::BAD_REQUEST),
-    };
-
-    let user_id = if let Some(h) = auth_header {
-        let token = h.strip_prefix("Bearer ").unwrap_or(h).trim();
-        if let Ok(principal) = state.devices.authenticate(token).await {
-            principal.user_id
-        } else if let Some(uid) = state.auth.validate_token(token) {
-            uid
-        } else if security::is_master_token(token, &state.token) {
-            "admin".to_string()
-        } else {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-    } else {
-        return Err(StatusCode::UNAUTHORIZED);
-    };
-
-    if user_id != "admin" && !state.auth.is_session_owner(sid, &user_id) {
-        return Err(StatusCode::FORBIDDEN);
+) -> Result<Json<CreateShareResponse>, api_error::ApiError> {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "share");
+    if !state
+        .rate_limiter
+        .check_limit(&rl_key, 30, Duration::from_secs(60))
+    {
+        return Err(api_error::ApiError::rate_limited(
+            "Too many share creation requests",
+        ));
     }
+    let sid = uuid::Uuid::parse_str(&session_id)
+        .map_err(|_| api_error::ApiError::bad_request("Invalid session UUID"))?;
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    let owner_matches = state.auth.is_session_owner(sid, &principal.user_id);
+    authz::authorize(&principal, authz::Action::CreateShare { owner_matches })?;
 
     let mode = match payload.mode.as_deref() {
         Some("writer") | Some("Writer") => AttachMode::Writer,
@@ -421,10 +443,12 @@ async fn create_share_handler(
         .ttl_secs
         .unwrap_or(3600)
         .clamp(share::MIN_SHARE_TTL_SECS, share::MAX_SHARE_TTL_SECS);
-    let share =
-        state
-            .shares
-            .create_share_for_owner(sid, &user_id, mode, Duration::from_secs(ttl_secs));
+    let share = state.shares.create_share_for_owner(
+        sid,
+        &principal.user_id,
+        mode,
+        Duration::from_secs(ttl_secs),
+    );
 
     Ok(Json(CreateShareResponse {
         token: share.token,
@@ -441,21 +465,28 @@ async fn revoke_share_handler(
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
     Path(token): Path<String>,
-) -> StatusCode {
+) -> Result<StatusCode, api_error::ApiError> {
     let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "share");
     if !state
         .rate_limiter
         .check_limit(&rl_key, 30, Duration::from_secs(60))
     {
-        return StatusCode::TOO_MANY_REQUESTS;
+        return Err(api_error::ApiError::rate_limited(
+            "Too many share revocation requests",
+        ));
     }
-    let Ok(user_id) = authorize_session_rest(&state, &headers).await else {
-        return StatusCode::UNAUTHORIZED;
-    };
-    if state.shares.revoke_share_for_user(&token, &user_id) {
-        StatusCode::NO_CONTENT
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    let owner_key = if principal.is_admin() {
+        "admin"
     } else {
-        StatusCode::NOT_FOUND
+        principal.user_id.as_str()
+    };
+    if state.shares.revoke_share_for_user(&token, owner_key) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(api_error::ApiError::not_found(
+            "Share token not found or not owned by caller",
+        ))
     }
 }
 
@@ -583,33 +614,64 @@ async fn issue_device_grant_handler(
     }
 }
 
+#[derive(Deserialize, Default)]
+pub struct ListDevicesQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub revoked: Option<bool>,
+    pub q: Option<String>,
+    pub envelope: Option<bool>,
+}
+
 async fn list_devices_handler(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<devices::DeviceInfo>>, StatusCode> {
-    let auth_header = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok());
-
-    let user_id = if let Some(h) = auth_header {
-        let token = h.strip_prefix("Bearer ").unwrap_or(h).trim();
-        if let Ok(principal) = state.devices.authenticate(token).await {
-            principal.user_id
-        } else if let Some(uid) = state.auth.validate_token(token) {
-            uid
-        } else if security::is_master_token(token, &state.token) {
-            "admin".to_string()
-        } else {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-    } else {
-        return Err(StatusCode::UNAUTHORIZED);
-    };
-
-    match state.devices.list_for_user(&user_id).await {
-        Ok(devices) => Ok(Json(devices)),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    axum::extract::Query(query): axum::extract::Query<ListDevicesQuery>,
+) -> Result<Response, api_error::ApiError> {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "devices_list");
+    if !state.rate_limiter.check_limit(
+        &rl_key,
+        state.security.rate_limit_per_minute,
+        Duration::from_secs(60),
+    ) {
+        return Err(api_error::ApiError::rate_limited(
+            "Rate limit exceeded on devices endpoint",
+        ));
     }
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    authz::authorize(&principal, authz::Action::ListDevices)?;
+
+    let include_revoked = query.revoked == Some(true);
+    let mut devices = state
+        .devices
+        .list_for_user_with_revoked(&principal.user_id, include_revoked)
+        .await
+        .map_err(|_| api_error::ApiError::internal("Failed to query paired devices"))?;
+
+    if let Some(rev) = query.revoked {
+        devices.retain(|d| d.revoked == rev);
+    }
+    if let Some(ref q) = query.q {
+        let needle = q.trim().to_ascii_lowercase();
+        if !needle.is_empty() {
+            devices.retain(|d| {
+                d.label.to_ascii_lowercase().contains(&needle)
+                    || d.device_id
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || d.user_id.to_ascii_lowercase().contains(&needle)
+            });
+        }
+    }
+
+    Ok(api_error::paginated_json_response(
+        devices,
+        query.limit,
+        query.offset,
+        query.envelope.unwrap_or(false),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -700,41 +762,35 @@ fn local_machine_hostname() -> Option<String> {
 
 async fn revoke_device_handler(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     Path(device_id_str): Path<String>,
     headers: HeaderMap,
-) -> StatusCode {
-    let auth_header = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok());
+) -> Result<StatusCode, api_error::ApiError> {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "device_revoke");
+    if !state
+        .rate_limiter
+        .check_limit(&rl_key, 30, Duration::from_secs(60))
+    {
+        return Err(api_error::ApiError::rate_limited(
+            "Too many device revocation requests",
+        ));
+    }
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    let device_id = uuid::Uuid::parse_str(&device_id_str)
+        .map_err(|_| api_error::ApiError::bad_request("Invalid device UUID"))?;
 
-    let user_id = if let Some(h) = auth_header {
-        let token = h.strip_prefix("Bearer ").unwrap_or(h).trim();
-        if let Ok(principal) = state.devices.authenticate(token).await {
-            principal.user_id
-        } else if let Some(uid) = state.auth.validate_token(token) {
-            uid
-        } else if security::is_master_token(token, &state.token) {
-            "admin".to_string()
-        } else {
-            return StatusCode::UNAUTHORIZED;
-        }
-    } else {
-        return StatusCode::UNAUTHORIZED;
-    };
-
-    let device_id = match uuid::Uuid::parse_str(&device_id_str) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST,
-    };
-
-    match state.devices.revoke(&user_id, device_id).await {
+    match state.devices.revoke(&principal.user_id, device_id).await {
         Ok(()) => {
             state.device_connections.close_local(device_id);
-            StatusCode::NO_CONTENT
+            Ok(StatusCode::NO_CONTENT)
         }
-        Err(devices::DeviceAuthError::NotFound) => StatusCode::NOT_FOUND,
-        Err(devices::DeviceAuthError::Unauthorized) => StatusCode::UNAUTHORIZED,
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        Err(devices::DeviceAuthError::NotFound) => {
+            Err(api_error::ApiError::not_found("Device not found"))
+        }
+        Err(devices::DeviceAuthError::Unauthorized) => Err(api_error::ApiError::unauthorized(
+            "You do not own this device",
+        )),
+        Err(_) => Err(api_error::ApiError::internal("Failed to revoke device")),
     }
 }
 
@@ -961,28 +1017,36 @@ async fn runtime_shells_handler(
     Ok(Json(capabilities))
 }
 
+#[derive(Deserialize, Default)]
+pub struct ListSessionsQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub state: Option<String>,
+    pub node_id: Option<String>,
+    pub q: Option<String>,
+    pub envelope: Option<bool>,
+}
+
 async fn list_sessions(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<SessionInfo>>, StatusCode> {
-    let auth_header = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok());
-
-    let user_id = if let Some(h) = auth_header {
-        let token = h.strip_prefix("Bearer ").unwrap_or(h).trim();
-        if let Ok(principal) = state.devices.authenticate(token).await {
-            principal.user_id
-        } else if let Some(uid) = state.auth.validate_token(token) {
-            uid
-        } else if security::is_master_token(token, &state.token) {
-            "admin".to_string()
-        } else {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-    } else {
-        return Err(StatusCode::UNAUTHORIZED);
-    };
+    axum::extract::Query(query): axum::extract::Query<ListSessionsQuery>,
+) -> Result<Response, api_error::ApiError> {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "sessions_list");
+    if !state.rate_limiter.check_limit(
+        &rl_key,
+        state.security.rate_limit_per_minute,
+        Duration::from_secs(60),
+    ) {
+        return Err(api_error::ApiError::rate_limited(
+            "Rate limit exceeded on sessions endpoint",
+        ));
+    }
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    authz::authorize(&principal, authz::Action::ListSessions)?;
+    let user_id = principal.user_id.clone();
+    let is_admin = principal.is_admin();
 
     state.auth.prune_expired_tokens();
     let home_dir = std::env::var("USERPROFILE")
@@ -993,7 +1057,7 @@ async fn list_sessions(
     let all_ids = state.manager.list();
     let mut list = Vec::new();
     for id in all_ids {
-        if user_id != "admin" && !state.auth.is_session_owner(id, &user_id) {
+        if !is_admin && !state.auth.is_session_owner(id, &user_id) {
             continue;
         }
 
@@ -1107,7 +1171,7 @@ async fn list_sessions(
             pg_pool,
             &state.node_id,
             Some(&user_id),
-            user_id == "admin",
+            is_admin,
             &overlays,
         )
         .await
@@ -1145,7 +1209,48 @@ async fn list_sessions(
         }
     }
 
-    Ok(Json(list))
+    if let Some(ref st_filter) = query.state {
+        let target = st_filter.trim().to_ascii_lowercase();
+        if !target.is_empty() {
+            list.retain(|s| s.state.name().to_ascii_lowercase() == target);
+        }
+    }
+    if let Some(ref nid) = query.node_id {
+        let target = nid.trim();
+        if !target.is_empty() {
+            list.retain(|s| s.owner_node_id.as_deref() == Some(target));
+        }
+    }
+    if let Some(ref q) = query.q {
+        let needle = q.trim().to_ascii_lowercase();
+        if !needle.is_empty() {
+            list.retain(|s| {
+                s.id.to_ascii_lowercase().contains(&needle)
+                    || s.label
+                        .as_deref()
+                        .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                    || s.workspace
+                        .as_deref()
+                        .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                    || s.cwd
+                        .as_deref()
+                        .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                    || s.active_agent
+                        .as_deref()
+                        .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                    || s.agent_label
+                        .as_deref()
+                        .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+            });
+        }
+    }
+
+    Ok(api_error::paginated_json_response(
+        list,
+        query.limit,
+        query.offset,
+        query.envelope.unwrap_or(false),
+    ))
 }
 
 pub(crate) async fn authorize_rest_bearer(
@@ -1159,60 +1264,64 @@ async fn authorize_session_rest(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<String, StatusCode> {
-    let auth_header = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok());
-    let Some(h) = auth_header else {
-        return Err(StatusCode::UNAUTHORIZED);
-    };
-    let token = h.strip_prefix("Bearer ").unwrap_or(h).trim();
-    if let Ok(principal) = state.devices.authenticate(token).await {
-        Ok(principal.user_id)
-    } else if let Some(uid) = state.auth.validate_token(token) {
-        Ok(uid)
-    } else if security::is_master_token(token, &state.token) {
-        Ok("admin".to_string())
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
-    }
+    authz::authenticate_bearer(state, headers)
+        .await
+        .map(|p| p.user_id)
+        .map_err(|e| e.status)
 }
 
 async fn suspend_session_handler(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     Path(session_id_str): Path<String>,
     headers: HeaderMap,
-) -> StatusCode {
-    let Ok(user_id) = authorize_session_rest(&state, &headers).await else {
-        return StatusCode::UNAUTHORIZED;
-    };
-    let Ok(sid) = session_id_str.parse::<SessionId>() else {
-        return StatusCode::BAD_REQUEST;
-    };
-    if user_id != "admin" && !state.auth.is_session_owner(sid, &user_id) {
-        return StatusCode::FORBIDDEN;
+) -> Result<StatusCode, api_error::ApiError> {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "session_op");
+    if !state.rate_limiter.check_limit(
+        &rl_key,
+        state.security.rate_limit_per_minute,
+        Duration::from_secs(60),
+    ) {
+        return Err(api_error::ApiError::rate_limited(
+            "Rate limit exceeded on session operation",
+        ));
     }
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    let sid = session_id_str
+        .parse::<SessionId>()
+        .map_err(|_| api_error::ApiError::bad_request("Invalid session UUID"))?;
+    let owner_matches = state.auth.is_session_owner(sid, &principal.user_id);
+    authz::authorize(&principal, authz::Action::ManageSession { owner_matches })?;
     if let Some(handle) = state.manager.get(sid) {
         let _ = handle.tx.send(ActorCmd::Detach { client_id: None }).await;
-        StatusCode::NO_CONTENT
+        Ok(StatusCode::NO_CONTENT)
     } else {
-        StatusCode::NOT_FOUND
+        Err(api_error::ApiError::not_found("Session not found"))
     }
 }
 
 async fn kill_session_handler(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     Path(session_id_str): Path<String>,
     headers: HeaderMap,
-) -> StatusCode {
-    let Ok(user_id) = authorize_session_rest(&state, &headers).await else {
-        return StatusCode::UNAUTHORIZED;
-    };
-    let Ok(sid) = session_id_str.parse::<SessionId>() else {
-        return StatusCode::BAD_REQUEST;
-    };
-    if user_id != "admin" && !state.auth.is_session_owner(sid, &user_id) {
-        return StatusCode::FORBIDDEN;
+) -> Result<StatusCode, api_error::ApiError> {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "session_op");
+    if !state.rate_limiter.check_limit(
+        &rl_key,
+        state.security.rate_limit_per_minute,
+        Duration::from_secs(60),
+    ) {
+        return Err(api_error::ApiError::rate_limited(
+            "Rate limit exceeded on session operation",
+        ));
     }
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    let sid = session_id_str
+        .parse::<SessionId>()
+        .map_err(|_| api_error::ApiError::bad_request("Invalid session UUID"))?;
+    let owner_matches = state.auth.is_session_owner(sid, &principal.user_id);
+    authz::authorize(&principal, authz::Action::ManageSession { owner_matches })?;
     if let Some(handle) = state.manager.get(sid) {
         let _ = handle.tx.send(ActorCmd::Kill).await;
         state.manager.remove(sid);
@@ -1236,31 +1345,78 @@ async fn kill_session_handler(
                 cluster_adoption::mark_session_exited(pg_pool, &sid.to_string(), &state.node_id)
                     .await;
         }
-        StatusCode::NO_CONTENT
+        Ok(StatusCode::NO_CONTENT)
     } else {
-        StatusCode::NOT_FOUND
+        Err(api_error::ApiError::not_found("Session not found"))
     }
+}
+
+#[derive(Deserialize, Default)]
+pub struct ListNodesQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub healthy: Option<bool>,
+    pub q: Option<String>,
+    pub envelope: Option<bool>,
 }
 
 async fn list_nodes_handler(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<cluster_adoption::ClusterNodeInfo>>, StatusCode> {
-    if authorize_session_rest(&state, &headers).await.is_err() {
-        return Err(StatusCode::UNAUTHORIZED);
+    axum::extract::Query(query): axum::extract::Query<ListNodesQuery>,
+) -> Result<Response, api_error::ApiError> {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "nodes_list");
+    if !state.rate_limiter.check_limit(
+        &rl_key,
+        state.security.rate_limit_per_minute,
+        Duration::from_secs(60),
+    ) {
+        return Err(api_error::ApiError::rate_limited(
+            "Rate limit exceeded on nodes endpoint",
+        ));
     }
-    if let Some(pg_pool) = state.devices.pg_pool() {
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    authz::authorize(&principal, authz::Action::ViewClusterNodes)?;
+
+    let mut nodes = if let Some(pg_pool) = state.devices.pg_pool() {
         match cluster_adoption::list_cluster_nodes(pg_pool, &state.node_id).await {
-            Ok(nodes) if !nodes.is_empty() => return Ok(Json(nodes)),
-            _ => {}
+            Ok(list) if !list.is_empty() => list,
+            _ => vec![cluster_adoption::ClusterNodeInfo {
+                node_id: state.node_id.clone(),
+                peer_url: "local".to_string(),
+                healthy: true,
+                is_self: true,
+            }],
+        }
+    } else {
+        vec![cluster_adoption::ClusterNodeInfo {
+            node_id: state.node_id.clone(),
+            peer_url: "local".to_string(),
+            healthy: true,
+            is_self: true,
+        }]
+    };
+
+    if let Some(h) = query.healthy {
+        nodes.retain(|n| n.healthy == h);
+    }
+    if let Some(ref q) = query.q {
+        let needle = q.trim().to_ascii_lowercase();
+        if !needle.is_empty() {
+            nodes.retain(|n| {
+                n.node_id.to_ascii_lowercase().contains(&needle)
+                    || n.peer_url.to_ascii_lowercase().contains(&needle)
+            });
         }
     }
-    Ok(Json(vec![cluster_adoption::ClusterNodeInfo {
-        node_id: state.node_id.clone(),
-        peer_url: "local".to_string(),
-        healthy: true,
-        is_self: true,
-    }]))
+
+    Ok(api_error::paginated_json_response(
+        nodes,
+        query.limit,
+        query.offset,
+        query.envelope.unwrap_or(false),
+    ))
 }
 
 async fn ws_handler(
@@ -1292,7 +1448,14 @@ async fn ws_handler(
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    ws.on_upgrade(move |socket| handle_ws(socket, state))
+    let Ok(handshake_permit) = PRE_AUTH_WS_HANDSHAKES.try_acquire() else {
+        return api_error::ApiError::service_unavailable(
+            "Too many concurrent WebSocket handshakes; retry shortly",
+        )
+        .into_response();
+    };
+
+    ws.on_upgrade(move |socket| handle_ws(socket, state, handshake_permit))
 }
 
 /// Tells the client its bridge to the owning node died. The short pause lets the forwarder flush the
@@ -1309,11 +1472,26 @@ async fn report_remote_loss(server_tx: &mpsc::Sender<ServerMsg>, node: &str) {
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
-async fn handle_ws(mut socket: WebSocket, state: AppState) {
+async fn handle_ws(
+    mut socket: WebSocket,
+    state: AppState,
+    handshake_permit: tokio::sync::SemaphorePermit<'static>,
+) {
     let ws_start = std::time::Instant::now();
-    // Handshake: Expect ClientMsg::Hello first
-    let (user_id, shared_access, device_id, is_cluster) = match socket.recv().await {
-        Some(Ok(Message::Binary(bin))) => {
+    // Handshake: Expect ClientMsg::Hello within WS_HELLO_TIMEOUT (prevents pre-auth Slowloris)
+    let first_frame = tokio::time::timeout(WS_HELLO_TIMEOUT, socket.recv()).await;
+    let (user_id, shared_access, device_id, is_cluster) = match first_frame {
+        Err(_) => {
+            let err = pack_server_msg(&ServerMsg::Error {
+                code: ErrorCode::Unauthorized,
+                message: "Handshake timed out waiting for Hello".into(),
+            })
+            .unwrap_or_default();
+            let _ = socket.send(Message::Binary(err.into())).await;
+            let _ = socket.close().await;
+            return;
+        }
+        Ok(Some(Ok(Message::Binary(bin)))) => {
             match unpack_client_msg(&bin) {
                 Ok(ClientMsg::Hello {
                     protocol_version,
@@ -1389,11 +1567,13 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                 }
             }
         }
-        _ => {
+        Ok(_) => {
             let _ = socket.close().await;
             return;
         }
     };
+    // Release pre-auth handshake slot immediately after authentication succeeds.
+    drop(handshake_permit);
 
     // Send Welcome
     let welcome = pack_server_msg(&ServerMsg::Welcome {
@@ -2239,28 +2419,12 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                         pg_pool,
                         &session.to_string(),
                         &state.node_id,
+                        &user_id,
+                        user_id == "admin"
+                            || state.auth.role_for_user_id(&user_id) == auth::UserRole::Admin,
                     )
                     .await
                 {
-                    if user_id != "admin"
-                        && target.owner_user_id.as_deref() != Some(user_id.as_str())
-                    {
-                        let _ = cluster_adoption::mark_session_exited_fenced(
-                            pg_pool,
-                            &session.to_string(),
-                            &state.node_id,
-                            target.lease_epoch,
-                        )
-                        .await;
-                        let _ = server_tx
-                            .send(ServerMsg::Error {
-                                code: ErrorCode::Unauthorized,
-                                message: "You do not own this orphaned session".into(),
-                            })
-                            .await;
-                        continue;
-                    }
-
                     tracing::info!(
                         %session,
                         host = %target.ssh_host,
