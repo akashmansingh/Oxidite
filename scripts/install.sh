@@ -19,13 +19,14 @@ BIN_NAME="oxidited"
 VERSION="${OXIDITE_VERSION:-latest}"
 INSTALL_DIR="${OXIDITE_INSTALL_DIR:-}"
 UNINSTALL=0
+WITH_SYSTEMD=0
 
 usage() {
     cat <<EOF
 Oxidite Installer
 
 Usage:
-  install.sh [--version <tag>] [--install-dir <dir>] [--uninstall] [-h|--help]
+  install.sh [--version <tag>] [--install-dir <dir>] [--with-systemd] [--uninstall] [-h|--help]
 
 Examples:
   curl -sSfL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | bash
@@ -44,6 +45,10 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -ge 2 ] || { echo "Error: --install-dir requires a value" >&2; exit 1; }
             INSTALL_DIR="$2"
             shift 2
+            ;;
+        --with-systemd)
+            WITH_SYSTEMD=1
+            shift
             ;;
         --uninstall)
             UNINSTALL=1
@@ -224,5 +229,41 @@ case ":${PATH}:" in
         log "Add this line to your shell profile: export PATH=\"${TARGET_DIR}:\$PATH\""
         ;;
 esac
+
+if [ "$WITH_SYSTEMD" -eq 1 ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+        mkdir -p "$UNIT_DIR"
+        cat > "${UNIT_DIR}/oxidited.service" <<UNIT
+[Unit]
+Description=Oxidite Terminal Session Gateway
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${TARGET_DIR}/${BIN_NAME}
+Restart=on-failure
+RestartSec=3
+Environment=OXIDITE_HOST=127.0.0.1
+Environment=OXIDITE_PORT=3030
+Environment=OXIDITE_IDLE_SUSPEND_SECS=21600
+
+[Install]
+WantedBy=default.target
+UNIT
+        systemctl --user daemon-reload || true
+        systemctl --user enable --now oxidited.service || true
+        log "Enabled systemd user service: oxidited.service"
+    else
+        log "Note: systemctl not found; skipping systemd user service setup."
+    fi
+fi
+
+if ! command -v tailscale >/dev/null 2>&1; then
+    log "Tip: Install Tailscale (https://tailscale.com/download/linux) and run 'tailscale serve --bg 3030' for secure phone access."
+fi
+if ! command -v tmux >/dev/null 2>&1; then
+    log "Tip: Install 'tmux' on remote SSH targets to preserve sessions across network drops."
+fi
 
 log "Run '${BIN_NAME}' to start the gateway on http://127.0.0.1:3030"

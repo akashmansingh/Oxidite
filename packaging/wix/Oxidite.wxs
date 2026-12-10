@@ -1,13 +1,8 @@
 <!--
   WiX Toolset v4/v5/v6 per-user MSI packaging BOTH oxidited.exe and oxidite-console.exe,
-  plus Start Menu and Desktop shortcuts for Oxidite Console (no UAC elevation required).
-
-  Build with:
-    wix build packaging/wix/Oxidite.wxs ^
-      -d Version=0.2.0 ^
-      -d GatewayBinPath=target/release/oxidited.exe ^
-      -d ConsoleBinPath=target/release/oxidite-console.exe ^
-      -o dist/v0.2.0/oxidite-0.2.0-x64.msi
+  plus Start Menu & Desktop shortcuts with the Oxidite app icon (zero UAC elevation required).
+  On first launch, Oxidite Console automatically checks for missing prerequisites (Edge WebView2,
+  Tailscale) and guides non-technical users through 1-click winget installation.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
@@ -19,6 +14,13 @@
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of Oxidite is already installed." />
     <MediaTemplate EmbedCab="yes" />
+
+    <?ifdef var.IconPath ?>
+    <Icon Id="OxiditeAppIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="OxiditeAppIcon" />
+    <?endif ?>
+    <Property Id="ARPHELPLINK" Value="https://github.com/akashmansingh/Oxidite" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/akashmansingh/Oxidite" />
 
     <!-- Install binaries into %LOCALAPPDATA%\Oxidite\bin -->
     <StandardDirectory Id="LocalAppDataFolder">
@@ -62,12 +64,22 @@
 
     <!-- Start Menu shortcut (HKCU RegistryValue KeyPath required for per-user MSI ICE38/ICE43) -->
     <Component Id="ConsoleStartMenuShortcut" Directory="OxiditeStartMenuFolder" Guid="5A1D9F30-8C4E-4B21-9D17-6F0A32C8E445">
+      <?ifdef var.IconPath ?>
+      <Shortcut
+          Id="StartMenuOxiditeConsole"
+          Name="Oxidite Console"
+          Description="Oxidite Terminal Gateway Control Panel"
+          Target="[#OxiditeConsoleExe]"
+          WorkingDirectory="BinFolder"
+          Icon="OxiditeAppIcon" />
+      <?else ?>
       <Shortcut
           Id="StartMenuOxiditeConsole"
           Name="Oxidite Console"
           Description="Oxidite Terminal Gateway Control Panel"
           Target="[#OxiditeConsoleExe]"
           WorkingDirectory="BinFolder" />
+      <?endif ?>
       <RemoveFolder Id="RemoveOxiditeStartMenuFolder" On="uninstall" />
       <RegistryValue
           Root="HKCU"
@@ -80,12 +92,22 @@
 
     <!-- Desktop shortcut -->
     <Component Id="ConsoleDesktopShortcut" Directory="DesktopFolder" Guid="B47E1C82-3F9A-4D60-A128-9C5D73E1F209">
+      <?ifdef var.IconPath ?>
+      <Shortcut
+          Id="DesktopOxiditeConsole"
+          Name="Oxidite Console"
+          Description="Oxidite Terminal Gateway Control Panel"
+          Target="[#OxiditeConsoleExe]"
+          WorkingDirectory="BinFolder"
+          Icon="OxiditeAppIcon" />
+      <?else ?>
       <Shortcut
           Id="DesktopOxiditeConsole"
           Name="Oxidite Console"
           Description="Oxidite Terminal Gateway Control Panel"
           Target="[#OxiditeConsoleExe]"
           WorkingDirectory="BinFolder" />
+      <?endif ?>
       <RegistryValue
           Root="HKCU"
           Key="Software\AkashMansingh\Oxidite"

@@ -170,6 +170,10 @@ if ($BuildMsi) {
     if (Test-Path $WebView2LoaderBuilt) {
         $WixArgs += @("-d", "WebView2LoaderPath=$WebView2LoaderBuilt")
     }
+    $AppIconPath = Join-Path $RepoRoot "crates\oxidite-console\icons\icon.ico"
+    if (Test-Path $AppIconPath) {
+        $WixArgs += @("-d", "IconPath=$AppIconPath")
+    }
     & wix @WixArgs
     if ($LASTEXITCODE -ne 0) { throw "WiX MSI build failed" }
 
