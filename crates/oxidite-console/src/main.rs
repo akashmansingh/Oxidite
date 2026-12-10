@@ -289,9 +289,22 @@ fn gateway_base_url() -> String {
     format!("http://{host}:{port}")
 }
 
+const CMD_FAST_TIMEOUT: Duration = Duration::from_secs(12);
+const CMD_TAILSCALE_ACTION_TIMEOUT: Duration = Duration::from_secs(45);
+const CMD_WINGET_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Builds a hidden child command with all sensitive Oxidite secret env vars stripped
+/// so third-party utilities (`tailscale`, `winget`, `schtasks`, `icacls`, `reg`) never inherit secrets.
 fn hidden_command(program: &str) -> Command {
     let mut cmd = Command::new(program);
-    cmd.stdin(Stdio::null());
+    cmd.stdin(Stdio::null())
+        .env_remove("OXIDITE_TOKEN")
+        .env_remove("OXIDITE_DEVICE_TOKEN")
+        .env_remove("OXIDITE_CLUSTER_TOKEN")
+        .env_remove("OXIDITE_DATABASE_URL")
+        .env_remove("OXIDITE_DIRECTORY_URL")
+        .env_remove("POSTGRES_PASSWORD")
+        .env_remove("TEST_SSHD_PASSWORD");
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -300,13 +313,70 @@ fn hidden_command(program: &str) -> Command {
 }
 
 fn run_capture(program: &str, args: &[&str]) -> Result<(bool, String, String), String> {
-    let output = hidden_command(program)
+    run_capture_timeout(program, args, CMD_FAST_TIMEOUT)
+}
+
+/// Runs an external command with a hard wall-clock timeout and concurrent stdout/stderr draining
+/// (prevents pipe-buffer deadlocks and forever-hung diagnostics/installs).
+fn run_capture_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(bool, String, String), String> {
+    let mut child = hidden_command(program)
         .args(args)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Failed to launch '{program}': {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Ok((output.status.success(), stdout, stderr))
+
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe {
+            let _ = p.take(512 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe {
+            let _ = p.take(512 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(format!(
+                        "Command '{program}' timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting on '{program}': {e}"));
+            }
+        }
+    };
+
+    let stdout_bytes = out_thread.join().unwrap_or_default();
+    let stderr_bytes = err_thread.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+    Ok((status.success(), stdout, stderr))
 }
 
 /// Minimal zero-dependency HTTP/1.1 GET probe against loopback gateway endpoints.
@@ -985,26 +1055,32 @@ fn fix_diagnostic_issue_with_state(issue_id: &str, state: &ConsoleRuntimeState) 
             "Microsoft.EdgeWebView2Runtime",
             "Microsoft Edge WebView2 Runtime",
         ),
-        "connect_tailscale" => match run_capture("tailscale", &["up"]) {
-            Ok((ok, out, err)) => FixActionResult {
-                ok,
-                message: if ok {
-                    "Tailscale connected.".into()
-                } else {
-                    "Complete Tailscale sign-in in the browser window or check output.".into()
+        "connect_tailscale" => {
+            match run_capture_timeout("tailscale", &["up"], CMD_TAILSCALE_ACTION_TIMEOUT) {
+                Ok((ok, out, err)) => FixActionResult {
+                    ok,
+                    message: if ok {
+                        "Tailscale connected.".into()
+                    } else {
+                        "Complete Tailscale sign-in in the browser window or check output.".into()
+                    },
+                    output: combine_out_err(&out, &err),
                 },
-                output: combine_out_err(&out, &err),
-            },
-            Err(e) => FixActionResult {
-                ok: false,
-                message: e,
-                output: String::new(),
-            },
-        },
+                Err(e) => FixActionResult {
+                    ok: false,
+                    message: e,
+                    output: String::new(),
+                },
+            }
+        }
         "enable_tailscale_serve" => {
             let (_, port) = gateway_host_port();
             let port_str = port.to_string();
-            match run_capture("tailscale", &["serve", "--bg", &port_str]) {
+            match run_capture_timeout(
+                "tailscale",
+                &["serve", "--bg", &port_str],
+                CMD_TAILSCALE_ACTION_TIMEOUT,
+            ) {
                 Ok((ok, out, err)) => FixActionResult {
                     ok,
                     message: if ok {
@@ -1030,7 +1106,7 @@ fn fix_diagnostic_issue_with_state(issue_id: &str, state: &ConsoleRuntimeState) 
 }
 
 fn run_winget_install(pkg_id: &str, display_name: &str) -> FixActionResult {
-    match run_capture(
+    match run_capture_timeout(
         "winget",
         &[
             "install",
@@ -1040,6 +1116,7 @@ fn run_winget_install(pkg_id: &str, display_name: &str) -> FixActionResult {
             "--accept-package-agreements",
             "--accept-source-agreements",
         ],
+        CMD_WINGET_TIMEOUT,
     ) {
         Ok((ok, out, err)) => FixActionResult {
             ok,
@@ -1456,7 +1533,7 @@ fn open_url_in_default_browser(url: &str) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
+        hidden_command("open")
             .arg(trimmed)
             .spawn()
             .map_err(|e| format!("Failed to open browser: {e}"))?;
@@ -1465,7 +1542,7 @@ fn open_url_in_default_browser(url: &str) -> Result<(), String> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        Command::new("xdg-open")
+        hidden_command("xdg-open")
             .arg(trimmed)
             .spawn()
             .map_err(|e| format!("Failed to open browser: {e}"))?;
@@ -1675,10 +1752,92 @@ fn maybe_run_cli_setup() -> bool {
     true
 }
 
+#[cfg(windows)]
+struct SingleInstanceGuard(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Ensures only one Oxidite Console window runs per Windows user session.
+/// If another instance is already open, restores and focuses its window cleanly and returns `None`.
+#[cfg(windows)]
+fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *mut std::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowW(
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn ShowWindow(hwnd: *mut std::ffi::c_void, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+
+    let mutex_name: Vec<u16> = OsStr::new("Local\\OxiditeConsoleSingleInstance")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let handle = unsafe { CreateMutexW(null_mut(), 0, mutex_name.as_ptr()) };
+    if handle.is_null() {
+        return Some(SingleInstanceGuard(null_mut()));
+    }
+    let last_err = unsafe { GetLastError() };
+    if last_err == ERROR_ALREADY_EXISTS {
+        let title: Vec<u16> = OsStr::new("Oxidite Console")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            let hwnd = FindWindowW(null(), title.as_ptr());
+            if !hwnd.is_null() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            let _ = CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(SingleInstanceGuard(handle))
+}
+
 fn main() {
     if maybe_run_cli_setup() {
         return;
     }
+
+    #[cfg(windows)]
+    let _single_instance = match acquire_single_instance_or_focus() {
+        Some(guard) => guard,
+        None => return,
+    };
 
     // Defense-in-depth ultra-low-RAM WebView2 flags (paired with tauri.conf.json additionalBrowserArgs)
     #[cfg(windows)]
@@ -1692,8 +1851,10 @@ fn main() {
     }
 
     let console_state = Arc::new(ConsoleRuntimeState::new());
+    #[cfg(feature = "embedded-gateway")]
+    let state_for_exit = Arc::clone(&console_state);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(console_state)
         .invoke_handler(tauri::generate_handler![
             get_console_config,
@@ -1709,8 +1870,20 @@ fn main() {
             check_prerequisites,
             install_prerequisites,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running oxidite-console");
+        .build(tauri::generate_context!())
+        .expect("error while building oxidite-console");
+
+    app.run(move |_app_handle, event| {
+        #[cfg(feature = "embedded-gateway")]
+        if let tauri::RunEvent::Exit = event
+            && let Ok(mut guard) = state_for_exit.embedded.lock()
+            && let Some(gw) = guard.take()
+        {
+            state_for_exit.runtime.block_on(gw.shutdown());
+        }
+        #[cfg(not(feature = "embedded-gateway"))]
+        let _ = event;
+    });
 }
 
 #[cfg(test)]
