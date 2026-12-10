@@ -202,6 +202,39 @@ fn generate_csprng_gateway_token() -> Result<String, String> {
     Ok(out)
 }
 
+fn restrict_console_token_permissions(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(user) = std::env::var("USERNAME")
+            && !user.trim().is_empty()
+        {
+            let principal = match std::env::var("USERDOMAIN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                Some(dom) => format!("{dom}\\{}", user.trim()),
+                None => user.trim().to_string(),
+            };
+            let grant = format!("{principal}:(F)");
+            let _ = run_capture(
+                "icacls.exe",
+                &[
+                    path.to_string_lossy().as_ref(),
+                    "/inheritance:r",
+                    "/grant:r",
+                    &grant,
+                ],
+            );
+        }
+    }
+}
+
 fn load_or_create_gateway_token() -> Result<String, String> {
     if let Some(existing) = read_persisted_gateway_token() {
         return Ok(existing);
@@ -213,33 +246,26 @@ fn load_or_create_gateway_token() -> Result<String, String> {
         let _ = std::fs::create_dir_all(parent);
     }
     let token = generate_csprng_gateway_token()?;
-    let tmp_path = path.with_extension("token.tmp");
+    let mut nonce = [0u8; 8];
+    let _ = fill_os_random(&mut nonce);
+    let mut nonce_hex = String::with_capacity(16);
+    for b in nonce {
+        use std::fmt::Write;
+        let _ = write!(&mut nonce_hex, "{b:02x}");
+    }
+    let tmp_name = format!(".gateway.{}.{}.tmp", std::process::id(), nonce_hex);
+    let tmp_path = path.with_file_name(tmp_name);
     std::fs::write(&tmp_path, format!("{token}\n"))
         .map_err(|e| format!("failed to write token file: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    restrict_console_token_permissions(&tmp_path);
+    if path.exists() {
+        restrict_console_token_permissions(&path);
     }
     if let Err(e) = std::fs::rename(&tmp_path, &path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("failed to persist token file: {e}"));
     }
-    #[cfg(windows)]
-    if let Ok(user) = std::env::var("USERNAME")
-        && !user.trim().is_empty()
-    {
-        let grant = format!("{}:(R,W)", user.trim());
-        let _ = run_capture(
-            "icacls.exe",
-            &[
-                path.to_string_lossy().as_ref(),
-                "/inheritance:r",
-                "/grant:r",
-                &grant,
-            ],
-        );
-    }
+    restrict_console_token_permissions(&path);
     Ok(token)
 }
 
@@ -420,18 +446,17 @@ fn start_gateway_with_state(state: &ConsoleRuntimeState) -> FixActionResult {
         let _ = std::fs::create_dir_all(&data_dir);
         let db_path = data_dir.join("oxidite.db");
 
-        let token = match state.current_token() {
-            Some(t) => t,
-            None => match load_or_create_gateway_token() {
-                Ok(t) => t,
-                Err(e) => {
-                    return FixActionResult {
-                        ok: false,
-                        message: format!("Failed to initialize persistent gateway token: {e}"),
-                        output: String::new(),
-                    };
-                }
-            },
+        // Always ensure gateway.token exists on disk so console and oxidited share the exact same
+        // persisted token via OXIDITE_TOKEN_FILE without leaking secrets into child env blocks.
+        let token = match load_or_create_gateway_token() {
+            Ok(t) => t,
+            Err(e) => {
+                return FixActionResult {
+                    ok: false,
+                    message: format!("Failed to initialize persistent gateway token: {e}"),
+                    output: String::new(),
+                };
+            }
         };
         let token_file = gateway_token_file_path();
         let known_hosts_file = data_dir.join("known_hosts");
@@ -446,7 +471,8 @@ fn start_gateway_with_state(state: &ConsoleRuntimeState) -> FixActionResult {
                 known_hosts_file.to_string_lossy().as_ref(),
             )
             .env("OXIDITE_IDLE_SUSPEND_SECS", "21600")
-            .env("OXIDITE_TOKEN", &token)
+            // Do not pass master secret via process environment block; oxidited reads OXIDITE_TOKEN_FILE directly.
+            .env_remove("OXIDITE_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
