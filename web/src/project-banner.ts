@@ -1,4 +1,4 @@
-import { renderWordmark } from "./wordmark";
+import { renderWordmarkFitted, type FittedWordmarkResult } from "./wordmark";
 
 export interface ProjectReport {
   wordmark: string;
@@ -67,34 +67,49 @@ export function createProjectBanner(opts: ProjectBannerOptions): ProjectBannerHa
   const cache = new Map<string, ProjectReport>();
   let activeKey = "";
   let lastReport: ProjectReport | null = null;
-  let lastRenderedCols = -1;
+  let lastRemoteHost: string | null = null;
+  let lastLoadingCwd: string | null | undefined = undefined;
+  let lastMeasuredWidth = -1;
+  let resizeRaf = 0;
 
-  function computeAvailableWordmarkCols(): number {
+  function computeWordmarkWidthPx(): number {
     const widthPx = root.clientWidth || (typeof window !== "undefined" ? window.innerWidth : 900);
-    const isStacked = widthPx < 760;
-    const colPx = isStacked ? widthPx - 44 : widthPx * 0.54 - 44;
-    return Math.max(16, Math.floor(colPx / 7.2));
+    const stacked = widthPx < 660;
+    root.classList.toggle("is-stacked", stacked);
+    const colPx = stacked ? widthPx - 36 : widthPx * 0.55 - 42;
+    return Math.max(150, Math.floor(colPx));
   }
 
   let resizeObserver: ResizeObserver | null = null;
   if (typeof ResizeObserver !== "undefined") {
     resizeObserver = new ResizeObserver(() => {
-      if (!lastReport) return;
-      const cols = computeAvailableWordmarkCols();
-      if (cols !== lastRenderedCols) {
-        renderReport(lastReport);
-      }
+      if (resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        const w = root.clientWidth;
+        if (w <= 0 || Math.abs(w - lastMeasuredWidth) < 10) return;
+        lastMeasuredWidth = w;
+        if (lastReport) {
+          renderReport(lastReport);
+        } else if (lastRemoteHost !== null) {
+          renderRemote(lastRemoteHost);
+        } else if (lastLoadingCwd !== undefined) {
+          renderLoading(lastLoadingCwd);
+        }
+      });
     });
     resizeObserver.observe(root);
   }
 
   function renderLoading(cwdHint?: string | null) {
+    lastLoadingCwd = cwdHint ?? null;
+    lastRemoteHost = null;
     const label = cwdHint
       ? cwdHint.split(/[\\/]/).filter(Boolean).pop() || "OXIDITE"
       : "OXIDITE";
-    const cols = computeAvailableWordmarkCols();
-    lastRenderedCols = cols;
-    const wm = renderWordmark(label, cols);
+    const widthPx = computeWordmarkWidthPx();
+    lastMeasuredWidth = root.clientWidth || widthPx;
+    const wm = renderWordmarkFitted(label, widthPx);
     root.replaceChildren(
       buildHeaderFrame(wm, [
         opts.version ? `Oxidite ${opts.version}` : "Oxidite",
@@ -106,9 +121,11 @@ export function createProjectBanner(opts: ProjectBannerOptions): ProjectBannerHa
 
   function renderReport(report: ProjectReport) {
     lastReport = report;
-    const cols = computeAvailableWordmarkCols();
-    lastRenderedCols = cols;
-    const wm = renderWordmark(report.wordmark || report.name, cols);
+    lastRemoteHost = null;
+    lastLoadingCwd = undefined;
+    const widthPx = computeWordmarkWidthPx();
+    lastMeasuredWidth = root.clientWidth || widthPx;
+    const wm = renderWordmarkFitted(report.wordmark || report.name, widthPx);
 
     const metaLine1 = [
       opts.version ? `Oxidite ${opts.version}` : "Oxidite",
@@ -127,7 +144,7 @@ export function createProjectBanner(opts: ProjectBannerOptions): ProjectBannerHa
   }
 
   function buildHeaderFrame(
-    wm: { text: string; isArt: boolean },
+    wm: FittedWordmarkResult,
     metaLines: string[]
   ): HTMLElement {
     const frame = document.createElement("div");
@@ -140,6 +157,7 @@ export function createProjectBanner(opts: ProjectBannerOptions): ProjectBannerHa
     wordmarkEl.className = wm.isArt
       ? "proj-wordmark"
       : "proj-wordmark proj-wordmark-fallback";
+    wordmarkEl.style.fontSize = `${wm.fontSizePx}px`;
     wordmarkEl.textContent = wm.text;
     left.append(wordmarkEl);
 
@@ -255,6 +273,21 @@ export function createProjectBanner(opts: ProjectBannerOptions): ProjectBannerHa
     dl.append(dt, dd);
   }
 
+  function renderRemote(host: string) {
+    lastRemoteHost = host;
+    const label = host.split("@").pop()?.split(":")[0] || "SSH";
+    const widthPx = computeWordmarkWidthPx();
+    lastMeasuredWidth = root.clientWidth || widthPx;
+    const wm = renderWordmarkFitted(label, widthPx);
+    root.replaceChildren(
+      buildHeaderFrame(wm, [
+        opts.version ? `Oxidite ${opts.version} · SSH` : "Oxidite · SSH",
+        host,
+      ]),
+      buildStatusLine("Remote SSH session")
+    );
+  }
+
   return {
     element: root,
     async refreshForSession(sid: string, cwdHint?: string | null, forceRefresh = false) {
@@ -286,24 +319,17 @@ export function createProjectBanner(opts: ProjectBannerOptions): ProjectBannerHa
       }
     },
     showRemote(host: string) {
-      const label = host.split("@").pop()?.split(":")[0] || "SSH";
       activeKey = `remote::${host}`;
       lastReport = null;
-      const cols = computeAvailableWordmarkCols();
-      lastRenderedCols = cols;
-      const wm = renderWordmark(label, cols);
-      root.replaceChildren(
-        buildHeaderFrame(wm, [
-          opts.version ? `Oxidite ${opts.version} · SSH` : "Oxidite · SSH",
-          host,
-        ]),
-        buildStatusLine("Remote SSH session")
-      );
+      lastLoadingCwd = undefined;
+      renderRemote(host);
     },
     clearCache() {
       cache.clear();
     },
     destroy() {
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
+      resizeRaf = 0;
       resizeObserver?.disconnect();
       root.remove();
     },

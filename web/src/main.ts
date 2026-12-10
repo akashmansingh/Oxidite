@@ -2130,7 +2130,29 @@ const ephemeralCheck = $<HTMLInputElement>("#tok-ephemeral");
 const tokPinWrap = $("#tok-pin-wrap");
 const tokPinInput = $<HTMLInputElement>("#tok-pin");
 
+const LAST_DEVICE_ID_KEY = "oxidite.last_device_id";
 let activeDeviceId: string | null = null;
+
+function getLastKnownDeviceId(): string | null {
+  try {
+    const v = localStorage.getItem(LAST_DEVICE_ID_KEY)?.trim();
+    return v && /^[0-9a-f-]{36}$/i.test(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function rememberLastDeviceId(id: string | null): void {
+  try {
+    if (id && /^[0-9a-f-]{36}$/i.test(id)) {
+      localStorage.setItem(LAST_DEVICE_ID_KEY, id);
+    } else {
+      localStorage.removeItem(LAST_DEVICE_ID_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function syncPinRequirement(): void {
   const ephemeral = ephemeralCheck.checked || !DeviceVault.isAvailable() || !window.isSecureContext;
@@ -2143,6 +2165,7 @@ ephemeralCheck.addEventListener("change", syncPinRequirement);
 function applyAuthenticatedToken(newToken: string, deviceIdHint: string | null = null): void {
   token = newToken;
   activeDeviceId = deviceIdHint ?? (newToken.startsWith("od1.") ? newToken.split(".")[1] ?? null : null);
+  if (activeDeviceId) rememberLastDeviceId(activeDeviceId);
   // Invariant: NEVER write raw tokens to sessionStorage or localStorage.
   try {
     sessionStorage.removeItem(CONSOLE_TOKEN_KEY);
@@ -2225,12 +2248,22 @@ gateForm.onsubmit = async (e) => {
   let enrolledDeviceId: string | null = null;
   let enrolledLabel = label;
 
+  const priorVaultInfo =
+    DeviceVault.isAvailable() && window.isSecureContext
+      ? await DeviceVault.getEnrolledInfo().catch(() => null)
+      : null;
+  const replaceDeviceId = activeDeviceId ?? priorVaultInfo?.deviceId ?? getLastKnownDeviceId();
+
   try {
     // 1. Try treating input directly as a single-use pairing grant (bootstrap or issued eg_...)
-    const enrollRes = await fetch("/api/devices/enroll", {
+    const enrollRes = await fetch("/api/v1/devices/enroll", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ grant: raw, label }),
+      body: JSON.stringify({
+        grant: raw,
+        label,
+        ...(replaceDeviceId ? { replace_device_id: replaceDeviceId } : {}),
+      }),
     });
     if (enrollRes.status >= 500) {
       gateErr.textContent = `Gateway error (HTTP ${enrollRes.status}). Make sure oxidited is running on the same port as this UI / Vite proxy.`;
@@ -2268,10 +2301,14 @@ gateForm.onsubmit = async (e) => {
           });
           if (grantRes.ok) {
             const { grant } = (await grantRes.json()) as { grant: string };
-            const devRes = await fetch("/api/devices/enroll", {
+            const devRes = await fetch("/api/v1/devices/enroll", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ grant, label }),
+              body: JSON.stringify({
+                grant,
+                label,
+                ...(replaceDeviceId ? { replace_device_id: replaceDeviceId } : {}),
+              }),
             });
             if (devRes.ok) {
               const enrolled = (await devRes.json()) as { device_id: string; token: string; label?: string };
@@ -2491,6 +2528,7 @@ async function loadDevicesList(): Promise<void> {
             await api(`/api/devices/${encodeURIComponent(d.device_id)}`, undefined, "DELETE");
             if (isCurrent) {
               await DeviceVault.forget();
+              rememberLastDeviceId(null);
             }
             await loadDevicesList();
           } catch {
@@ -2518,8 +2556,35 @@ $("#devs").onclick = () => {
   void loadDevicesList();
 };
 
-$("#console-btn").onclick = () => {
-  location.assign("/console");
+$("#console-btn").onclick = async () => {
+  const isLoopbackHost =
+    location.hostname === "127.0.0.1" ||
+    location.hostname === "localhost" ||
+    location.hostname === "[::1]" ||
+    location.hostname === "::1";
+  const isMobile =
+    typeof matchMedia === "function" && matchMedia("(max-width: 900px), (pointer: coarse)").matches;
+
+  // On a local desktop/laptop, launch or focus the native Oxidite Desktop Console directly
+  // without navigating away from or detaching any active terminal session.
+  if (isLoopbackHost && !isMobile && token) {
+    try {
+      const res = await api<{ launched: boolean; reason?: string }>("/api/v1/runtime/open-console", {});
+      if (res.launched) {
+        $("#msg").textContent = "Opened Oxidite Desktop Console";
+        return;
+      }
+    } catch {
+      // Fall through to opening Web Admin Console in a separate tab
+    }
+  }
+
+  // On mobile/remote (or when desktop binary is absent), open Web Admin Console in a new tab
+  // so active terminal WebSockets stay connected with zero detach.
+  const win = window.open("/console", "_blank", "noopener");
+  if (!win) {
+    location.assign("/console");
+  }
 };
 
 $("#pair-new-btn").onclick = async () => {

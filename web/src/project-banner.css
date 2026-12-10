@@ -15,6 +15,7 @@
 }
 
 .proj-banner {
+  container-type: inline-size;
   font-family: var(--mono);
   font-size: 13px;
   line-height: 1.5;
@@ -54,20 +55,37 @@
   margin: 0;
   color: var(--ox-accent);
   font-size: 11px;
-  line-height: 1.08;
+  line-height: 1.06;
   white-space: pre;
-  overflow: hidden;
+  overflow-x: auto;
+  scrollbar-width: none;
   max-width: 100%;
   user-select: text;
+  transition: font-size 110ms ease;
 }
 
 .proj-wordmark-fallback {
-  font-size: 19px;
+  font-size: 17px;
   font-weight: 700;
-  letter-spacing: 0.14em;
+  letter-spacing: 0.08em;
   line-height: 1.3;
   white-space: normal;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+.proj-banner.is-stacked .proj-frame {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  padding: 12px 14px 14px;
+}
+
+@container (max-width: 660px) {
+  .proj-frame {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+    padding: 12px 14px 14px;
+  }
 }
 
 .proj-meta {

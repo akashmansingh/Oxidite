@@ -4,62 +4,64 @@
   box-sizing: border-box;
 }
 
+/* Pitch-Black Dark Mode (#000000 canvas, crisp high-contrast borders & buttons) */
 :root[data-theme="dark"] {
-  --bg-topbar: #17191d;
-  --bg-sidebar: #14161a;
-  --bg-list: #1b1e23;
-  --bg-detail: #16181d;
-  --bg-card: #1e2128;
-  --bg-card-hover: #252932;
-  --bg-input: #14171c;
-  --bg-btn: #252932;
-  --bg-btn-hover: #2e3440;
-  --border: #2a2f38;
-  --border-subtle: #232730;
-  --text: #f3f4f6;
-  --text-secondary: #9ca3af;
-  --text-muted: #6b7280;
-  --accent: #38bdf8;
-  --accent-hover: #0ea5e9;
-  --accent-text: #06131c;
-  --green: #22c55e;
-  --green-soft: rgba(34, 197, 94, 0.14);
-  --amber: #f59e0b;
-  --amber-soft: rgba(245, 158, 11, 0.15);
-  --red: #ef4444;
-  --red-soft: rgba(239, 68, 68, 0.14);
-  --switch-track: #2b303b;
-  --switch-thumb: #d1d5db;
-  --shadow-modal: 0 20px 50px rgba(0, 0, 0, 0.6);
+  --bg-topbar: #050709;
+  --bg-sidebar: #040608;
+  --bg-list: #070a0e;
+  --bg-detail: #000000;
+  --bg-card: #0c1016;
+  --bg-card-hover: #141a24;
+  --bg-input: #080b10;
+  --bg-btn: #11161f;
+  --bg-btn-hover: #1b2330;
+  --border: #232b38;
+  --border-subtle: #161c26;
+  --text: #ffffff;
+  --text-secondary: #b8c2d1;
+  --text-muted: #7c8799;
+  --accent: #20d6c2;
+  --accent-hover: #3be8d5;
+  --accent-text: #000000;
+  --green: #22e58a;
+  --green-soft: rgba(34, 229, 138, 0.14);
+  --amber: #fbbf24;
+  --amber-soft: rgba(251, 191, 36, 0.16);
+  --red: #ff5c72;
+  --red-soft: rgba(255, 92, 114, 0.15);
+  --switch-track: #1f2633;
+  --switch-thumb: #ffffff;
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.9);
 }
 
+/* Bright Pure-White Light Mode (#FFFFFF canvas, deep ink, sharp accessible button contrast) */
 :root[data-theme="light"] {
-  --bg-topbar: #eff1f5;
-  --bg-sidebar: #e9ecf1;
-  --bg-list: #f5f6f8;
+  --bg-topbar: #ffffff;
+  --bg-sidebar: #f7f9fc;
+  --bg-list: #fafbfd;
   --bg-detail: #ffffff;
   --bg-card: #ffffff;
-  --bg-card-hover: #f3f4f6;
-  --bg-input: #e5e7eb;
+  --bg-card-hover: #eef2f7;
+  --bg-input: #f2f5f9;
   --bg-btn: #ffffff;
-  --bg-btn-hover: #f3f4f6;
-  --border: #dce0e8;
-  --border-subtle: #e7eaf0;
-  --text: #111827;
-  --text-secondary: #4b5563;
-  --text-muted: #6b7280;
-  --accent: #007aff;
-  --accent-hover: #0066d6;
+  --bg-btn-hover: #edf1f7;
+  --border: #cfd7e3;
+  --border-subtle: #e4e9f1;
+  --text: #090d14;
+  --text-secondary: #344054;
+  --text-muted: #5c687a;
+  --accent: #0057ff;
+  --accent-hover: #0044cc;
   --accent-text: #ffffff;
-  --green: #16a34a;
-  --green-soft: rgba(22, 163, 74, 0.12);
-  --amber: #d97706;
-  --amber-soft: rgba(217, 119, 6, 0.12);
-  --red: #dc2626;
-  --red-soft: rgba(220, 38, 38, 0.1);
-  --switch-track: #cbd2dc;
+  --green: #118a43;
+  --green-soft: rgba(17, 138, 67, 0.12);
+  --amber: #b45309;
+  --amber-soft: rgba(180, 83, 9, 0.12);
+  --red: #d11a2a;
+  --red-soft: rgba(209, 26, 42, 0.1);
+  --switch-track: #c4cddb;
   --switch-thumb: #ffffff;
-  --shadow-modal: 0 20px 50px rgba(15, 23, 42, 0.18);
+  --shadow-modal: 0 20px 56px rgba(9, 13, 20, 0.18);
 }
 
 html,
@@ -983,4 +985,69 @@ button:disabled {
 
 .modal-input {
   padding-left: 10px;
+}
+
+/* High-contrast accessible focus rings & polished interaction feel */
+button:focus-visible,
+input:focus-visible,
+.quick-launch-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.btn,
+.btn-subtle {
+  border-color: var(--border);
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.04);
+}
+
+.btn-danger {
+  border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+}
+
+.icon-btn,
+.icon-btn-sm,
+.nav-item,
+.list-item,
+.startup-pill {
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease, transform 80ms ease;
+}
+
+.btn:active:not(:disabled),
+.btn-primary:active:not(:disabled),
+.btn-danger:active:not(:disabled),
+.icon-btn:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+/* Improved mobile layout for /console on phones (390px) */
+@media (max-width: 720px) {
+  html,
+  body {
+    overflow: auto;
+  }
+  .console-app {
+    height: auto;
+    min-height: 100dvh;
+  }
+  .sidebar {
+    overflow: visible;
+    padding: 12px;
+  }
+  .nav-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .nav-item.is-active::before {
+    display: none;
+  }
+  .list-pane {
+    max-height: 40vh;
+    padding: 14px 12px;
+  }
+  .detail-pane {
+    padding: 16px 14px 28px;
+    overflow: visible;
+  }
 }

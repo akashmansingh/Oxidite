@@ -228,6 +228,7 @@ const state = createInitialState();
 const gwPowerBtn = byId<HTMLButtonElement>("gw-power");
 const gwTitleEl = byId<HTMLDivElement>("gw-title");
 const gwStatusEl = byId<HTMLDivElement>("gw-status");
+const backTerminalBtn = byId<HTMLButtonElement>("back-terminal");
 const copyGwBtn = byId<HTMLButtonElement>("copy-gw");
 const copyFeedbackEl = byId<HTMLSpanElement>("copy-feedback");
 const diagBtn = byId<HTMLButtonElement>("diag");
@@ -276,6 +277,9 @@ const prereqBody = byId<HTMLDivElement>("prereq-body");
 const prereqFooter = byId<HTMLDivElement>("prereq-footer");
 
 let copyFeedbackTimer: number | null = null;
+let refreshIntervalId: number | null = null;
+let refreshInFlight = false;
+let activeWsProbe: WebSocket | null = null;
 
 // ---------------------------------------------------------------------------
 // Backend HTTP Helpers
@@ -354,25 +358,28 @@ function unwrapArray<T>(payload: unknown, key: string): T[] {
 // Data Refresh & Actions
 // ---------------------------------------------------------------------------
 async function refreshGatewayData(): Promise<void> {
-  const healthy = await checkGatewayHealth();
-  state.gatewayRunning = healthy;
+  if (refreshInFlight) return;
+  refreshInFlight = true;
+  try {
+    const healthy = await checkGatewayHealth();
+    state.gatewayRunning = healthy;
 
-  if (!healthy) {
-    state.devices = [];
-    state.sessions = [];
-    state.nodes = [];
-    state.gatewayTitle = "oxidite-gateway";
-    state.lastFetchError = "Gateway unreachable — start oxidited or run diagnostics.";
-    renderAll();
-    return;
-  }
+    if (!healthy) {
+      state.devices = [];
+      state.sessions = [];
+      state.nodes = [];
+      state.gatewayTitle = "oxidite-gateway";
+      state.lastFetchError = "Gateway unreachable — start oxidited or run diagnostics.";
+      renderAll();
+      return;
+    }
 
-  state.lastFetchError = null;
-  const [devicesRes, sessionsRes, nodesRes] = await Promise.allSettled([
-    apiFetchJson<unknown>("/api/devices"),
-    apiFetchJson<unknown>("/api/sessions"),
-    apiFetchJson<unknown>("/api/nodes"),
-  ]);
+    state.lastFetchError = null;
+    const [devicesRes, sessionsRes, nodesRes] = await Promise.allSettled([
+      apiFetchJson<unknown>("/api/v1/devices"),
+      apiFetchJson<unknown>("/api/v1/sessions"),
+      apiFetchJson<unknown>("/api/v1/nodes"),
+    ]);
 
   if (devicesRes.status === "fulfilled") {
     state.devices = normalizeDevicesPayload(devicesRes.value);
@@ -393,11 +400,14 @@ async function refreshGatewayData(): Promise<void> {
   if (!state.devices.some((d) => d.id === state.selectedDeviceId)) {
     state.selectedDeviceId = state.devices[0]?.id ?? null;
   }
-  if (!state.nodes.some((n) => n.node_id === state.selectedNodeId)) {
-    state.selectedNodeId = state.nodes[0]?.node_id ?? null;
-  }
+    if (!state.nodes.some((n) => n.node_id === state.selectedNodeId)) {
+      state.selectedNodeId = state.nodes[0]?.node_id ?? null;
+    }
 
-  renderAll();
+    renderAll();
+  } finally {
+    refreshInFlight = false;
+  }
 }
 
 async function openRemoteInBrowser(sessionId: string | null): Promise<void> {
@@ -511,14 +521,27 @@ function probeWebSocketPing(): Promise<{
   message: string;
 }> {
   return new Promise((resolve, reject) => {
+    if (activeWsProbe) {
+      try { activeWsProbe.close(); } catch { /* ignore */ }
+      activeWsProbe = null;
+    }
     const wsUrl = httpToWsUrl(state.gatewayUrl, "/ws");
     const ws = new WebSocket(wsUrl);
+    activeWsProbe = ws;
     ws.binaryType = "arraybuffer";
 
+    let settled = false;
     let pingSentAt = 0;
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeout);
+      if (activeWsProbe === ws) activeWsProbe = null;
+      try { ws.close(); } catch { /* ignore */ }
+      cb();
+    };
     const timeout = window.setTimeout(() => {
-      ws.close();
-      reject(new Error("WebSocket ping timed out"));
+      finish(() => reject(new Error("WebSocket ping timed out")));
     }, 3000);
 
     ws.addEventListener("open", () => {
@@ -537,14 +560,13 @@ function probeWebSocketPing(): Promise<{
       const parsed = parse(ev.data);
       if (parsed.t !== "Pong") return;
       const rtt = Math.max(1, Math.round(performance.now() - pingSentAt));
-      window.clearTimeout(timeout);
-      ws.close();
-      resolve({ ok: true, rtt_ms: rtt, transport: "ws", message: `${rtt} ms (WebSocket /ws)` });
+      finish(() =>
+        resolve({ ok: true, rtt_ms: rtt, transport: "ws", message: `${rtt} ms (WebSocket /ws)` }),
+      );
     });
 
     ws.addEventListener("error", () => {
-      window.clearTimeout(timeout);
-      reject(new Error("WebSocket error"));
+      finish(() => reject(new Error("WebSocket error")));
     });
   });
 }
@@ -1335,7 +1357,7 @@ function renderSessionDetail(s: SessionRecord): void {
   suspendBtn.addEventListener("click", async () => {
     suspendBtn.disabled = true;
     try {
-      await apiFetchJson<void>(`/api/sessions/${encodeURIComponent(s.id)}/suspend`, {
+      await apiFetchJson<void>(`/api/v1/sessions/${encodeURIComponent(s.id)}/suspend`, {
         method: "POST",
       });
       await refreshGatewayData();
@@ -1351,7 +1373,7 @@ function renderSessionDetail(s: SessionRecord): void {
     if (!window.confirm(`Kill session '${getSessionDisplayName(s)}' (${s.id})?`)) return;
     killBtn.disabled = true;
     try {
-      await apiFetchJson<void>(`/api/sessions/${encodeURIComponent(s.id)}`, {
+      await apiFetchJson<void>(`/api/v1/sessions/${encodeURIComponent(s.id)}`, {
         method: "DELETE",
       });
       await refreshGatewayData();
@@ -1428,7 +1450,7 @@ function buildDeviceControlsSection(device: DeviceRecord | null): HTMLDivElement
     genBtn.disabled = true;
     state.pairingError = null;
     try {
-      const grant = await apiFetchJson<DeviceGrantResponse>("/api/devices/grant", {
+      const grant = await apiFetchJson<DeviceGrantResponse>("/api/v1/devices/grant", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ttl_secs: 300 }),
@@ -1450,7 +1472,13 @@ function buildDeviceControlsSection(device: DeviceRecord | null): HTMLDivElement
   copyPairBtn.addEventListener("click", async () => {
     if (!state.pairingLink) return;
     try {
-      await navigator.clipboard.writeText(state.pairingLink);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(state.pairingLink);
+      } else if (hasTauriIpc()) {
+        await invokeTauri<void>("copy_to_clipboard", { text: state.pairingLink });
+      } else {
+        throw new Error("Clipboard unavailable");
+      }
       showCopyFeedback("Copied");
     } catch {
       showCopyFeedback("Copy failed");
@@ -1460,13 +1488,34 @@ function buildDeviceControlsSection(device: DeviceRecord | null): HTMLDivElement
   row.append(genBtn, copyPairBtn);
 
   if (device) {
+    const renameBtn = el("button", "btn", "Rename");
+    renameBtn.type = "button";
+    renameBtn.addEventListener("click", async () => {
+      const nextName = window.prompt("Rename paired device:", getDeviceDisplayName(device));
+      if (nextName === null) return;
+      const clean = nextName.trim().slice(0, 64);
+      if (!clean || clean === getDeviceDisplayName(device)) return;
+      renameBtn.disabled = true;
+      try {
+        await apiFetchJson<void>(`/api/v1/devices/${encodeURIComponent(device.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ label: clean }),
+        });
+        await refreshGatewayData();
+      } catch (err) {
+        state.pairingError = `Rename failed: ${String(err)}`;
+        renderDetail();
+      }
+    });
+
     const revokeBtn = el("button", "btn-danger", "Revoke device");
     revokeBtn.type = "button";
     revokeBtn.addEventListener("click", async () => {
       if (!window.confirm(`Revoke device '${getDeviceDisplayName(device)}' (${device.id})?`)) return;
       revokeBtn.disabled = true;
       try {
-        await apiFetchJson<void>(`/api/devices/${encodeURIComponent(device.id)}`, {
+        await apiFetchJson<void>(`/api/v1/devices/${encodeURIComponent(device.id)}`, {
           method: "DELETE",
         });
         await refreshGatewayData();
@@ -1475,7 +1524,7 @@ function buildDeviceControlsSection(device: DeviceRecord | null): HTMLDivElement
         renderDetail();
       }
     });
-    row.append(revokeBtn);
+    row.append(renameBtn, revokeBtn);
   }
 
   card.append(row);
@@ -1709,6 +1758,21 @@ function initIconsAndEvents(): void {
   consoleAuthCloseBtn.replaceChildren(ICONS.close());
   pairCloseBtn.replaceChildren(ICONS.close());
 
+  backTerminalBtn.addEventListener("click", () => {
+    if (window.opener && !window.opener.closed) {
+      window.close();
+      return;
+    }
+    window.location.assign("/");
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!prereqModal.hidden) closePrerequisitesModal();
+    if (!pairModal.hidden) pairModal.hidden = true;
+    if (!consoleAuthModal.hidden) closeConsoleAuthModal();
+  });
+
   gwPowerBtn.addEventListener("click", () => {
     void toggleGatewayPower();
   });
@@ -1875,6 +1939,7 @@ async function bootstrap(): Promise<void> {
     state.gatewayUrl = sanitizeGatewayUrl(window.location.origin);
     state.authToken = null;
     consoleUnlockBtn.hidden = false;
+    backTerminalBtn.hidden = false;
   }
 
   await Promise.all([refreshGatewayData(), refreshStartupTaskState(), runDiagnostics()]);
@@ -1896,12 +1961,27 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  // Lightweight background refresh while window is visible
-  window.setInterval(() => {
+  // Lightweight background refresh while window is visible (cleaned up on unload)
+  refreshIntervalId = window.setInterval(() => {
     if (document.visibilityState === "visible") {
       void refreshGatewayData();
     }
   }, 5000);
+
+  window.addEventListener("beforeunload", () => {
+    if (refreshIntervalId !== null) {
+      window.clearInterval(refreshIntervalId);
+      refreshIntervalId = null;
+    }
+    if (copyFeedbackTimer !== null) {
+      window.clearTimeout(copyFeedbackTimer);
+      copyFeedbackTimer = null;
+    }
+    if (activeWsProbe) {
+      try { activeWsProbe.close(); } catch { /* ignore */ }
+      activeWsProbe = null;
+    }
+  });
 }
 
 void bootstrap();

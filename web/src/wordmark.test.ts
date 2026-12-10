@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { renderWordmark } from "./wordmark";
+import { renderWordmark, renderWordmarkFitted } from "./wordmark";
 
 function maxLineLen(s: string): number {
   return Math.max(...s.split("\n").map((l) => [...l].length));
@@ -41,5 +41,23 @@ describe("renderWordmark", () => {
     expect(res.isArt).toBe(false);
     expect(res.tier).toBe("fallback");
     expect(res.text).toBe("プロジェクト");
+  });
+
+  test("renderWordmarkFitted scales and wraps long project names without truncating", () => {
+    const longName = "AI Hardware Accelerator Sub-block";
+    const widePane = renderWordmarkFitted(longName, 560);
+    expect(widePane.isArt).toBe(true);
+    expect(widePane.fontSizePx).toBeGreaterThanOrEqual(5.5);
+    expect(widePane.fontSizePx).toBeLessThanOrEqual(11);
+    expect(maxLineLen(widePane.text) * widePane.fontSizePx * 0.63).toBeLessThanOrEqual(565);
+
+    const narrowPane = renderWordmarkFitted(longName, 175);
+    expect(narrowPane.isArt).toBe(false);
+    expect(narrowPane.text).toBe("AI HARDWARE ACCELERATOR SUB BLOCK");
+    expect(narrowPane.fontSizePx).toBeGreaterThanOrEqual(13);
+
+    const shortPane = renderWordmarkFitted("OrderFlow", 480);
+    expect(shortPane.isArt).toBe(true);
+    expect(shortPane.fontSizePx).toBeLessThanOrEqual(11);
   });
 });
