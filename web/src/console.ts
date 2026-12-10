@@ -29,6 +29,7 @@ import {
   type SessionRecord,
   type StartupTaskState,
 } from "./console-model";
+import { DeviceVault } from "./device-vault";
 import { pack, parse, PROTOCOL_VERSION } from "./protocol";
 
 // ---------------------------------------------------------------------------
@@ -243,7 +244,27 @@ const startupStateText = byId<HTMLDivElement>("startup-state-text");
 const startupToggleBtn = byId<HTMLButtonElement>("startup-toggle");
 const startupErrorEl = byId<HTMLDivElement>("startup-error");
 const startupRegisterBtn = byId<HTMLButtonElement>("startup-register");
+const pairDeviceBtn = byId<HTMLButtonElement>("btn-pair-device");
+const consoleUnlockBtn = byId<HTMLButtonElement>("btn-console-unlock");
 const prereqsBtn = byId<HTMLButtonElement>("btn-prereqs");
+const consoleAuthModal = byId<HTMLDivElement>("console-auth-modal");
+const consoleAuthCloseBtn = byId<HTMLButtonElement>("console-auth-close");
+const consoleAuthForm = byId<HTMLFormElement>("console-auth-form");
+const consoleAuthDesc = byId<HTMLParagraphElement>("console-auth-desc");
+const consolePinGroup = byId<HTMLDivElement>("console-pin-group");
+const consoleVaultPin = byId<HTMLInputElement>("console-vault-pin");
+const consoleTokGroup = byId<HTMLDivElement>("console-tok-group");
+const consoleManualToken = byId<HTMLInputElement>("console-manual-token");
+const consoleAuthError = byId<HTMLDivElement>("console-auth-error");
+const consoleAuthSwitchBtn = byId<HTMLButtonElement>("console-auth-switch");
+const consoleAuthSubmitBtn = byId<HTMLButtonElement>("console-auth-submit");
+const pairModal = byId<HTMLDivElement>("pair-modal");
+const pairCloseBtn = byId<HTMLButtonElement>("pair-close");
+const pairModalBody = byId<HTMLDivElement>("pair-modal-body");
+const pairModalFooter = byId<HTMLDivElement>("pair-modal-footer");
+
+let consoleAuthMode: "pin" | "token" = "pin";
+let consoleHasVault = false;
 const listTitleEl = byId<HTMLHeadingElement>("list-title");
 const listRefreshBtn = byId<HTMLButtonElement>("list-refresh");
 const searchInput = byId<HTMLInputElement>("search-input");
@@ -282,7 +303,20 @@ async function apiFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw new Error(`HTTP ${res.status}${text ? `: ${text.slice(0, 140)}` : ""}`);
+      let detail = text.slice(0, 140);
+      try {
+        const parsed = JSON.parse(text) as { error?: { message?: string; code?: string } };
+        if (parsed.error?.message) {
+          detail = parsed.error.message;
+        }
+      } catch {
+        // Non-JSON error body
+      }
+      if (res.status === 401 && !hasTauriIpc()) {
+        state.authToken = null;
+        consoleUnlockBtn.hidden = false;
+      }
+      throw new Error(`HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
     }
     if (res.status === 204) {
       return undefined as T;
@@ -768,6 +802,154 @@ function renderPrerequisitesModal(report: PrerequisitesReport, installLog?: stri
   }
 
   prereqFooter.replaceChildren(...footerBtns);
+}
+
+// ---------------------------------------------------------------------------
+// Browser Console Local Vault PIN Unlock & 1-Click Pair New Device
+// ---------------------------------------------------------------------------
+function syncConsoleAuthUi(): void {
+  const showPin = consoleAuthMode === "pin" && consoleHasVault;
+  consolePinGroup.hidden = !showPin;
+  consoleTokGroup.hidden = showPin;
+  consoleVaultPin.required = showPin;
+  consoleManualToken.required = !showPin;
+  consoleAuthSwitchBtn.hidden = !consoleHasVault;
+  consoleAuthSwitchBtn.textContent = showPin ? "Use token instead" : "Use Local PIN";
+  consoleAuthError.hidden = true;
+  consoleAuthError.textContent = "";
+}
+
+async function openConsoleAuthModal(errMsg = ""): Promise<void> {
+  if (hasTauriIpc()) return;
+  consoleHasVault =
+    DeviceVault.isAvailable() && window.isSecureContext && (await DeviceVault.hasEnrolledDevice());
+  consoleAuthMode = consoleHasVault ? "pin" : "token";
+  syncConsoleAuthUi();
+
+  if (consoleHasVault) {
+    const [info, lockout] = await Promise.all([
+      DeviceVault.getEnrolledInfo(),
+      DeviceVault.getLockoutStatus(),
+    ]);
+    consoleAuthDesc.textContent = info
+      ? `Unlock Admin Console with your Local Vault PIN for ${info.label} (${info.deviceId.slice(0, 8)}). Your PIN never leaves this browser.`
+      : "Unlock Admin Console with your encrypted Local Vault PIN.";
+    if (!errMsg && lockout.remainingMs > 0) {
+      errMsg = `Too many incorrect PIN attempts. Try again in ${Math.ceil(lockout.remainingMs / 1000)}s.`;
+    }
+  } else {
+    consoleAuthDesc.textContent =
+      "No paired device vault found in this browser. Paste a gateway token (from `oxidited token`) or pair this browser at / first.";
+  }
+
+  if (errMsg) {
+    consoleAuthError.textContent = errMsg;
+    consoleAuthError.hidden = false;
+  }
+  consoleAuthModal.hidden = false;
+  (consoleAuthMode === "pin" ? consoleVaultPin : consoleManualToken).focus();
+}
+
+function closeConsoleAuthModal(): void {
+  consoleVaultPin.value = "";
+  consoleManualToken.value = "";
+  consoleAuthModal.hidden = true;
+}
+
+async function openPairNewDeviceModal(): Promise<void> {
+  if (!hasTauriIpc() && !state.authToken) {
+    await openConsoleAuthModal("Unlock Admin Console first to generate a pairing link.");
+    return;
+  }
+  if (!state.gatewayRunning) {
+    pairModalBody.replaceChildren(
+      el("p", "startup-error", "Start the Oxidite gateway first to generate a single-use pairing link."),
+    );
+    const closeBtn = el("button", "btn", "Close");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", () => {
+      pairModal.hidden = true;
+    });
+    pairModalFooter.replaceChildren(closeBtn);
+    pairModal.hidden = false;
+    return;
+  }
+
+  pairModalBody.replaceChildren(el("p", "helper-note", "Generating 5-minute single-use pairing link..."));
+  pairModalFooter.replaceChildren();
+  pairModal.hidden = false;
+
+  try {
+    const grant = await apiFetchJson<DeviceGrantResponse>("/api/v1/devices/grant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ttl_secs: 300 }),
+    });
+    const rawGrant = grant.grant ?? grant.token ?? grant.code ?? "";
+    const pairUrl =
+      grant.share_url?.trim() ||
+      grant.url?.trim() ||
+      `${resolvePreferredCopyUrl(state)}/#pair=${encodeURIComponent(rawGrant)}`;
+
+    const note = el(
+      "p",
+      "helper-note",
+      "Open this single-use link on your phone or second laptop to pair it with its own Local Vault PIN (expires in 5 minutes; master gateway.token is never exposed).",
+    );
+    const linkLabel = el("div", "modal-field-label", "Single-use pairing link");
+    const linkBox = el("div", "pairing-box", pairUrl);
+    const grantLabel = el("div", "modal-field-label", "Pairing grant code");
+    const grantBox = el("div", "pairing-box", rawGrant);
+    pairModalBody.replaceChildren(note, linkLabel, linkBox, grantLabel, grantBox);
+
+    const copyLinkBtn = el("button", "btn-primary", "Copy Pairing Link");
+    copyLinkBtn.type = "button";
+    copyLinkBtn.addEventListener("click", async () => {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(pairUrl);
+        } else if (hasTauriIpc()) {
+          await invokeTauri<void>("copy_to_clipboard", { text: pairUrl });
+        }
+        copyLinkBtn.textContent = "Copied Link";
+        showCopyFeedback("Copied");
+      } catch {
+        copyLinkBtn.textContent = "Copy Failed";
+      }
+    });
+
+    const copyCodeBtn = el("button", "btn", "Copy Grant Code");
+    copyCodeBtn.type = "button";
+    copyCodeBtn.addEventListener("click", async () => {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(rawGrant);
+        } else if (hasTauriIpc()) {
+          await invokeTauri<void>("copy_to_clipboard", { text: rawGrant });
+        }
+        copyCodeBtn.textContent = "Copied Code";
+      } catch {
+        copyCodeBtn.textContent = "Copy Failed";
+      }
+    });
+
+    const doneBtn = el("button", "btn", "Done");
+    doneBtn.type = "button";
+    doneBtn.addEventListener("click", () => {
+      pairModal.hidden = true;
+    });
+    pairModalFooter.replaceChildren(doneBtn, copyCodeBtn, copyLinkBtn);
+  } catch (err) {
+    pairModalBody.replaceChildren(
+      el("p", "startup-error", `Could not create pairing link: ${String(err)}`),
+    );
+    const closeBtn = el("button", "btn", "Close");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", () => {
+      pairModal.hidden = true;
+    });
+    pairModalFooter.replaceChildren(closeBtn);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1524,6 +1706,8 @@ function initIconsAndEvents(): void {
   byId("search-icon").replaceChildren(ICONS.search());
   listRefreshBtn.replaceChildren(ICONS.refresh());
   prereqCloseBtn.replaceChildren(ICONS.close());
+  consoleAuthCloseBtn.replaceChildren(ICONS.close());
+  pairCloseBtn.replaceChildren(ICONS.close());
 
   gwPowerBtn.addEventListener("click", () => {
     void toggleGatewayPower();
@@ -1604,6 +1788,71 @@ function initIconsAndEvents(): void {
   prereqModal.addEventListener("click", (e) => {
     if (e.target === prereqModal) closePrerequisitesModal();
   });
+
+  pairDeviceBtn.addEventListener("click", () => {
+    void openPairNewDeviceModal();
+  });
+  pairCloseBtn.addEventListener("click", () => {
+    pairModal.hidden = true;
+  });
+  pairModal.addEventListener("click", (e) => {
+    if (e.target === pairModal) pairModal.hidden = true;
+  });
+
+  consoleUnlockBtn.addEventListener("click", () => {
+    void openConsoleAuthModal();
+  });
+  consoleAuthCloseBtn.addEventListener("click", closeConsoleAuthModal);
+  consoleAuthModal.addEventListener("click", (e) => {
+    if (e.target === consoleAuthModal) closeConsoleAuthModal();
+  });
+  consoleAuthSwitchBtn.addEventListener("click", () => {
+    consoleAuthMode = consoleAuthMode === "pin" ? "token" : "pin";
+    syncConsoleAuthUi();
+    (consoleAuthMode === "pin" ? consoleVaultPin : consoleManualToken).focus();
+  });
+
+  consoleAuthForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    consoleAuthError.hidden = true;
+    consoleAuthSubmitBtn.disabled = true;
+
+    try {
+      let candidateToken = "";
+      if (consoleAuthMode === "pin" && consoleHasVault) {
+        const pin = consoleVaultPin.value;
+        consoleVaultPin.value = "";
+        candidateToken = await DeviceVault.unlock(pin);
+      } else {
+        candidateToken = consoleManualToken.value.trim();
+        consoleManualToken.value = "";
+        if (!candidateToken) {
+          throw new Error("Enter a valid gateway or device token.");
+        }
+      }
+
+      const verifyRes = await fetch(`${sanitizeGatewayUrl(state.gatewayUrl)}/api/v1/nodes`, {
+        headers: { Authorization: `Bearer ${candidateToken}`, Accept: "application/json" },
+      });
+      if (!verifyRes.ok) {
+        throw new Error(
+          verifyRes.status === 401
+            ? "Token rejected or device revoked. Pair this device at / or run `oxidited token`."
+            : `Gateway returned HTTP ${verifyRes.status}.`,
+        );
+      }
+
+      state.authToken = candidateToken;
+      consoleUnlockBtn.hidden = true;
+      closeConsoleAuthModal();
+      await refreshGatewayData();
+    } catch (err) {
+      consoleAuthError.textContent = err instanceof Error ? err.message : String(err);
+      consoleAuthError.hidden = false;
+    } finally {
+      consoleAuthSubmitBtn.disabled = false;
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1625,9 +1874,14 @@ async function bootstrap(): Promise<void> {
   } else if (window.location.origin && !window.location.origin.includes("tauri.localhost")) {
     state.gatewayUrl = sanitizeGatewayUrl(window.location.origin);
     state.authToken = null;
+    consoleUnlockBtn.hidden = false;
   }
 
   await Promise.all([refreshGatewayData(), refreshStartupTaskState(), runDiagnostics()]);
+
+  if (!hasTauriIpc() && !state.authToken && state.gatewayRunning) {
+    await openConsoleAuthModal();
+  }
 
   // First-launch prerequisite check (prompts only once if anything is missing)
   if (hasTauriIpc()) {

@@ -120,6 +120,12 @@
               </button>
             </div>
 
+            <button id="btn-pair-device" class="btn-primary btn-full" type="button">
+              Pair New Device
+            </button>
+            <button id="btn-console-unlock" class="btn-subtle btn-full" type="button" hidden>
+              Unlock with Local PIN
+            </button>
             <button id="btn-prereqs" class="btn-subtle btn-full" type="button">
               Setup Prerequisites
             </button>
@@ -160,6 +166,60 @@
         </div>
         <div id="prereq-body" class="modal-body"></div>
         <div id="prereq-footer" class="modal-footer"></div>
+      </div>
+    </div>
+
+    <!-- Browser Console Local Vault PIN / Token Unlock Modal -->
+    <div id="console-auth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="console-auth-title" hidden>
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="console-auth-title" class="modal-title">Unlock Admin Console</h2>
+          <button id="console-auth-close" class="icon-btn-sm" type="button" aria-label="Close unlock dialog"></button>
+        </div>
+        <form id="console-auth-form">
+          <div id="console-auth-body" class="modal-body">
+            <p id="console-auth-desc" class="helper-note"></p>
+            <div id="console-pin-group">
+              <label class="modal-field-label" for="console-vault-pin">Local vault PIN</label>
+              <input
+                id="console-vault-pin"
+                class="search-input modal-input"
+                type="password"
+                minlength="6"
+                placeholder="Enter your local PIN"
+                autocomplete="current-password"
+              />
+            </div>
+            <div id="console-tok-group" hidden>
+              <label class="modal-field-label" for="console-manual-token">Gateway or paired device token</label>
+              <input
+                id="console-manual-token"
+                class="search-input modal-input"
+                type="password"
+                placeholder="Paste gateway token (from `oxidited token`) or od1. token"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </div>
+            <div id="console-auth-error" class="startup-error" hidden></div>
+          </div>
+          <div class="modal-footer">
+            <button id="console-auth-switch" class="btn" type="button">Use token instead</button>
+            <button id="console-auth-submit" class="btn-primary" type="submit">Unlock</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 1-Click Pair New Device Modal -->
+    <div id="pair-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pair-modal-title" hidden>
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="pair-modal-title" class="modal-title">Pair New Device</h2>
+          <button id="pair-close" class="icon-btn-sm" type="button" aria-label="Close pairing dialog"></button>
+        </div>
+        <div id="pair-modal-body" class="modal-body"></div>
+        <div id="pair-modal-footer" class="modal-footer"></div>
       </div>
     </div>
 
