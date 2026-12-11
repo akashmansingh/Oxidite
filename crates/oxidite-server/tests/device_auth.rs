@@ -553,3 +553,200 @@ async fn test_enroll_with_replace_prevents_duplicate_devices_and_open_console_bl
         "proxied open-console must return 403 Forbidden: {raw}"
     );
 }
+
+#[tokio::test]
+async fn test_tracked_grant_lifecycle_consume_revoke_and_cross_user_isolation() {
+    use oxidite_directory::InMemoryDirectory;
+    use oxidite_server::{
+        AppState,
+        auth::UserStore,
+        create_app,
+        security::{RateLimiter, SecurityConfig},
+        share::ShareStore,
+    };
+    use oxidite_session::manager::SessionManager;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let store = DeviceStore::open_in_memory().await.unwrap();
+    let g_bob_init = store
+        .issue_enrollment_grant("bob", Duration::from_secs(600))
+        .await
+        .unwrap();
+    let bob = store.enroll(&g_bob_init, "Bob Laptop").await.unwrap();
+
+    let state = AppState {
+        manager: SessionManager::new(),
+        token: "admin-grant-lifecycle-secret".into(),
+        static_dir: "web/dist".into(),
+        known_hosts: oxidite_ssh::KnownHostsStore::new(),
+        security: SecurityConfig::default(),
+        auth: UserStore::new(),
+        shares: ShareStore::new(),
+        rate_limiter: RateLimiter::new(),
+        metrics: oxidite_server::metrics::MetricsCollector::new(),
+        node_id: "node-grant-lifecycle".into(),
+        directory: Arc::new(InMemoryDirectory::new()),
+        devices: store.clone(),
+        device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            create_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    async fn http_req(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let auth_hdr = auth
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let payload = body.unwrap_or("");
+        let ct = if body.is_some() {
+            "Content-Type: application/json\r\n"
+        } else {
+            ""
+        };
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}{ct}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (code, resp_body.to_string())
+    }
+
+    // 1. Issue default 10-minute (600s) grant -> returns non-secret grant_id
+    let (code, body) = http_req(
+        addr,
+        "POST",
+        "/api/v1/devices/grant",
+        Some("admin-grant-lifecycle-secret"),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    let issued: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let grant_id = issued["grant_id"].as_str().unwrap().to_string();
+    let grant_secret = issued["grant"].as_str().unwrap().to_string();
+    assert_eq!(issued["expires_in_secs"].as_u64(), Some(600));
+
+    // 2. Owner sees pending status; Bob is forbidden (403)
+    let (code_st, body_st) = http_req(
+        addr,
+        "GET",
+        &format!("/api/v1/devices/grant/{grant_id}"),
+        Some("admin-grant-lifecycle-secret"),
+        None,
+    )
+    .await;
+    assert_eq!(code_st, 200, "{body_st}");
+    let st_json: serde_json::Value = serde_json::from_str(&body_st).unwrap();
+    assert_eq!(st_json["status"], "pending");
+
+    let (code_bob, _) = http_req(
+        addr,
+        "GET",
+        &format!("/api/v1/devices/grant/{grant_id}"),
+        Some(&bob.token),
+        None,
+    )
+    .await;
+    assert_eq!(code_bob, 403);
+
+    // 3. Phone enrolls using the grant -> status immediately flips to "consumed" with device_label
+    let enroll_body = serde_json::json!({
+        "grant": grant_secret,
+        "label": "Redmi 14 5G",
+        "replace_device_id": bob.device_id.to_string(),
+    })
+    .to_string();
+    let (code_en, body_en) = http_req(
+        addr,
+        "POST",
+        "/api/v1/devices/enroll",
+        None,
+        Some(&enroll_body),
+    )
+    .await;
+    assert_eq!(code_en, 200, "{body_en}");
+
+    let (code_st2, body_st2) = http_req(
+        addr,
+        "GET",
+        &format!("/api/v1/devices/grant/{grant_id}"),
+        Some("admin-grant-lifecycle-secret"),
+        None,
+    )
+    .await;
+    assert_eq!(code_st2, 200);
+    let st2: serde_json::Value = serde_json::from_str(&body_st2).unwrap();
+    assert_eq!(st2["status"], "consumed");
+    assert_eq!(st2["device_label"], "Redmi 14 5G");
+
+    // Reusing the same QR grant must fail with 401
+    let (code_replay, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/devices/enroll",
+        None,
+        Some(&enroll_body),
+    )
+    .await;
+    assert_eq!(code_replay, 401);
+
+    // 4. Explicit revocation of an unused grant invalidates it immediately
+    let (code_g2, body_g2) = http_req(
+        addr,
+        "POST",
+        "/api/v1/devices/grant",
+        Some("admin-grant-lifecycle-secret"),
+        Some(r#"{"ttl_secs":600}"#),
+    )
+    .await;
+    assert_eq!(code_g2, 200);
+    let g2: serde_json::Value = serde_json::from_str(&body_g2).unwrap();
+    let g2_id = g2["grant_id"].as_str().unwrap();
+    let g2_tok = g2["grant"].as_str().unwrap();
+
+    let (code_del, _) = http_req(
+        addr,
+        "DELETE",
+        &format!("/api/v1/devices/grant/{g2_id}"),
+        Some("admin-grant-lifecycle-secret"),
+        None,
+    )
+    .await;
+    assert_eq!(code_del, 204);
+
+    let (code_use_revoked, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/devices/enroll",
+        None,
+        Some(&serde_json::json!({ "grant": g2_tok, "label": "Late Phone" }).to_string()),
+    )
+    .await;
+    assert_eq!(code_use_revoked, 401);
+}

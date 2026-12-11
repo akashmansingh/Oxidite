@@ -104,11 +104,50 @@ pub struct EnrollmentResult {
     pub user_id: String,
     pub token: String,
     pub label: String,
+    /// Set only when `replace_device_id` matched an existing device owned by the SAME `user_id`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced_device_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IssuedGrant {
+    pub grant_id: Uuid,
+    pub grant: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GrantLifecycleState {
+    Pending,
+    Consumed,
+    Expired,
+    Revoked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantStatusInfo {
+    pub grant_id: Uuid,
+    pub status: GrantLifecycleState,
+    pub expires_in_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_label: Option<String>,
 }
 
 struct EnrollmentGrant {
+    grant_id: Option<Uuid>,
     user_id: String,
     expires_at: Option<Instant>,
+}
+
+struct TrackedGrantRecord {
+    token_hash: String,
+    user_id: String,
+    expires_at: Instant,
+    state: GrantLifecycleState,
+    device_id: Option<Uuid>,
+    device_label: Option<String>,
 }
 
 #[derive(Clone)]
@@ -122,6 +161,9 @@ pub struct DeviceStore {
     backend: Backend,
     /// In-memory grants, used only by the SQLite backend (Postgres keeps them in `enrollment_grants`).
     grants: Arc<Mutex<HashMap<String, EnrollmentGrant>>>,
+    /// Non-secret grant status registry keyed by `grant_id` so UI modals detect QR scan/expiry
+    /// without ever putting secret `eg_...` grant tokens in GET URLs.
+    grant_statuses: Arc<Mutex<HashMap<Uuid, TrackedGrantRecord>>>,
 }
 
 /// Postgres advisory-lock key serializing schema creation across booting gateways.
@@ -171,6 +213,7 @@ impl Default for DeviceStore {
         Self {
             backend: Backend::Sqlite(pool),
             grants: Arc::new(Mutex::new(HashMap::new())),
+            grant_statuses: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -218,6 +261,7 @@ impl DeviceStore {
         let store = Self {
             backend: Backend::Sqlite(pool),
             grants: Arc::new(Mutex::new(HashMap::new())),
+            grant_statuses: Arc::new(Mutex::new(HashMap::new())),
         };
         store.ensure_migrated().await?;
         Ok(store)
@@ -239,6 +283,7 @@ impl DeviceStore {
         let store = Self {
             backend: Backend::Postgres(pool),
             grants: Arc::new(Mutex::new(HashMap::new())),
+            grant_statuses: Arc::new(Mutex::new(HashMap::new())),
         };
         store.ensure_migrated().await?;
         Ok(store)
@@ -336,6 +381,7 @@ impl DeviceStore {
                 self.grants.lock().unwrap().insert(
                     grant_hash(token),
                     EnrollmentGrant {
+                        grant_id: None,
                         user_id: user_id.to_string(),
                         expires_at: None,
                     },
@@ -363,15 +409,29 @@ impl DeviceStore {
         user_id: &str,
         ttl: Duration,
     ) -> Result<String, DeviceAuthError> {
+        Ok(self
+            .issue_tracked_enrollment_grant(user_id, ttl)
+            .await?
+            .grant)
+    }
+
+    /// Issues a single-use enrollment grant paired with a non-secret `grant_id` for safe UI polling.
+    pub async fn issue_tracked_enrollment_grant(
+        &self,
+        user_id: &str,
+        ttl: Duration,
+    ) -> Result<IssuedGrant, DeviceAuthError> {
         let ttl = Duration::from_secs(ttl.as_secs().clamp(10, 3600));
+        let grant_id = Uuid::new_v4();
         let grant_token = format!("eg_{}_{}", Uuid::new_v4(), Uuid::new_v4());
+        let token_hash = grant_hash(&grant_token);
+        let now = Instant::now();
+        let exp = now
+            .checked_add(ttl)
+            .unwrap_or_else(|| now + Duration::from_secs(600));
 
         match &self.backend {
             Backend::Sqlite(_) => {
-                let now = Instant::now();
-                let exp = now
-                    .checked_add(ttl)
-                    .unwrap_or_else(|| now + Duration::from_secs(300));
                 let mut grants = self.grants.lock().unwrap();
                 grants.retain(|_, g| g.expires_at.is_none_or(|e| e > now));
                 if grants.len() >= 1024
@@ -384,8 +444,9 @@ impl DeviceStore {
                     grants.remove(&oldest);
                 }
                 grants.insert(
-                    grant_hash(&grant_token),
+                    token_hash.clone(),
                     EnrollmentGrant {
+                        grant_id: Some(grant_id),
                         user_id: user_id.to_string(),
                         expires_at: Some(exp),
                     },
@@ -404,7 +465,7 @@ impl DeviceStore {
                     "INSERT INTO enrollment_grants (token_hash, user_id, expires_at)
                      VALUES ($1, $2, NOW() + make_interval(secs => $3))",
                 )
-                .bind(grant_hash(&grant_token))
+                .bind(&token_hash)
                 .bind(user_id)
                 .bind(ttl.as_secs_f64())
                 .execute(pool)
@@ -413,17 +474,147 @@ impl DeviceStore {
             }
         }
 
-        Ok(grant_token)
+        {
+            let mut statuses = self.grant_statuses.lock().unwrap();
+            let retention_cutoff = now.checked_sub(Duration::from_secs(900)).unwrap_or(now);
+            statuses.retain(|_, rec| rec.expires_at > retention_cutoff);
+            if statuses.len() >= 1024
+                && let Some(oldest_id) = statuses
+                    .iter()
+                    .min_by_key(|(_, rec)| rec.expires_at)
+                    .map(|(k, _)| *k)
+            {
+                statuses.remove(&oldest_id);
+            }
+            statuses.insert(
+                grant_id,
+                TrackedGrantRecord {
+                    token_hash,
+                    user_id: user_id.to_string(),
+                    expires_at: exp,
+                    state: GrantLifecycleState::Pending,
+                    device_id: None,
+                    device_label: None,
+                },
+            );
+        }
+
+        Ok(IssuedGrant {
+            grant_id,
+            grant: grant_token,
+        })
     }
 
-    /// Atomically consumes a grant, returning its user if it existed and had not expired.
-    async fn take_grant(&self, grant: &str) -> Result<Option<String>, DeviceAuthError> {
+    /// Returns the lifecycle status (`pending` / `consumed` / `expired` / `revoked`) of a tracked
+    /// pairing grant by its non-secret `grant_id`. Enforces caller ownership.
+    pub async fn grant_status(
+        &self,
+        grant_id: Uuid,
+        caller_user_id: &str,
+        is_admin: bool,
+    ) -> Result<GrantStatusInfo, DeviceAuthError> {
+        let now = Instant::now();
+        let (token_hash, mut info) = {
+            let mut statuses = self.grant_statuses.lock().unwrap();
+            let Some(rec) = statuses.get_mut(&grant_id) else {
+                return Err(DeviceAuthError::NotFound);
+            };
+            if !is_admin && rec.user_id != caller_user_id {
+                return Err(DeviceAuthError::Unauthorized);
+            }
+            if rec.state == GrantLifecycleState::Pending && now >= rec.expires_at {
+                rec.state = GrantLifecycleState::Expired;
+            }
+            let remaining = if rec.state == GrantLifecycleState::Pending && rec.expires_at > now {
+                rec.expires_at.saturating_duration_since(now).as_secs()
+            } else {
+                0
+            };
+            (
+                rec.token_hash.clone(),
+                GrantStatusInfo {
+                    grant_id,
+                    status: rec.state.clone(),
+                    expires_in_secs: remaining,
+                    device_id: rec.device_id.map(|id| id.to_string()),
+                    device_label: rec.device_label.clone(),
+                },
+            )
+        };
+
+        // In multi-node Postgres mode, another gateway node may have consumed the grant.
+        if info.status == GrantLifecycleState::Pending
+            && let Backend::Postgres(pool) = &self.backend
+        {
+            self.ensure_migrated().await?;
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM enrollment_grants WHERE token_hash = $1 AND (expires_at IS NULL OR expires_at > NOW()))",
+            )
+            .bind(&token_hash)
+            .fetch_one(pool)
+            .await
+            .map_err(db_err)?;
+            if !exists {
+                info.status = GrantLifecycleState::Consumed;
+                info.expires_in_secs = 0;
+                if let Some(rec) = self.grant_statuses.lock().unwrap().get_mut(&grant_id) {
+                    rec.state = GrantLifecycleState::Consumed;
+                }
+            }
+        }
+
+        Ok(info)
+    }
+
+    /// Explicitly revokes an unused pairing grant (e.g. when regenerating a QR code or closing the modal).
+    pub async fn revoke_grant(
+        &self,
+        grant_id: Uuid,
+        caller_user_id: &str,
+        is_admin: bool,
+    ) -> Result<(), DeviceAuthError> {
+        let token_hash = {
+            let mut statuses = self.grant_statuses.lock().unwrap();
+            let Some(rec) = statuses.get_mut(&grant_id) else {
+                return Err(DeviceAuthError::NotFound);
+            };
+            if !is_admin && rec.user_id != caller_user_id {
+                return Err(DeviceAuthError::Unauthorized);
+            }
+            if rec.state == GrantLifecycleState::Pending {
+                rec.state = GrantLifecycleState::Revoked;
+            }
+            rec.token_hash.clone()
+        };
+
         match &self.backend {
             Backend::Sqlite(_) => {
-                let info = self.grants.lock().unwrap().remove(&grant_hash(grant));
+                self.grants.lock().unwrap().remove(&token_hash);
+            }
+            Backend::Postgres(pool) => {
+                self.ensure_migrated().await?;
+                sqlx::query("DELETE FROM enrollment_grants WHERE token_hash = $1")
+                    .bind(&token_hash)
+                    .execute(pool)
+                    .await
+                    .map_err(db_err)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically consumes a grant, returning `(user_id, optional_grant_id, token_hash)` if valid and unexpired.
+    async fn take_grant(
+        &self,
+        grant: &str,
+    ) -> Result<Option<(String, Option<Uuid>, String)>, DeviceAuthError> {
+        let hashed = grant_hash(grant);
+        match &self.backend {
+            Backend::Sqlite(_) => {
+                let info = self.grants.lock().unwrap().remove(&hashed);
                 Ok(info.and_then(|g| match g.expires_at {
                     Some(exp) if Instant::now() > exp => None,
-                    _ => Some(g.user_id),
+                    _ => Some((g.user_id, g.grant_id, hashed)),
                 }))
             }
             Backend::Postgres(pool) => {
@@ -431,13 +622,13 @@ impl DeviceStore {
                     "DELETE FROM enrollment_grants WHERE token_hash = $1
                      RETURNING user_id, (expires_at IS NULL OR expires_at > NOW()) AS valid",
                 )
-                .bind(grant_hash(grant))
+                .bind(&hashed)
                 .fetch_optional(pool)
                 .await
                 .map_err(db_err)?;
                 match row {
                     Some(r) if r.try_get::<bool, _>("valid").map_err(db_err)? => {
-                        Ok(Some(r.try_get("user_id").map_err(db_err)?))
+                        Ok(Some((r.try_get("user_id").map_err(db_err)?, None, hashed)))
                     }
                     _ => Ok(None),
                 }
@@ -463,7 +654,7 @@ impl DeviceStore {
         replace_device_id: Option<Uuid>,
     ) -> Result<EnrollmentResult, DeviceAuthError> {
         self.ensure_migrated().await?;
-        let user_id = self
+        let (user_id, taken_grant_id, taken_hash) = self
             .take_grant(grant)
             .await?
             .ok_or(DeviceAuthError::InvalidGrant)?;
@@ -511,28 +702,51 @@ impl DeviceStore {
             }
         }
 
+        let mut replaced_device_id = None;
         if let Some(old_id) = replace_device_id
             && old_id != device_id
         {
-            match &self.backend {
-                Backend::Sqlite(pool) => {
-                    let _ = sqlx::query(
-                        "UPDATE devices SET revoked = 1 WHERE device_id = ? AND user_id = ?",
-                    )
-                    .bind(old_id.to_string())
-                    .bind(&user_id)
-                    .execute(pool)
-                    .await;
+            let rows = match &self.backend {
+                Backend::Sqlite(pool) => sqlx::query(
+                    "UPDATE devices SET revoked = 1 WHERE device_id = ? AND user_id = ? AND revoked = 0",
+                )
+                .bind(old_id.to_string())
+                .bind(&user_id)
+                .execute(pool)
+                .await
+                .map(|r| r.rows_affected())
+                .unwrap_or(0),
+                Backend::Postgres(pool) => sqlx::query(
+                    "UPDATE devices SET revoked = TRUE WHERE device_id = $1 AND user_id = $2 AND revoked = FALSE",
+                )
+                .bind(old_id)
+                .bind(&user_id)
+                .execute(pool)
+                .await
+                .map(|r| r.rows_affected())
+                .unwrap_or(0),
+            };
+            if rows > 0 {
+                replaced_device_id = Some(old_id);
+            }
+        }
+
+        // Mark tracked grant consumed so any open Console/Terminal QR modal disables immediately.
+        {
+            let mut statuses = self.grant_statuses.lock().unwrap();
+            if let Some(gid) = taken_grant_id {
+                if let Some(rec) = statuses.get_mut(&gid) {
+                    rec.state = GrantLifecycleState::Consumed;
+                    rec.device_id = Some(device_id);
+                    rec.device_label = Some(clean_label.to_string());
                 }
-                Backend::Postgres(pool) => {
-                    let _ = sqlx::query(
-                        "UPDATE devices SET revoked = TRUE WHERE device_id = $1 AND user_id = $2",
-                    )
-                    .bind(old_id)
-                    .bind(&user_id)
-                    .execute(pool)
-                    .await;
-                }
+            } else if let Some((_, rec)) = statuses
+                .iter_mut()
+                .find(|(_, rec)| rec.token_hash == taken_hash)
+            {
+                rec.state = GrantLifecycleState::Consumed;
+                rec.device_id = Some(device_id);
+                rec.device_label = Some(clean_label.to_string());
             }
         }
 
@@ -543,6 +757,7 @@ impl DeviceStore {
             user_id,
             token,
             label: clean_label.to_string(),
+            replaced_device_id,
         })
     }
 

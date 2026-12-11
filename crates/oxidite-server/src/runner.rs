@@ -607,7 +607,9 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
 
         if let Some(ts_url) = detect_tailscale_remote_url() {
             println!("Remote URL (Private Tailscale HTTPS): {ts_url}");
-            println!("Run `oxidited pair` to display a 5-minute phone pairing QR code.");
+            println!(
+                "Open Oxidite Console -> Pair New Device (QR) (or run `oxidited pair`) for a 10-minute single-use phone QR code."
+            );
         }
         if let Some(cfg) = tls_config {
             tracing::info!("Oxidite session gateway listening on https://{bound_addr}");

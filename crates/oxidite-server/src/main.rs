@@ -41,7 +41,7 @@ fn run_pair_subcommand() -> Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
-    let body = r#"{"ttl_secs":300}"#;
+    let body = r#"{"ttl_secs":600}"#;
     let req = format!(
         "POST /api/v1/devices/grant HTTP/1.1\r\nHost: {connect_host}:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -71,7 +71,7 @@ fn run_pair_subcommand() -> Result<()> {
     let ttl = parsed
         .get("expires_in_secs")
         .and_then(|v| v.as_u64())
-        .unwrap_or(300);
+        .unwrap_or(600);
 
     let ts_url = oxidite_server::runner::detect_tailscale_remote_url();
     let pair_url = if let Some(ref base) = ts_url {
@@ -148,7 +148,7 @@ fn handle_cli_subcommand() -> Result<bool> {
             println!("Usage:");
             println!("  oxidited                Start the Oxidite session gateway");
             println!(
-                "  oxidited pair           Generate a 5-minute single-use phone pairing QR code"
+                "  oxidited pair           Generate a 10-minute single-use phone pairing QR code"
             );
             println!("  oxidited token          Print the persistent gateway bootstrap token");
             println!("  oxidited rotate-token   Rotate gateway.token (keeps paired devices valid)");

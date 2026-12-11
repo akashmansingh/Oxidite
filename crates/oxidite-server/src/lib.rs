@@ -244,6 +244,10 @@ pub fn create_app(state: AppState) -> Router {
             .route("/shares/:token", delete(revoke_share_handler))
             .route("/devices/enroll", post(enroll_device_handler))
             .route("/devices/grant", post(issue_device_grant_handler))
+            .route(
+                "/devices/grant/:id",
+                get(get_device_grant_status_handler).delete(revoke_device_grant_handler),
+            )
             .route("/devices", get(list_devices_handler))
             .route(
                 "/devices/:id",
@@ -516,6 +520,7 @@ pub struct DeviceGrantRequest {
 
 #[derive(Serialize)]
 pub struct DeviceGrantResponse {
+    pub grant_id: String,
     pub grant: String,
     pub expires_in_secs: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -552,9 +557,8 @@ async fn enroll_device_handler(
         .await
     {
         Ok(res) => {
-            if let Some(old_id) = replace_id
-                && old_id != res.device_id
-            {
+            // Only close the superseded WebSocket if the DB verified the SAME user owned it.
+            if let Some(old_id) = res.replaced_device_id {
                 state.device_connections.close_local(old_id);
             }
             let dev_id_str = res.device_id.to_string();
@@ -578,41 +582,28 @@ async fn issue_device_grant_handler(
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
     Json(payload): Json<DeviceGrantRequest>,
-) -> Result<Json<DeviceGrantResponse>, StatusCode> {
+) -> Result<Json<DeviceGrantResponse>, api_error::ApiError> {
     let peer_opt = peer.map(|c| c.0);
     let rl_key = security::rate_limit_key_for_peer(peer_opt, &headers, "grant");
     if !state
         .rate_limiter
         .check_limit(&rl_key, 30, Duration::from_secs(60))
     {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(api_error::ApiError::rate_limited(
+            "Too many pairing grant requests; retry shortly",
+        ));
     }
-    let auth_header = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok());
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    authz::authorize(&principal, authz::Action::IssueDeviceGrant)?;
 
-    let user_id = if let Some(h) = auth_header {
-        let token = h.strip_prefix("Bearer ").unwrap_or(h).trim();
-        if let Ok(principal) = state.devices.authenticate(token).await {
-            principal.user_id
-        } else if let Some(uid) = state.auth.validate_token(token) {
-            uid
-        } else if security::is_master_token(token, &state.token) {
-            "admin".to_string()
-        } else {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-    } else {
-        return Err(StatusCode::UNAUTHORIZED);
-    };
-
-    let ttl_secs = payload.ttl_secs.unwrap_or(300).clamp(10, 3600);
+    // Default to 10-minute single-use pairing QR TTL (bounded 10s..=3600s).
+    let ttl_secs = payload.ttl_secs.unwrap_or(600).clamp(10, 3600);
     match state
         .devices
-        .issue_enrollment_grant(&user_id, Duration::from_secs(ttl_secs))
+        .issue_tracked_enrollment_grant(&principal.user_id, Duration::from_secs(ttl_secs))
         .await
     {
-        Ok(grant) => {
+        Ok(issued) => {
             let peer_addr = peer_opt.unwrap_or_else(|| {
                 std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
             });
@@ -623,12 +614,87 @@ async fn issue_device_grant_handler(
                 .unwrap_or_else(|| "127.0.0.1:3030".to_string());
             let base = origin_policy_for(&state).external_base_url(peer_addr, &headers, &fallback);
             Ok(Json(DeviceGrantResponse {
-                share_url: Some(format!("{base}/#pair={grant}")),
-                grant,
+                grant_id: issued.grant_id.to_string(),
+                share_url: Some(format!("{base}/#pair={}", issued.grant)),
+                grant: issued.grant,
                 expires_in_secs: ttl_secs,
             }))
         }
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(_) => Err(api_error::ApiError::internal(
+            "Failed to issue device enrollment grant",
+        )),
+    }
+}
+
+async fn get_device_grant_status_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Path(grant_id_str): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<devices::GrantStatusInfo>, api_error::ApiError> {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "grant_status");
+    if !state
+        .rate_limiter
+        .check_limit(&rl_key, 120, Duration::from_secs(60))
+    {
+        return Err(api_error::ApiError::rate_limited(
+            "Rate limit exceeded polling grant status",
+        ));
+    }
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    let grant_id = uuid::Uuid::parse_str(&grant_id_str)
+        .map_err(|_| api_error::ApiError::bad_request("Invalid grant_id UUID"))?;
+    match state
+        .devices
+        .grant_status(grant_id, &principal.user_id, principal.is_admin())
+        .await
+    {
+        Ok(info) => Ok(Json(info)),
+        Err(devices::DeviceAuthError::NotFound) => {
+            Err(api_error::ApiError::not_found("Pairing grant not found"))
+        }
+        Err(devices::DeviceAuthError::Unauthorized) => Err(api_error::ApiError::forbidden(
+            "You do not own this pairing grant",
+        )),
+        Err(_) => Err(api_error::ApiError::internal(
+            "Failed to inspect pairing grant status",
+        )),
+    }
+}
+
+async fn revoke_device_grant_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Path(grant_id_str): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, api_error::ApiError> {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "grant_revoke");
+    if !state
+        .rate_limiter
+        .check_limit(&rl_key, 60, Duration::from_secs(60))
+    {
+        return Err(api_error::ApiError::rate_limited(
+            "Too many grant revocation requests",
+        ));
+    }
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    let grant_id = uuid::Uuid::parse_str(&grant_id_str)
+        .map_err(|_| api_error::ApiError::bad_request("Invalid grant_id UUID"))?;
+    match state
+        .devices
+        .revoke_grant(grant_id, &principal.user_id, principal.is_admin())
+        .await
+    {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(devices::DeviceAuthError::NotFound) => {
+            Err(api_error::ApiError::not_found("Pairing grant not found"))
+        }
+        Err(devices::DeviceAuthError::Unauthorized) => Err(api_error::ApiError::forbidden(
+            "You do not own this pairing grant",
+        )),
+        Err(_) => Err(api_error::ApiError::internal(
+            "Failed to revoke pairing grant",
+        )),
     }
 }
 

@@ -933,8 +933,7 @@ fn enable_phone_access_with_state(state: &ConsoleRuntimeState) -> EnablePhoneAcc
                         remote_url: st.tailscale_serve_url.clone(),
                         needs_https_certs: false,
                         dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
-                        output: logs.join("
-"),
+                        output: logs.join("\n"),
                         status: st,
                     };
                 }
@@ -947,10 +946,7 @@ fn enable_phone_access_with_state(state: &ConsoleRuntimeState) -> EnablePhoneAcc
                     remote_url: st.tailscale_serve_url.clone(),
                     needs_https_certs: false,
                     dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
-                    output: logs.join(
-                        "
-",
-                    ),
+                    output: logs.join("\n"),
                     status: st,
                 };
             }
@@ -991,10 +987,7 @@ fn enable_phone_access_with_state(state: &ConsoleRuntimeState) -> EnablePhoneAcc
                     remote_url: st.tailscale_serve_url.clone(),
                     needs_https_certs: needs_certs,
                     dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
-                    output: logs.join(
-                        "
-",
-                    ),
+                    output: logs.join("\n"),
                     status: st,
                 };
             }
@@ -1007,10 +1000,7 @@ fn enable_phone_access_with_state(state: &ConsoleRuntimeState) -> EnablePhoneAcc
                 remote_url: st.tailscale_serve_url.clone(),
                 needs_https_certs: false,
                 dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
-                output: logs.join(
-                    "
-",
-                ),
+                output: logs.join("\n"),
                 status: st,
             };
         }
@@ -1071,10 +1061,7 @@ fn enable_phone_access_with_state(state: &ConsoleRuntimeState) -> EnablePhoneAcc
         remote_url: final_status.tailscale_serve_url.clone(),
         needs_https_certs: false,
         dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
-        output: logs.join(
-            "
-",
-        ),
+        output: logs.join("\n"),
         status: final_status,
     }
 }
