@@ -1,6 +1,6 @@
 [package]
 name = "oxidite-console"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Oxidite Console desktop launcher backed by system WebView2 via Tauri v2"
 license = "MIT"
