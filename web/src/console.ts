@@ -25,11 +25,16 @@ import {
   type DiagnosticsReport,
   type FixActionResult,
   type NodeRecord,
+  type EnablePhoneAccessResult,
+  type PaginatedEnvelope,
+  type PhoneAccessStatus,
   type PrerequisitesReport,
   type SessionRecord,
   type StartupTaskState,
+  type StructuredApiError,
 } from "./console-model";
 import { DeviceVault } from "./device-vault";
+import { createQrSvgElement } from "./qr";
 import { pack, parse, PROTOCOL_VERSION } from "./protocol";
 
 // ---------------------------------------------------------------------------
@@ -245,9 +250,25 @@ const startupStateText = byId<HTMLDivElement>("startup-state-text");
 const startupToggleBtn = byId<HTMLButtonElement>("startup-toggle");
 const startupErrorEl = byId<HTMLDivElement>("startup-error");
 const startupRegisterBtn = byId<HTMLButtonElement>("startup-register");
+const startupCardEl = byId<HTMLDivElement>("startup-card");
+const phoneAccessBtn = byId<HTMLButtonElement>("btn-phone-access");
 const pairDeviceBtn = byId<HTMLButtonElement>("btn-pair-device");
 const consoleUnlockBtn = byId<HTMLButtonElement>("btn-console-unlock");
 const prereqsBtn = byId<HTMLButtonElement>("btn-prereqs");
+const errorBannerEl = byId<HTMLDivElement>("console-error-banner");
+const errorCodeEl = byId<HTMLSpanElement>("console-error-code");
+const errorMsgEl = byId<HTMLSpanElement>("console-error-msg");
+const errorRetryBtn = byId<HTMLButtonElement>("console-error-retry");
+const errorDismissBtn = byId<HTMLButtonElement>("console-error-dismiss");
+const filterPillsEl = byId<HTMLDivElement>("filter-pills");
+const listPaginationEl = byId<HTMLDivElement>("list-pagination");
+const pageSummaryEl = byId<HTMLSpanElement>("page-summary");
+const pagePrevBtn = byId<HTMLButtonElement>("page-prev");
+const pageNextBtn = byId<HTMLButtonElement>("page-next");
+const phoneModal = byId<HTMLDivElement>("phone-access-modal");
+const phoneModalCloseBtn = byId<HTMLButtonElement>("phone-modal-close");
+const phoneModalBody = byId<HTMLDivElement>("phone-modal-body");
+const phoneModalFooter = byId<HTMLDivElement>("phone-modal-footer");
 const consoleAuthModal = byId<HTMLDivElement>("console-auth-modal");
 const consoleAuthCloseBtn = byId<HTMLButtonElement>("console-auth-close");
 const consoleAuthForm = byId<HTMLFormElement>("console-auth-form");
@@ -278,8 +299,47 @@ const prereqFooter = byId<HTMLDivElement>("prereq-footer");
 
 let copyFeedbackTimer: number | null = null;
 let refreshIntervalId: number | null = null;
+let searchDebounceTimer: number | null = null;
 let refreshInFlight = false;
 let activeWsProbe: WebSocket | null = null;
+let phoneWizardBusy = false;
+
+const PAGE_LIMIT = 15;
+const pageState: Record<"sessions" | "devices" | "nodes", { offset: number; total: number; hasMore: boolean }> = {
+  sessions: { offset: 0, total: 0, hasMore: false },
+  devices: { offset: 0, total: 0, hasMore: false },
+  nodes: { offset: 0, total: 0, hasMore: false },
+};
+const filterState: {
+  sessions: "all" | "running" | "detached";
+  devices: "active" | "revoked";
+  nodes: "all" | "healthy";
+} = {
+  sessions: "all",
+  devices: "active",
+  nodes: "all",
+};
+
+class ApiHttpError extends Error {
+  readonly code: string;
+  readonly status: number;
+  constructor(err: StructuredApiError) {
+    super(err.message);
+    this.code = err.code;
+    this.status = err.status;
+  }
+}
+
+function showErrorBanner(code: string, message: string, retryLabel = "Retry"): void {
+  errorCodeEl.textContent = code;
+  errorMsgEl.textContent = message;
+  errorRetryBtn.textContent = retryLabel;
+  errorBannerEl.hidden = false;
+}
+
+function clearErrorBanner(): void {
+  errorBannerEl.hidden = true;
+}
 
 // ---------------------------------------------------------------------------
 // Backend HTTP Helpers
@@ -307,20 +367,23 @@ async function apiFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      let detail = text.slice(0, 140);
+      let code = `HTTP_${res.status}`;
+      let detail = text.slice(0, 160) || res.statusText || "Request failed";
       try {
-        const parsed = JSON.parse(text) as { error?: { message?: string; code?: string } };
-        if (parsed.error?.message) {
-          detail = parsed.error.message;
-        }
+        const parsed = JSON.parse(text) as { error?: { message?: string; code?: string; status?: number } };
+        if (parsed.error?.code) code = parsed.error.code;
+        if (parsed.error?.message) detail = parsed.error.message;
       } catch {
         // Non-JSON error body
       }
       if (res.status === 401 && !hasTauriIpc()) {
         state.authToken = null;
+        state.devices = [];
+        state.sessions = [];
+        state.nodes = [];
         consoleUnlockBtn.hidden = false;
       }
-      throw new Error(`HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
+      throw new ApiHttpError({ code, message: detail, status: res.status });
     }
     if (res.status === 204) {
       return undefined as T;
@@ -374,22 +437,93 @@ async function refreshGatewayData(): Promise<void> {
       return;
     }
 
+    // In browser mode, wait until the user unlocks via Local Vault PIN before hitting
+    // authenticated /api/v1/* endpoints (avoids 401 polling spam every 5 seconds).
+    if (!hasTauriIpc() && !state.authToken) {
+      state.devices = [];
+      state.sessions = [];
+      state.nodes = [];
+      state.gatewayTitle = "oxidite-gateway";
+      state.lastFetchError = "Locked — unlock with your Local Vault PIN to view devices and sessions.";
+      consoleUnlockBtn.hidden = false;
+      renderAll();
+      return;
+    }
+
+    const buildPagedPath = (base: string, tabKey: "sessions" | "devices" | "nodes"): string => {
+      const params = new URLSearchParams();
+      params.set("limit", String(PAGE_LIMIT));
+      params.set("offset", String(pageState[tabKey].offset));
+      params.set("envelope", "true");
+      if (state.activeTab === tabKey && state.searchQuery.trim()) {
+        params.set("q", state.searchQuery.trim());
+      }
+      if (tabKey === "sessions" && filterState.sessions !== "all") {
+        params.set("state", filterState.sessions);
+      }
+      if (tabKey === "devices") {
+        params.set("revoked", filterState.devices === "revoked" ? "true" : "false");
+      }
+      if (tabKey === "nodes" && filterState.nodes === "healthy") {
+        params.set("healthy", "true");
+      }
+      return `${base}?${params.toString()}`;
+    };
+
+    const unwrapEnvelope = <T,>(
+      raw: unknown,
+      fallbackKey: string,
+      tabKey: "sessions" | "devices" | "nodes",
+    ): T[] => {
+      if (raw && typeof raw === "object" && Array.isArray((raw as PaginatedEnvelope<T>).items)) {
+        const env = raw as PaginatedEnvelope<T>;
+        pageState[tabKey] = {
+          offset: env.offset,
+          total: env.total,
+          hasMore: env.has_more,
+        };
+        return env.items;
+      }
+      const arr = unwrapArray<T>(raw, fallbackKey);
+      pageState[tabKey] = { offset: 0, total: arr.length, hasMore: false };
+      return arr;
+    };
+
     state.lastFetchError = null;
     const [devicesRes, sessionsRes, nodesRes] = await Promise.allSettled([
-      apiFetchJson<unknown>("/api/v1/devices"),
-      apiFetchJson<unknown>("/api/v1/sessions"),
-      apiFetchJson<unknown>("/api/v1/nodes"),
+      apiFetchJson<unknown>(buildPagedPath("/api/v1/devices", "devices")),
+      apiFetchJson<unknown>(buildPagedPath("/api/v1/sessions", "sessions")),
+      apiFetchJson<unknown>(buildPagedPath("/api/v1/nodes", "nodes")),
     ]);
 
-  if (devicesRes.status === "fulfilled") {
-    state.devices = normalizeDevicesPayload(devicesRes.value);
-  }
-  if (sessionsRes.status === "fulfilled") {
-    state.sessions = normalizeSessionsPayload(sessionsRes.value);
-  }
-  if (nodesRes.status === "fulfilled") {
-    state.nodes = unwrapArray<NodeRecord>(nodesRes.value, "nodes");
-  }
+    let firstFailure: unknown = null;
+    if (devicesRes.status === "fulfilled") {
+      state.devices = normalizeDevicesPayload(unwrapEnvelope(devicesRes.value, "devices", "devices"));
+    } else {
+      firstFailure = devicesRes.reason;
+    }
+    if (sessionsRes.status === "fulfilled") {
+      state.sessions = normalizeSessionsPayload(unwrapEnvelope(sessionsRes.value, "sessions", "sessions"));
+    } else if (!firstFailure) {
+      firstFailure = sessionsRes.reason;
+    }
+    if (nodesRes.status === "fulfilled") {
+      state.nodes = unwrapEnvelope<NodeRecord>(nodesRes.value, "nodes", "nodes");
+    } else if (!firstFailure) {
+      firstFailure = nodesRes.reason;
+    }
+
+    if (firstFailure instanceof ApiHttpError) {
+      if (firstFailure.status === 401 && !hasTauriIpc()) {
+        showErrorBanner(firstFailure.code, firstFailure.message, "Unlock");
+      } else {
+        showErrorBanner(firstFailure.code, firstFailure.message, "Retry");
+      }
+    } else if (firstFailure) {
+      showErrorBanner("NETWORK_ERROR", String(firstFailure), "Retry");
+    } else {
+      clearErrorBanner();
+    }
 
   state.gatewayTitle = resolveGatewayTitle(state.nodes);
 
@@ -913,25 +1047,44 @@ async function openPairNewDeviceModal(): Promise<void> {
       grant.url?.trim() ||
       `${resolvePreferredCopyUrl(state)}/#pair=${encodeURIComponent(rawGrant)}`;
 
-    const note = el(
-      "p",
-      "helper-note",
-      "Open this single-use link on your phone or second laptop to pair it with its own Local Vault PIN (expires in 5 minutes; master gateway.token is never exposed).",
-    );
+    const preferTs = state.remoteUrl?.trim();
+    const effectivePairUrl =
+      preferTs && preferTs.startsWith("https://") && rawGrant
+        ? `${preferTs.replace(/\/+$/, "")}/#pair=${encodeURIComponent(rawGrant)}`
+        : pairUrl;
+
+    const qrWrap = el("div", "qr-wrap");
+    try {
+      const qrFrame = el("div", "qr-frame");
+      qrFrame.append(createQrSvgElement(effectivePairUrl, 200));
+      qrWrap.append(
+        qrFrame,
+        el(
+          "div",
+          "qr-caption",
+          preferTs
+            ? "Scan with your phone camera while connected to your private Tailscale tailnet (expires in 5m, single-use)."
+            : "Scan with a device on this host, or click 'Enable Phone Access' first for remote phone scanning.",
+        ),
+      );
+    } catch {
+      // Fallback gracefully to link/code only if URL exceeds QR limit
+    }
+
     const linkLabel = el("div", "modal-field-label", "Single-use pairing link");
-    const linkBox = el("div", "pairing-box", pairUrl);
+    const linkBox = el("div", "pairing-box", effectivePairUrl);
     const grantLabel = el("div", "modal-field-label", "Pairing grant code");
     const grantBox = el("div", "pairing-box", rawGrant);
-    pairModalBody.replaceChildren(note, linkLabel, linkBox, grantLabel, grantBox);
+    pairModalBody.replaceChildren(qrWrap, linkLabel, linkBox, grantLabel, grantBox);
 
     const copyLinkBtn = el("button", "btn-primary", "Copy Pairing Link");
     copyLinkBtn.type = "button";
     copyLinkBtn.addEventListener("click", async () => {
       try {
         if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(pairUrl);
+          await navigator.clipboard.writeText(effectivePairUrl);
         } else if (hasTauriIpc()) {
-          await invokeTauri<void>("copy_to_clipboard", { text: pairUrl });
+          await invokeTauri<void>("copy_to_clipboard", { text: effectivePairUrl });
         }
         copyLinkBtn.textContent = "Copied Link";
         showCopyFeedback("Copied");
@@ -972,6 +1125,233 @@ async function openPairNewDeviceModal(): Promise<void> {
     });
     pairModalFooter.replaceChildren(closeBtn);
   }
+}
+
+
+// ---------------------------------------------------------------------------
+// 1-Click Enable Phone Access Wizard (Private Tailnet + Instant QR Pairing)
+// ---------------------------------------------------------------------------
+function makePhoneStep(title: string, subtitle: string, ok: boolean, badgeText: string, warn = false): HTMLElement {
+  const row = el("div", "phone-step");
+  const left = el("div", "phone-step-left");
+  left.append(statusDot(ok ? "ok" : warn ? "warn" : "error"));
+  const textWrap = el("div");
+  textWrap.append(el("div", "phone-step-title", title), el("div", "phone-step-sub", subtitle));
+  left.append(textWrap);
+  const badge = el("span", `phone-badge ${ok ? "is-ok" : warn ? "is-warn" : "is-err"}`, badgeText);
+  row.append(left, badge);
+  return row;
+}
+
+async function openPhoneAccessWizard(autoRunEnable = false): Promise<void> {
+  if (!hasTauriIpc()) {
+    await openPairNewDeviceModal();
+    return;
+  }
+  phoneModal.hidden = false;
+  phoneModalBody.replaceChildren(el("p", "helper-note", "Checking Tailscale private tailnet & gateway status..."));
+  phoneModalFooter.replaceChildren();
+
+  let status: PhoneAccessStatus;
+  try {
+    status = await invokeTauri<PhoneAccessStatus>("get_phone_access_status");
+    if (status.tailscale_serve_url) {
+      state.remoteUrl = status.tailscale_serve_url;
+    }
+  } catch (err) {
+    phoneModalBody.replaceChildren(
+      el("p", "startup-error", `Could not inspect Tailscale status: ${String(err)}`),
+    );
+    const closeBtn = el("button", "btn", "Close");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", () => { phoneModal.hidden = true; });
+    phoneModalFooter.replaceChildren(closeBtn);
+    return;
+  }
+
+  if (autoRunEnable && !status.ready) {
+    await runOneClickEnablePhoneAccess();
+    return;
+  }
+
+  await renderPhoneAccessWizard(status, null);
+}
+
+async function runOneClickEnablePhoneAccess(): Promise<void> {
+  if (phoneWizardBusy) return;
+  phoneWizardBusy = true;
+  phoneModalBody.replaceChildren(
+    el("p", "helper-note", "Configuring private Tailscale Serve HTTPS (never public Funnel) and syncing gateway origins..."),
+  );
+  phoneModalFooter.replaceChildren();
+
+  try {
+    const res = await invokeTauri<EnablePhoneAccessResult>("enable_phone_access");
+    if (res.remote_url) {
+      state.remoteUrl = res.remote_url;
+    }
+    await Promise.all([refreshGatewayData(), runDiagnostics()]);
+    await renderPhoneAccessWizard(res.status, res);
+  } catch (err) {
+    phoneModalBody.replaceChildren(
+      el("p", "startup-error", `Enable Phone Access failed: ${String(err)}`),
+    );
+    const closeBtn = el("button", "btn", "Close");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", () => { phoneModal.hidden = true; });
+    phoneModalFooter.replaceChildren(closeBtn);
+  } finally {
+    phoneWizardBusy = false;
+  }
+}
+
+async function renderPhoneAccessWizard(
+  status: PhoneAccessStatus,
+  lastAction: EnablePhoneAccessResult | null,
+): Promise<void> {
+  const nodes: Node[] = [];
+
+  nodes.push(
+    el(
+      "p",
+      "helper-note",
+      "Oxidite keeps your terminal strictly inside your private Tailscale tailnet (HTTPS without public internet Funnel). Once ready, scan the QR code with your phone camera.",
+    ),
+  );
+
+  const steps = el("div", "phone-steps");
+  steps.append(
+    makePhoneStep(
+      "1. Tailscale installed",
+      status.tailscale_installed ? "CLI detected on this machine" : "Install Tailscale via Setup Prerequisites",
+      status.tailscale_installed,
+      status.tailscale_installed ? "Ready" : "Missing",
+    ),
+    makePhoneStep(
+      "2. Signed in to private Tailnet",
+      status.tailscale_logged_in
+        ? status.tailscale_dns_name ?? "Connected to your private tailnet"
+        : "Sign in to your Tailscale account on both laptop and phone",
+      status.tailscale_logged_in,
+      status.tailscale_logged_in ? "Connected" : "Sign In",
+      !status.tailscale_logged_in && status.tailscale_installed,
+    ),
+    makePhoneStep(
+      "3. Private Tailscale Serve HTTPS",
+      status.funnel_active
+        ? "Public Funnel detected — will be reset to private Serve"
+        : status.tailscale_serve_url ?? "Will map https://<machine>.ts.net -> 127.0.0.1:3030",
+      Boolean(status.tailscale_serve_url) && !status.funnel_active,
+      status.funnel_active ? "Reset Funnel" : status.tailscale_serve_url ? "Private HTTPS" : "Not Enabled",
+      !status.funnel_active,
+    ),
+    makePhoneStep(
+      "4. Oxidite Gateway running",
+      status.gateway_running ? status.gateway_url : "Gateway will start automatically",
+      status.gateway_running,
+      status.gateway_running ? "Running" : "Stopped",
+      true,
+    ),
+  );
+  nodes.push(steps);
+
+  if (lastAction) {
+    nodes.push(el("p", lastAction.ok ? "helper-note" : "startup-error", lastAction.message));
+    if (lastAction.needs_https_certs) {
+      const certTip = el("div", "btn-row");
+      const openDnsBtn = el("button", "btn-primary", "Open Tailscale DNS Settings");
+      openDnsBtn.type = "button";
+      openDnsBtn.addEventListener("click", () => {
+        void invokeTauri<void>("open_in_browser", { url: lastAction.dns_admin_url });
+      });
+      certTip.append(openDnsBtn);
+      nodes.push(certTip);
+    }
+    if (lastAction.output.trim()) {
+      nodes.push(el("pre", "diag-log", lastAction.output));
+    }
+  }
+
+  let livePairUrl: string | null = null;
+  if (status.ready && status.tailscale_serve_url) {
+    try {
+      const grant = await apiFetchJson<DeviceGrantResponse>("/api/v1/devices/grant", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ttl_secs: 300 }),
+      });
+      const rawGrant = grant.grant ?? grant.token ?? grant.code ?? "";
+      if (rawGrant) {
+        livePairUrl = `${status.tailscale_serve_url.replace(/\/+$/, "")}/#pair=${encodeURIComponent(rawGrant)}`;
+        const qrWrap = el("div", "qr-wrap");
+        const qrFrame = el("div", "qr-frame");
+        qrFrame.append(createQrSvgElement(livePairUrl, 196));
+        qrWrap.append(
+          qrFrame,
+          el("div", "qr-caption", "Scan with your phone camera (single-use, 5 min TTL) — no WhatsApp link copy needed."),
+        );
+        nodes.push(qrWrap);
+        nodes.push(el("div", "pairing-box", livePairUrl));
+      }
+    } catch (err) {
+      nodes.push(el("p", "startup-error", `Could not issue pairing QR: ${String(err)}`));
+    }
+  }
+
+  phoneModalBody.replaceChildren(...nodes);
+
+  const footerBtns: HTMLElement[] = [];
+  const closeBtn = el("button", "btn", "Close");
+  closeBtn.type = "button";
+  closeBtn.addEventListener("click", () => { phoneModal.hidden = true; });
+  footerBtns.push(closeBtn);
+
+  if (!status.tailscale_installed) {
+    const prereqBtn = el("button", "btn-primary", "Install Tailscale");
+    prereqBtn.type = "button";
+    prereqBtn.addEventListener("click", () => {
+      phoneModal.hidden = true;
+      void openPrerequisitesModal(false);
+    });
+    footerBtns.push(prereqBtn);
+  } else if (!status.ready) {
+    const enableBtn = el("button", "btn-primary", phoneWizardBusy ? "Enabling..." : "Enable Phone Access");
+    enableBtn.type = "button";
+    enableBtn.disabled = phoneWizardBusy;
+    enableBtn.addEventListener("click", () => {
+      void runOneClickEnablePhoneAccess();
+    });
+    footerBtns.push(enableBtn);
+  } else {
+    const regenBtn = el("button", "btn", "New QR Code");
+    regenBtn.type = "button";
+    regenBtn.addEventListener("click", () => {
+      void renderPhoneAccessWizard(status, null);
+    });
+    footerBtns.push(regenBtn);
+
+    if (livePairUrl) {
+      const copyBtn = el("button", "btn-primary", "Copy Pairing Link");
+      copyBtn.type = "button";
+      const urlToCopy = livePairUrl;
+      copyBtn.addEventListener("click", async () => {
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(urlToCopy);
+          } else if (hasTauriIpc()) {
+            await invokeTauri<void>("copy_to_clipboard", { text: urlToCopy });
+          }
+          copyBtn.textContent = "Copied Link";
+          showCopyFeedback("Copied");
+        } catch {
+          copyBtn.textContent = "Copy Failed";
+        }
+      });
+      footerBtns.push(copyBtn);
+    }
+  }
+
+  phoneModalFooter.replaceChildren(...footerBtns);
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,9 +1399,12 @@ function renderSidebar(): void {
     btn.classList.toggle("is-active", tab === state.activeTab);
   }
 
-  navCountDevices.textContent = state.devices.length > 0 ? String(state.devices.length) : "";
-  navCountSessions.textContent = state.sessions.length > 0 ? String(state.sessions.length) : "";
-  navCountNodes.textContent = state.nodes.length > 0 ? String(state.nodes.length) : "";
+  const devTotal = pageState.devices.total || state.devices.length;
+  const sesTotal = pageState.sessions.total || state.sessions.length;
+  const nodeTotal = pageState.nodes.total || state.nodes.length;
+  navCountDevices.textContent = devTotal > 0 ? String(devTotal) : "";
+  navCountSessions.textContent = sesTotal > 0 ? String(sesTotal) : "";
+  navCountNodes.textContent = nodeTotal > 0 ? String(nodeTotal) : "";
 
   const issueCount =
     state.diagnostics?.checks.filter((c) => c.status !== "ok").length ?? 0;
@@ -1069,6 +1452,85 @@ function renderList(): void {
     diagnostics: "Troubleshooter",
   };
   listTitleEl.textContent = titles[state.activeTab];
+
+  // Render contextual filter pills per tab
+  const makePill = (label: string, active: boolean, onClick: () => void): HTMLButtonElement => {
+    const b = el("button", "filter-pill", label);
+    b.type = "button";
+    b.setAttribute("aria-pressed", String(active));
+    b.addEventListener("click", onClick);
+    return b;
+  };
+  if (state.activeTab === "sessions") {
+    filterPillsEl.replaceChildren(
+      makePill("All", filterState.sessions === "all", () => {
+        filterState.sessions = "all";
+        pageState.sessions.offset = 0;
+        void refreshGatewayData();
+      }),
+      makePill("Running", filterState.sessions === "running", () => {
+        filterState.sessions = "running";
+        pageState.sessions.offset = 0;
+        void refreshGatewayData();
+      }),
+      makePill("Detached", filterState.sessions === "detached", () => {
+        filterState.sessions = "detached";
+        pageState.sessions.offset = 0;
+        void refreshGatewayData();
+      }),
+    );
+  } else if (state.activeTab === "devices") {
+    filterPillsEl.replaceChildren(
+      makePill("Active", filterState.devices === "active", () => {
+        filterState.devices = "active";
+        pageState.devices.offset = 0;
+        void refreshGatewayData();
+      }),
+      makePill("Revoked", filterState.devices === "revoked", () => {
+        filterState.devices = "revoked";
+        pageState.devices.offset = 0;
+        void refreshGatewayData();
+      }),
+    );
+  } else if (state.activeTab === "nodes") {
+    filterPillsEl.replaceChildren(
+      makePill("All", filterState.nodes === "all", () => {
+        filterState.nodes = "all";
+        pageState.nodes.offset = 0;
+        void refreshGatewayData();
+      }),
+      makePill("Healthy", filterState.nodes === "healthy", () => {
+        filterState.nodes = "healthy";
+        pageState.nodes.offset = 0;
+        void refreshGatewayData();
+      }),
+    );
+  } else {
+    filterPillsEl.replaceChildren();
+  }
+
+  // Update server-side pagination footer
+  if (state.activeTab === "sessions" || state.activeTab === "devices" || state.activeTab === "nodes") {
+    const pg = pageState[state.activeTab];
+    const shownCount =
+      state.activeTab === "sessions"
+        ? state.sessions.length
+        : state.activeTab === "devices"
+          ? state.devices.length
+          : state.nodes.length;
+    if (pg.total > 0) {
+      const start = pg.offset + 1;
+      const end = Math.min(pg.total, pg.offset + shownCount);
+      pageSummaryEl.textContent = `Showing ${start}–${end} of ${pg.total}`;
+      pagePrevBtn.disabled = pg.offset <= 0;
+      pageNextBtn.disabled = !pg.hasMore;
+      listPaginationEl.hidden = pg.total <= PAGE_LIMIT && pg.offset === 0;
+    } else {
+      listPaginationEl.hidden = true;
+    }
+  } else {
+    listPaginationEl.hidden = true;
+  }
 
   const rows: Node[] = [];
 
@@ -1757,6 +2219,8 @@ function initIconsAndEvents(): void {
   prereqCloseBtn.replaceChildren(ICONS.close());
   consoleAuthCloseBtn.replaceChildren(ICONS.close());
   pairCloseBtn.replaceChildren(ICONS.close());
+  phoneModalCloseBtn.replaceChildren(ICONS.close());
+  errorDismissBtn.replaceChildren(ICONS.close());
 
   backTerminalBtn.addEventListener("click", () => {
     if (window.opener && !window.opener.closed) {
@@ -1767,10 +2231,109 @@ function initIconsAndEvents(): void {
   });
 
   document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape") return;
-    if (!prereqModal.hidden) closePrerequisitesModal();
-    if (!pairModal.hidden) pairModal.hidden = true;
-    if (!consoleAuthModal.hidden) closeConsoleAuthModal();
+    if (e.key === "Escape") {
+      if (!prereqModal.hidden) closePrerequisitesModal();
+      if (!pairModal.hidden) pairModal.hidden = true;
+      if (!phoneModal.hidden) phoneModal.hidden = true;
+      if (!consoleAuthModal.hidden) closeConsoleAuthModal();
+      return;
+    }
+
+    const activeEl = document.activeElement;
+    const isTyping =
+      activeEl instanceof HTMLInputElement ||
+      activeEl instanceof HTMLTextAreaElement ||
+      activeEl instanceof HTMLSelectElement;
+    if (isTyping || !prereqModal.hidden || !pairModal.hidden || !phoneModal.hidden || !consoleAuthModal.hidden) {
+      return;
+    }
+
+    if (e.key === "/" && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      searchInput.focus();
+      return;
+    }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      const tabMap: Record<string, ConsoleTab> = {
+        "1": "devices",
+        "2": "sessions",
+        "3": "nodes",
+        "4": "diagnostics",
+      };
+      const targetTab = tabMap[e.key];
+      if (targetTab) {
+        state.activeTab = targetTab;
+        renderAll();
+        if (targetTab === "diagnostics" && state.diagnostics === null) void runDiagnostics();
+        return;
+      }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const step = e.key === "ArrowDown" ? 1 : -1;
+        if (state.activeTab === "sessions" && state.sessions.length > 0) {
+          e.preventDefault();
+          const idx = Math.max(0, state.sessions.findIndex((s) => s.id === state.selectedSessionId));
+          const next = state.sessions[(idx + step + state.sessions.length) % state.sessions.length];
+          if (next) {
+            state.selectedSessionId = next.id;
+            renderList();
+            renderDetail();
+          }
+        } else if (state.activeTab === "devices" && state.devices.length > 0) {
+          e.preventDefault();
+          const idx = Math.max(0, state.devices.findIndex((d) => d.id === state.selectedDeviceId));
+          const next = state.devices[(idx + step + state.devices.length) % state.devices.length];
+          if (next) {
+            state.selectedDeviceId = next.id;
+            renderList();
+            renderDetail();
+          }
+        } else if (state.activeTab === "nodes" && state.nodes.length > 0) {
+          e.preventDefault();
+          const idx = Math.max(0, state.nodes.findIndex((n) => n.node_id === state.selectedNodeId));
+          const next = state.nodes[(idx + step + state.nodes.length) % state.nodes.length];
+          if (next) {
+            state.selectedNodeId = next.node_id;
+            renderList();
+            renderDetail();
+          }
+        }
+      }
+    }
+  });
+
+  phoneAccessBtn.addEventListener("click", () => {
+    void openPhoneAccessWizard(false);
+  });
+  phoneModalCloseBtn.addEventListener("click", () => {
+    phoneModal.hidden = true;
+  });
+  phoneModal.addEventListener("click", (e) => {
+    if (e.target === phoneModal) phoneModal.hidden = true;
+  });
+
+  errorDismissBtn.addEventListener("click", clearErrorBanner);
+  errorRetryBtn.addEventListener("click", () => {
+    if (errorRetryBtn.textContent === "Unlock") {
+      void openConsoleAuthModal();
+    } else {
+      clearErrorBanner();
+      void refreshGatewayData();
+    }
+  });
+
+  pagePrevBtn.addEventListener("click", () => {
+    if (state.activeTab === "sessions" || state.activeTab === "devices" || state.activeTab === "nodes") {
+      pageState[state.activeTab].offset = Math.max(0, pageState[state.activeTab].offset - PAGE_LIMIT);
+      void refreshGatewayData();
+    }
+  });
+  pageNextBtn.addEventListener("click", () => {
+    if (state.activeTab === "sessions" || state.activeTab === "devices" || state.activeTab === "nodes") {
+      if (pageState[state.activeTab].hasMore) {
+        pageState[state.activeTab].offset += PAGE_LIMIT;
+        void refreshGatewayData();
+      }
+    }
   });
 
   gwPowerBtn.addEventListener("click", () => {
@@ -1833,7 +2396,15 @@ function initIconsAndEvents(): void {
 
   searchInput.addEventListener("input", () => {
     state.searchQuery = searchInput.value;
+    if (state.activeTab === "sessions" || state.activeTab === "devices" || state.activeTab === "nodes") {
+      pageState[state.activeTab].offset = 0;
+    }
     renderList();
+    if (searchDebounceTimer !== null) window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = window.setTimeout(() => {
+      searchDebounceTimer = null;
+      if (state.activeTab !== "diagnostics") void refreshGatewayData();
+    }, 200);
   });
 
   startupToggleBtn.addEventListener("click", () => {
@@ -1940,6 +2511,10 @@ async function bootstrap(): Promise<void> {
     state.authToken = null;
     consoleUnlockBtn.hidden = false;
     backTerminalBtn.hidden = false;
+    // Mobile/remote web console hides host-only desktop controls for a clutter-free experience.
+    startupCardEl.hidden = true;
+    prereqsBtn.hidden = true;
+    phoneAccessBtn.hidden = true;
   }
 
   await Promise.all([refreshGatewayData(), refreshStartupTaskState(), runDiagnostics()]);
@@ -1976,6 +2551,10 @@ async function bootstrap(): Promise<void> {
     if (copyFeedbackTimer !== null) {
       window.clearTimeout(copyFeedbackTimer);
       copyFeedbackTimer = null;
+    }
+    if (searchDebounceTimer !== null) {
+      window.clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
     }
     if (activeWsProbe) {
       try { activeWsProbe.close(); } catch { /* ignore */ }

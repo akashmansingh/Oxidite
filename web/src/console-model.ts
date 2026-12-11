@@ -89,6 +89,43 @@ export interface PrerequisitesReport {
   items: PrerequisiteStatus[];
 }
 
+export interface PhoneAccessStatus {
+  gateway_running: boolean;
+  gateway_url: string;
+  tailscale_installed: boolean;
+  tailscale_logged_in: boolean;
+  tailscale_dns_name: string | null;
+  tailscale_serve_url: string | null;
+  funnel_active: boolean;
+  ready: boolean;
+  next_step: "install_tailscale" | "login_tailscale" | "enable_serve" | "start_gateway" | "ready" | string;
+  dns_admin_url: string;
+}
+
+export interface EnablePhoneAccessResult {
+  ok: boolean;
+  message: string;
+  remote_url: string | null;
+  needs_https_certs: boolean;
+  dns_admin_url: string;
+  output: string;
+  status: PhoneAccessStatus;
+}
+
+export interface StructuredApiError {
+  code: string;
+  message: string;
+  status: number;
+}
+
+export interface PaginatedEnvelope<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
 export interface ConsoleConfigInfo {
   gateway_url: string;
   remote_url: string | null;

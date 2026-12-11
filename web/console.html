@@ -64,6 +64,16 @@
         </div>
       </header>
 
+      <!-- Structured API Error Banner (hidden unless an actionable error occurs) -->
+      <div id="console-error-banner" class="error-banner" role="alert" hidden>
+        <span id="console-error-code" class="error-code-pill">ERROR</span>
+        <span id="console-error-msg" class="error-banner-msg"></span>
+        <div class="error-banner-acts">
+          <button id="console-error-retry" class="btn btn-xs" type="button">Retry</button>
+          <button id="console-error-dismiss" class="icon-btn-sm" type="button" aria-label="Dismiss error"></button>
+        </div>
+      </div>
+
       <!-- Main 3-Pane Body -->
       <div class="workspace">
         <!-- Left Navigation Sidebar -->
@@ -107,7 +117,7 @@
           </nav>
 
           <div class="sidebar-footer">
-            <div class="startup-card">
+            <div id="startup-card" class="startup-card">
               <div class="startup-row">
                 <div class="startup-meta">
                   <div class="startup-label">Windows logon startup</div>
@@ -129,8 +139,11 @@
               </button>
             </div>
 
-            <button id="btn-pair-device" class="btn-primary btn-full" type="button">
-              Pair New Device
+            <button id="btn-phone-access" class="btn-primary btn-full" type="button">
+              Enable Phone Access (QR)
+            </button>
+            <button id="btn-pair-device" class="btn btn-full" type="button">
+              Pair New Device (QR)
             </button>
             <button id="btn-console-unlock" class="btn-subtle btn-full" type="button" hidden>
               Unlock with Local PIN
@@ -158,7 +171,15 @@
               spellcheck="false"
             />
           </div>
+          <div id="filter-pills" class="filter-pills" role="group" aria-label="Filter items"></div>
           <div id="item-list" class="item-list" role="listbox" aria-label="Items"></div>
+          <div id="list-pagination" class="list-pagination" hidden>
+            <span id="page-summary" class="page-summary">0 items</span>
+            <div class="page-controls">
+              <button id="page-prev" class="btn btn-xs" type="button" disabled>Prev</button>
+              <button id="page-next" class="btn btn-xs" type="button" disabled>Next</button>
+            </div>
+          </div>
         </section>
 
         <!-- Right Detail & Troubleshooter Pane -->
@@ -229,6 +250,18 @@
         </div>
         <div id="pair-modal-body" class="modal-body"></div>
         <div id="pair-modal-footer" class="modal-footer"></div>
+      </div>
+    </div>
+
+    <!-- 1-Click Enable Phone Access (Private Tailnet + Instant QR) Modal -->
+    <div id="phone-access-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="phone-modal-title" hidden>
+      <div class="modal-card modal-card-wide">
+        <div class="modal-header">
+          <h2 id="phone-modal-title" class="modal-title">Enable Private Phone Access</h2>
+          <button id="phone-modal-close" class="icon-btn-sm" type="button" aria-label="Close phone access wizard"></button>
+        </div>
+        <div id="phone-modal-body" class="modal-body"></div>
+        <div id="phone-modal-footer" class="modal-footer"></div>
       </div>
     </div>
 

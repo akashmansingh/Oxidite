@@ -84,6 +84,31 @@ pub struct PrerequisitesReport {
     pub items: Vec<PrerequisiteStatus>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhoneAccessStatus {
+    pub gateway_running: bool,
+    pub gateway_url: String,
+    pub tailscale_installed: bool,
+    pub tailscale_logged_in: bool,
+    pub tailscale_dns_name: Option<String>,
+    pub tailscale_serve_url: Option<String>,
+    pub funnel_active: bool,
+    pub ready: bool,
+    pub next_step: String,
+    pub dns_admin_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnablePhoneAccessResult {
+    pub ok: bool,
+    pub message: String,
+    pub remote_url: Option<String>,
+    pub needs_https_certs: bool,
+    pub dns_admin_url: String,
+    pub output: String,
+    pub status: PhoneAccessStatus,
+}
+
 struct ConsoleRuntimeState {
     #[cfg(feature = "embedded-gateway")]
     runtime: tokio::runtime::Runtime,
@@ -776,6 +801,282 @@ fn detect_tailscale_serve_url() -> Option<String> {
         }
     }
     None
+}
+
+const TAILSCALE_DNS_ADMIN_URL: &str = "https://login.tailscale.com/admin/dns";
+
+/// Returns true if Tailscale Funnel (public internet exposure) is unexpectedly active.
+fn detect_tailscale_funnel_active() -> bool {
+    let Ok((ok, stdout, _)) = run_capture("tailscale", &["funnel", "status", "--json"]) else {
+        return false;
+    };
+    if !ok || stdout.trim().is_empty() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout) else {
+        return false;
+    };
+    val.get("AllowFunnel")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| m.values().any(|v| v.as_bool() == Some(true)))
+}
+
+fn inspect_phone_access_status() -> PhoneAccessStatus {
+    let gw_url = gateway_base_url();
+    let gateway_running = probe_gateway_http("/health")
+        .map(|(c, _)| c == 200)
+        .unwrap_or(false);
+
+    let tailscale_installed = run_capture("tailscale", &["version"])
+        .map(|(ok, _, _)| ok)
+        .unwrap_or(false);
+
+    let mut tailscale_logged_in = false;
+    let mut tailscale_dns_name: Option<String> = None;
+
+    if tailscale_installed
+        && let Ok((true, out, _)) = run_capture("tailscale", &["status", "--json"])
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&out)
+    {
+        let backend_state = val
+            .get("BackendState")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        tailscale_logged_in = backend_state == "Running";
+        tailscale_dns_name = val
+            .pointer("/Self/DNSName")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().trim_end_matches('.').to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    let tailscale_serve_url = if tailscale_logged_in {
+        detect_tailscale_serve_url()
+    } else {
+        None
+    };
+    let funnel_active = if tailscale_logged_in {
+        detect_tailscale_funnel_active()
+    } else {
+        false
+    };
+
+    let ready = gateway_running
+        && tailscale_installed
+        && tailscale_logged_in
+        && tailscale_serve_url.is_some()
+        && !funnel_active;
+
+    let next_step = if !tailscale_installed {
+        "install_tailscale"
+    } else if !tailscale_logged_in {
+        "login_tailscale"
+    } else if funnel_active || tailscale_serve_url.is_none() {
+        "enable_serve"
+    } else if !gateway_running {
+        "start_gateway"
+    } else {
+        "ready"
+    }
+    .to_string();
+
+    PhoneAccessStatus {
+        gateway_running,
+        gateway_url: gw_url,
+        tailscale_installed,
+        tailscale_logged_in,
+        tailscale_dns_name,
+        tailscale_serve_url,
+        funnel_active,
+        ready,
+        next_step,
+        dns_admin_url: TAILSCALE_DNS_ADMIN_URL.to_string(),
+    }
+}
+
+/// 1-click guided private Tailnet setup:
+/// 1. Ensures Tailscale is installed and signed in.
+/// 2. Enables `tailscale serve --bg <port>` (strictly private tailnet HTTPS).
+/// 3. Resets Tailscale Funnel if unexpectedly enabled (never exposes gateway publicly).
+/// 4. Ensures `oxidited` is running with the detected `https://<machine>.ts.net` origin allowed.
+fn enable_phone_access_with_state(state: &ConsoleRuntimeState) -> EnablePhoneAccessResult {
+    let mut logs = Vec::new();
+    let initial = inspect_phone_access_status();
+
+    if !initial.tailscale_installed {
+        return EnablePhoneAccessResult {
+            ok: false,
+            message:
+                "Tailscale is not installed yet. Install Tailscale from Setup Prerequisites first."
+                    .into(),
+            remote_url: None,
+            needs_https_certs: false,
+            dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
+            output: String::new(),
+            status: initial,
+        };
+    }
+
+    if !initial.tailscale_logged_in {
+        match run_capture_timeout("tailscale", &["up"], CMD_TAILSCALE_ACTION_TIMEOUT) {
+            Ok((ok, out, err)) => {
+                let combined = combine_out_err(&out, &err);
+                if !combined.is_empty() {
+                    logs.push(combined);
+                }
+                if !ok {
+                    let st = inspect_phone_access_status();
+                    return EnablePhoneAccessResult {
+                        ok: false,
+                        message: "Complete Tailscale sign-in in your browser, then click Enable Phone Access again."
+                            .into(),
+                        remote_url: st.tailscale_serve_url.clone(),
+                        needs_https_certs: false,
+                        dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
+                        output: logs.join("
+"),
+                        status: st,
+                    };
+                }
+            }
+            Err(e) => {
+                let st = inspect_phone_access_status();
+                return EnablePhoneAccessResult {
+                    ok: false,
+                    message: format!("Could not sign in to Tailscale: {e}"),
+                    remote_url: st.tailscale_serve_url.clone(),
+                    needs_https_certs: false,
+                    dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
+                    output: logs.join(
+                        "
+",
+                    ),
+                    status: st,
+                };
+            }
+        }
+    }
+
+    // Enable private tailnet Serve HTTPS on the gateway loopback port
+    let (_, port) = gateway_host_port();
+    let port_str = port.to_string();
+    let serve_was_missing = initial.tailscale_serve_url.is_none();
+
+    match run_capture_timeout(
+        "tailscale",
+        &["serve", "--bg", &port_str],
+        CMD_TAILSCALE_ACTION_TIMEOUT,
+    ) {
+        Ok((ok, out, err)) => {
+            let combined = combine_out_err(&out, &err);
+            if !combined.is_empty() {
+                logs.push(combined.clone());
+            }
+            let lc = combined.to_ascii_lowercase();
+            let needs_certs = !ok
+                && (lc.contains("https")
+                    || lc.contains("cert")
+                    || lc.contains("magicdns")
+                    || lc.contains("enable"));
+            if !ok {
+                let st = inspect_phone_access_status();
+                return EnablePhoneAccessResult {
+                    ok: false,
+                    message: if needs_certs {
+                        "Enable MagicDNS and HTTPS Certificates once in your Tailscale DNS Admin Console, then click Retry."
+                            .into()
+                    } else {
+                        "Failed to enable Tailscale Serve HTTPS.".into()
+                    },
+                    remote_url: st.tailscale_serve_url.clone(),
+                    needs_https_certs: needs_certs,
+                    dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
+                    output: logs.join(
+                        "
+",
+                    ),
+                    status: st,
+                };
+            }
+        }
+        Err(e) => {
+            let st = inspect_phone_access_status();
+            return EnablePhoneAccessResult {
+                ok: false,
+                message: format!("Failed to run tailscale serve: {e}"),
+                remote_url: st.tailscale_serve_url.clone(),
+                needs_https_certs: false,
+                dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
+                output: logs.join(
+                    "
+",
+                ),
+                status: st,
+            };
+        }
+    }
+
+    // Safety invariant: keep Oxidite strictly on the private Tailnet (never public Funnel).
+    if detect_tailscale_funnel_active() {
+        let _ = run_capture("tailscale", &["funnel", "reset"]);
+        let _ = run_capture_timeout(
+            "tailscale",
+            &["serve", "--bg", &port_str],
+            CMD_TAILSCALE_ACTION_TIMEOUT,
+        );
+        logs.push(
+            "Reset unexpected Tailscale Funnel so access remains private-tailnet only.".into(),
+        );
+    }
+
+    // Ensure gateway is running with the newly detected OXIDITE_ALLOWED_ORIGINS.
+    let remote_url = detect_tailscale_serve_url();
+    if !initial.gateway_running {
+        let start_res = start_gateway_with_state(state);
+        logs.push(start_res.message);
+    } else if serve_was_missing && remote_url.is_some() {
+        // Restart managed gateway cleanly so its OriginPolicy picks up the new `https://<machine>.ts.net` origin.
+        let _ = stop_gateway_with_state(state);
+        let start_res = start_gateway_with_state(state);
+        logs.push(format!("Reloaded gateway origins: {}", start_res.message));
+    }
+
+    // If Windows logon task already exists, refresh its start-oxidited.cmd with the active Tailscale origin.
+    #[cfg(windows)]
+    {
+        let st_task = query_startup_task_blocking();
+        if st_task.exists {
+            let _ = register_startup_task_blocking();
+        }
+    }
+
+    let final_status = inspect_phone_access_status();
+    let ok = final_status.ready;
+    let message = if ok {
+        format!(
+            "Private phone access is live at {}. Scan the QR code below with your phone.",
+            final_status
+                .tailscale_serve_url
+                .as_deref()
+                .unwrap_or("your Tailscale URL")
+        )
+    } else {
+        "Tailscale Serve enabled, but waiting for gateway or Tailscale HTTPS URL to report ready."
+            .into()
+    };
+
+    EnablePhoneAccessResult {
+        ok,
+        message,
+        remote_url: final_status.tailscale_serve_url.clone(),
+        needs_https_certs: false,
+        dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
+        output: logs.join(
+            "
+",
+        ),
+        status: final_status,
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1631,6 +1932,29 @@ fn write_clipboard_win32(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn write_clipboard_macos(text: &str) -> Result<(), String> {
+    let mut child = hidden_command("pbcopy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to launch pbcopy: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("Failed writing to pbcopy: {e}"))?;
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting on pbcopy: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("pbcopy exited with a non-zero status".into())
+    }
+}
+
 #[tauri::command]
 async fn copy_to_clipboard(text: String) -> Result<(), String> {
     #[cfg(windows)]
@@ -1639,10 +1963,16 @@ async fn copy_to_clipboard(text: String) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        tauri::async_runtime::spawn_blocking(move || write_clipboard_macos(&text))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = text;
-        Err("Clipboard fallback only implemented for Windows".into())
+        Err("Use browser clipboard API on Linux".into())
     }
 }
 
@@ -1701,6 +2031,23 @@ async fn set_startup_task_enabled(enabled: bool) -> Result<StartupTaskState, Str
 #[tauri::command]
 async fn register_startup_task() -> Result<StartupTaskState, String> {
     tauri::async_runtime::spawn_blocking(register_startup_task_blocking)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_phone_access_status() -> Result<PhoneAccessStatus, String> {
+    tauri::async_runtime::spawn_blocking(inspect_phone_access_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn enable_phone_access(
+    state: tauri::State<'_, Arc<ConsoleRuntimeState>>,
+) -> Result<EnablePhoneAccessResult, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || enable_phone_access_with_state(&st))
         .await
         .map_err(|e| e.to_string())
 }
@@ -1869,6 +2216,8 @@ fn main() {
             register_startup_task,
             check_prerequisites,
             install_prerequisites,
+            get_phone_access_status,
+            enable_phone_access,
         ])
         .build(tauri::generate_context!())
         .expect("error while building oxidite-console");
