@@ -20,6 +20,7 @@ import {
   type ConsoleConfigInfo,
   type ConsoleTab,
   type DeviceGrantResponse,
+  type DeviceGrantStatusResponse,
   type DeviceRecord,
   type DiagnosticCheck,
   type DiagnosticsReport,
@@ -1012,26 +1013,123 @@ function closeConsoleAuthModal(): void {
   consoleAuthModal.hidden = true;
 }
 
+// Live QR grant lifecycle state (10-minute auto-refresh + instant disable on connect)
+const QR_GRANT_TTL_SECS = 600;
+let activeQrGrantId: string | null = null;
+let qrPollTimer: number | null = null;
+let qrTickTimer: number | null = null;
+
+function formatMmSs(totalSecs: number): string {
+  const clamped = Math.max(0, Math.floor(totalSecs));
+  const m = Math.floor(clamped / 60);
+  const s = clamped % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function stopActiveQrLifecycle(revokeUnused = false): void {
+  if (qrPollTimer !== null) {
+    window.clearInterval(qrPollTimer);
+    qrPollTimer = null;
+  }
+  if (qrTickTimer !== null) {
+    window.clearInterval(qrTickTimer);
+    qrTickTimer = null;
+  }
+  const staleId = activeQrGrantId;
+  activeQrGrantId = null;
+  if (revokeUnused && staleId && state.gatewayRunning) {
+    void apiFetchJson<void>(`/api/v1/devices/grant/${encodeURIComponent(staleId)}`, {
+      method: "DELETE",
+    }).catch(() => {
+      // Already consumed or expired
+    });
+  }
+}
+
+function closePairModal(): void {
+  stopActiveQrLifecycle(false);
+  pairModal.hidden = true;
+}
+
+function closePhoneModal(): void {
+  stopActiveQrLifecycle(false);
+  phoneModal.hidden = true;
+}
+
+function startQrGrantMonitor(opts: {
+  grantId: string | null;
+  expiresInSecs: number;
+  isModalOpen: () => boolean;
+  onTick: (remainingSecs: number) => void;
+  onConsumed: (deviceLabel?: string) => void;
+  onExpired: () => void;
+}): void {
+  stopActiveQrLifecycle(false);
+  activeQrGrantId = opts.grantId;
+  const expiresAtMs = Date.now() + opts.expiresInSecs * 1000;
+
+  const tick = () => {
+    if (!opts.isModalOpen()) {
+      stopActiveQrLifecycle(false);
+      return;
+    }
+    const rem = Math.ceil((expiresAtMs - Date.now()) / 1000);
+    opts.onTick(rem);
+    if (rem <= 0) {
+      stopActiveQrLifecycle(false);
+      opts.onExpired();
+    }
+  };
+  tick();
+  qrTickTimer = window.setInterval(tick, 1000);
+
+  if (opts.grantId) {
+    const trackedId = opts.grantId;
+    qrPollTimer = window.setInterval(async () => {
+      if (!opts.isModalOpen() || activeQrGrantId !== trackedId) {
+        stopActiveQrLifecycle(false);
+        return;
+      }
+      try {
+        const st = await apiFetchJson<DeviceGrantStatusResponse>(
+          `/api/v1/devices/grant/${encodeURIComponent(trackedId)}`,
+        );
+        if (st.status === "consumed") {
+          stopActiveQrLifecycle(false);
+          opts.onConsumed(st.device_label);
+          void refreshGatewayData();
+        } else if (st.status === "expired") {
+          stopActiveQrLifecycle(false);
+          opts.onExpired();
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, 2000);
+  }
+}
+
 async function openPairNewDeviceModal(): Promise<void> {
   if (!hasTauriIpc() && !state.authToken) {
-    await openConsoleAuthModal("Unlock Admin Console first to generate a pairing link.");
+    await openConsoleAuthModal("Unlock Admin Console first to generate a pairing QR code.");
     return;
   }
+  stopActiveQrLifecycle(true);
   if (!state.gatewayRunning) {
     pairModalBody.replaceChildren(
-      el("p", "startup-error", "Start the Oxidite gateway first to generate a single-use pairing link."),
+      el("p", "startup-error", "Start the Oxidite gateway first to generate a single-use pairing QR code."),
     );
     const closeBtn = el("button", "btn", "Close");
     closeBtn.type = "button";
-    closeBtn.addEventListener("click", () => {
-      pairModal.hidden = true;
-    });
+    closeBtn.addEventListener("click", closePairModal);
     pairModalFooter.replaceChildren(closeBtn);
     pairModal.hidden = false;
     return;
   }
 
-  pairModalBody.replaceChildren(el("p", "helper-note", "Generating 5-minute single-use pairing link..."));
+  pairModalBody.replaceChildren(
+    el("p", "helper-note", "Generating 10-minute single-use pairing QR code..."),
+  );
   pairModalFooter.replaceChildren();
   pairModal.hidden = false;
 
@@ -1039,9 +1137,10 @@ async function openPairNewDeviceModal(): Promise<void> {
     const grant = await apiFetchJson<DeviceGrantResponse>("/api/v1/devices/grant", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ttl_secs: 300 }),
+      body: JSON.stringify({ ttl_secs: QR_GRANT_TTL_SECS }),
     });
     const rawGrant = grant.grant ?? grant.token ?? grant.code ?? "";
+    const ttlSecs = grant.expires_in_secs ?? QR_GRANT_TTL_SECS;
     const pairUrl =
       grant.share_url?.trim() ||
       grant.url?.trim() ||
@@ -1054,28 +1153,33 @@ async function openPairNewDeviceModal(): Promise<void> {
         : pairUrl;
 
     const qrWrap = el("div", "qr-wrap");
+    const statusPill = el("div", "qr-status-pill", `Expires in ${formatMmSs(ttlSecs)} • Auto-refreshes if unused`);
+    const qrFrame = el("div", "qr-frame");
     try {
-      const qrFrame = el("div", "qr-frame");
       qrFrame.append(createQrSvgElement(effectivePairUrl, 200));
-      qrWrap.append(
-        qrFrame,
-        el(
-          "div",
-          "qr-caption",
-          preferTs
-            ? "Scan with your phone camera while connected to your private Tailscale tailnet (expires in 5m, single-use)."
-            : "Scan with a device on this host, or click 'Enable Phone Access' first for remote phone scanning.",
-        ),
-      );
     } catch {
-      // Fallback gracefully to link/code only if URL exceeds QR limit
+      qrFrame.append(el("div", "qr-connected-sub", "QR unavailable — use copy buttons below."));
     }
+    const caption = el(
+      "div",
+      "qr-caption",
+      preferTs
+        ? "Scan with your phone camera while connected to your private Tailscale tailnet. Contains only a single-use pairing grant (never your gateway master token)."
+        : "Scan on this host, or click 'Enable Phone Access' first to pair phones over private Tailscale HTTPS.",
+    );
+    qrWrap.append(statusPill, qrFrame, caption);
 
     const linkLabel = el("div", "modal-field-label", "Single-use pairing link");
     const linkBox = el("div", "pairing-box", effectivePairUrl);
     const grantLabel = el("div", "modal-field-label", "Pairing grant code");
     const grantBox = el("div", "pairing-box", rawGrant);
     pairModalBody.replaceChildren(qrWrap, linkLabel, linkBox, grantLabel, grantBox);
+
+    const regenBtn = el("button", "btn", "New QR Code");
+    regenBtn.type = "button";
+    regenBtn.addEventListener("click", () => {
+      void openPairNewDeviceModal();
+    });
 
     const copyLinkBtn = el("button", "btn-primary", "Copy Pairing Link");
     copyLinkBtn.type = "button";
@@ -1110,23 +1214,51 @@ async function openPairNewDeviceModal(): Promise<void> {
 
     const doneBtn = el("button", "btn", "Done");
     doneBtn.type = "button";
-    doneBtn.addEventListener("click", () => {
-      pairModal.hidden = true;
+    doneBtn.addEventListener("click", closePairModal);
+    pairModalFooter.replaceChildren(doneBtn, regenBtn, copyCodeBtn, copyLinkBtn);
+
+    startQrGrantMonitor({
+      grantId: grant.grant_id ?? null,
+      expiresInSecs: ttlSecs,
+      isModalOpen: () => !pairModal.hidden,
+      onTick: (rem) => {
+        statusPill.textContent = `Expires in ${formatMmSs(rem)} • Auto-refreshes if unused`;
+      },
+      onConsumed: (deviceLabel) => {
+        statusPill.classList.add("is-connected");
+        statusPill.textContent = "Device Paired • QR Disabled";
+        qrFrame.classList.add("is-disabled");
+        qrFrame.replaceChildren(
+          el("div", "qr-connected-title", "Connected & Paired"),
+          el(
+            "div",
+            "qr-connected-sub",
+            deviceLabel
+              ? `${deviceLabel} enrolled successfully. This QR code has been permanently invalidated.`
+              : "Device enrolled successfully. This QR code has been permanently invalidated.",
+          ),
+        );
+        linkBox.textContent = "(Redeemed — single-use link invalidated)";
+        grantBox.textContent = "(Redeemed — grant permanently disabled)";
+        copyLinkBtn.disabled = true;
+        copyCodeBtn.disabled = true;
+      },
+      onExpired: () => {
+        if (!pairModal.hidden) {
+          void openPairNewDeviceModal();
+        }
+      },
     });
-    pairModalFooter.replaceChildren(doneBtn, copyCodeBtn, copyLinkBtn);
   } catch (err) {
     pairModalBody.replaceChildren(
-      el("p", "startup-error", `Could not create pairing link: ${String(err)}`),
+      el("p", "startup-error", `Could not create pairing QR: ${String(err)}`),
     );
     const closeBtn = el("button", "btn", "Close");
     closeBtn.type = "button";
-    closeBtn.addEventListener("click", () => {
-      pairModal.hidden = true;
-    });
+    closeBtn.addEventListener("click", closePairModal);
     pairModalFooter.replaceChildren(closeBtn);
   }
 }
-
 
 // ---------------------------------------------------------------------------
 // 1-Click Enable Phone Access Wizard (Private Tailnet + Instant QR Pairing)
@@ -1272,26 +1404,46 @@ async function renderPhoneAccessWizard(
     }
   }
 
+  stopActiveQrLifecycle(true);
   let livePairUrl: string | null = null;
+  let phoneGrantId: string | null = null;
+  let phoneGrantTtl = QR_GRANT_TTL_SECS;
+  let phoneStatusPill: HTMLElement | null = null;
+  let phoneQrFrame: HTMLElement | null = null;
+  let phoneLinkBox: HTMLElement | null = null;
+  let phoneCopyBtn: HTMLButtonElement | null = null;
+
   if (status.ready && status.tailscale_serve_url) {
     try {
       const grant = await apiFetchJson<DeviceGrantResponse>("/api/v1/devices/grant", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ttl_secs: 300 }),
+        body: JSON.stringify({ ttl_secs: QR_GRANT_TTL_SECS }),
       });
       const rawGrant = grant.grant ?? grant.token ?? grant.code ?? "";
+      phoneGrantId = grant.grant_id ?? null;
+      phoneGrantTtl = grant.expires_in_secs ?? QR_GRANT_TTL_SECS;
       if (rawGrant) {
         livePairUrl = `${status.tailscale_serve_url.replace(/\/+$/, "")}/#pair=${encodeURIComponent(rawGrant)}`;
         const qrWrap = el("div", "qr-wrap");
-        const qrFrame = el("div", "qr-frame");
-        qrFrame.append(createQrSvgElement(livePairUrl, 196));
-        qrWrap.append(
-          qrFrame,
-          el("div", "qr-caption", "Scan with your phone camera (single-use, 5 min TTL) — no WhatsApp link copy needed."),
+        phoneStatusPill = el(
+          "div",
+          "qr-status-pill",
+          `Expires in ${formatMmSs(phoneGrantTtl)} • Auto-refreshes if unused`,
         );
-        nodes.push(qrWrap);
-        nodes.push(el("div", "pairing-box", livePairUrl));
+        phoneQrFrame = el("div", "qr-frame");
+        phoneQrFrame.append(createQrSvgElement(livePairUrl, 196));
+        qrWrap.append(
+          phoneStatusPill,
+          phoneQrFrame,
+          el(
+            "div",
+            "qr-caption",
+            "Scan with your phone camera (single-use, 10 min TTL; disabled immediately once connected).",
+          ),
+        );
+        phoneLinkBox = el("div", "pairing-box", livePairUrl);
+        nodes.push(qrWrap, phoneLinkBox);
       }
     } catch (err) {
       nodes.push(el("p", "startup-error", `Could not issue pairing QR: ${String(err)}`));
@@ -1303,7 +1455,7 @@ async function renderPhoneAccessWizard(
   const footerBtns: HTMLElement[] = [];
   const closeBtn = el("button", "btn", "Close");
   closeBtn.type = "button";
-  closeBtn.addEventListener("click", () => { phoneModal.hidden = true; });
+  closeBtn.addEventListener("click", closePhoneModal);
   footerBtns.push(closeBtn);
 
   if (!status.tailscale_installed) {
@@ -1333,6 +1485,7 @@ async function renderPhoneAccessWizard(
     if (livePairUrl) {
       const copyBtn = el("button", "btn-primary", "Copy Pairing Link");
       copyBtn.type = "button";
+      phoneCopyBtn = copyBtn;
       const urlToCopy = livePairUrl;
       copyBtn.addEventListener("click", async () => {
         try {
@@ -1352,6 +1505,42 @@ async function renderPhoneAccessWizard(
   }
 
   phoneModalFooter.replaceChildren(...footerBtns);
+
+  if (livePairUrl && phoneStatusPill && phoneQrFrame && phoneLinkBox) {
+    const pillRef = phoneStatusPill;
+    const frameRef = phoneQrFrame;
+    const boxRef = phoneLinkBox;
+    startQrGrantMonitor({
+      grantId: phoneGrantId,
+      expiresInSecs: phoneGrantTtl,
+      isModalOpen: () => !phoneModal.hidden,
+      onTick: (rem) => {
+        pillRef.textContent = `Expires in ${formatMmSs(rem)} • Auto-refreshes if unused`;
+      },
+      onConsumed: (deviceLabel) => {
+        pillRef.classList.add("is-connected");
+        pillRef.textContent = "Phone Connected • QR Disabled";
+        frameRef.classList.add("is-disabled");
+        frameRef.replaceChildren(
+          el("div", "qr-connected-title", "Phone Paired"),
+          el(
+            "div",
+            "qr-connected-sub",
+            deviceLabel
+              ? `${deviceLabel} connected. This QR code has been permanently disabled.`
+              : "Device connected. This QR code has been permanently disabled.",
+          ),
+        );
+        boxRef.textContent = "(Redeemed — single-use link invalidated)";
+        if (phoneCopyBtn) phoneCopyBtn.disabled = true;
+      },
+      onExpired: () => {
+        if (!phoneModal.hidden) {
+          void renderPhoneAccessWizard(status, null);
+        }
+      },
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1382,7 +1571,7 @@ function renderHeader(): void {
       : "Disconnected";
 
   gwStatusEl.className = state.gatewayRunning
-    ? "gateway-status is-running"
+    ? "gateway-status is-running is-connected"
     : "gateway-status is-disconnected";
 
   gwPowerBtn.setAttribute("aria-checked", String(state.gatewayRunning));
@@ -1915,7 +2104,7 @@ function buildDeviceControlsSection(device: DeviceRecord | null): HTMLDivElement
       const grant = await apiFetchJson<DeviceGrantResponse>("/api/v1/devices/grant", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ttl_secs: 300 }),
+        body: JSON.stringify({ ttl_secs: QR_GRANT_TTL_SECS }),
       });
       const base = resolvePreferredCopyUrl(state);
       const rawGrant = grant.grant ?? grant.token ?? grant.code ?? null;
@@ -2233,8 +2422,8 @@ function initIconsAndEvents(): void {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       if (!prereqModal.hidden) closePrerequisitesModal();
-      if (!pairModal.hidden) pairModal.hidden = true;
-      if (!phoneModal.hidden) phoneModal.hidden = true;
+      if (!pairModal.hidden) closePairModal();
+      if (!phoneModal.hidden) closePhoneModal();
       if (!consoleAuthModal.hidden) closeConsoleAuthModal();
       return;
     }
@@ -2304,11 +2493,9 @@ function initIconsAndEvents(): void {
   phoneAccessBtn.addEventListener("click", () => {
     void openPhoneAccessWizard(false);
   });
-  phoneModalCloseBtn.addEventListener("click", () => {
-    phoneModal.hidden = true;
-  });
+  phoneModalCloseBtn.addEventListener("click", closePhoneModal);
   phoneModal.addEventListener("click", (e) => {
-    if (e.target === phoneModal) phoneModal.hidden = true;
+    if (e.target === phoneModal) closePhoneModal();
   });
 
   errorDismissBtn.addEventListener("click", clearErrorBanner);
@@ -2427,11 +2614,9 @@ function initIconsAndEvents(): void {
   pairDeviceBtn.addEventListener("click", () => {
     void openPairNewDeviceModal();
   });
-  pairCloseBtn.addEventListener("click", () => {
-    pairModal.hidden = true;
-  });
+  pairCloseBtn.addEventListener("click", closePairModal);
   pairModal.addEventListener("click", (e) => {
-    if (e.target === pairModal) pairModal.hidden = true;
+    if (e.target === pairModal) closePairModal();
   });
 
   consoleUnlockBtn.addEventListener("click", () => {
@@ -2556,6 +2741,7 @@ async function bootstrap(): Promise<void> {
       window.clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
     }
+    stopActiveQrLifecycle(false);
     if (activeWsProbe) {
       try { activeWsProbe.close(); } catch { /* ignore */ }
       activeWsProbe = null;

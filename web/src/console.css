@@ -1233,3 +1233,48 @@ input:focus-visible,
   background: var(--red-soft);
   color: var(--red);
 }
+
+.qr-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.qr-status-pill.is-connected {
+  background: var(--green-soft);
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.qr-frame.is-disabled {
+  width: 224px;
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--bg-card);
+  border: 1px solid var(--green);
+  color: var(--text);
+  text-align: center;
+  padding: 18px;
+}
+
+.qr-connected-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--green);
+}
+
+.qr-connected-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+}

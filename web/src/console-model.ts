@@ -34,6 +34,7 @@ export interface NodeRecord {
 }
 
 export interface DeviceGrantResponse {
+  grant_id?: string;
   grant?: string;
   share_url?: string | null;
   expires_in_secs?: number;
@@ -41,6 +42,14 @@ export interface DeviceGrantResponse {
   code?: string;
   url?: string;
   expires_at?: string;
+}
+
+export interface DeviceGrantStatusResponse {
+  grant_id: string;
+  status: "pending" | "consumed" | "expired" | "revoked";
+  expires_in_secs: number;
+  device_id?: string;
+  device_label?: string;
 }
 
 export interface DiagnosticCheck {
@@ -209,9 +218,6 @@ export function loadSavedTheme(): ThemeMode {
     }
   } catch {
     // Ignore storage access errors
-  }
-  if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: light)").matches) {
-    return "light";
   }
   return "dark";
 }
