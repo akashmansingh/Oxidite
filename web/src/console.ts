@@ -2663,6 +2663,10 @@ function initIconsAndEvents(): void {
       }
 
       state.authToken = candidateToken;
+      // The verify call just proved the gateway is reachable; reflect that
+      // immediately instead of waiting for the full data refresh.
+      state.gatewayRunning = true;
+      renderAll();
       consoleUnlockBtn.hidden = true;
       closeConsoleAuthModal();
       await refreshGatewayData();
