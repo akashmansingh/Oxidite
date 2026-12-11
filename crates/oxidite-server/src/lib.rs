@@ -1025,6 +1025,12 @@ async fn fs_list_handler(
     axum::extract::Query(q): axum::extract::Query<FsListQuery>,
 ) -> Result<Json<FsListResponse>, StatusCode> {
     let user_id = git_api::check_auth(&state, peer.map(|c| c.0), &headers).await?;
+    let raw_opt = q.path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = raw_opt
+        && security::has_ntfs_ads(raw)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let cwd = match git_api::resolve_session_cwd(&state, &user_id, q.session.as_deref()).await? {
         Some(dir) => dir,
         None => {
@@ -1036,11 +1042,8 @@ async fn fs_list_handler(
         }
     };
 
-    let target = match q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let target = match raw_opt {
         Some(raw) => {
-            if security::has_ntfs_ads(raw) {
-                return Err(StatusCode::FORBIDDEN);
-            }
             let raw_owned = raw.to_string();
             let sec = state.security.clone();
             tokio::task::spawn_blocking(move || {
