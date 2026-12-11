@@ -398,7 +398,7 @@ async function apiFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
 async function checkGatewayHealth(): Promise<boolean> {
   const base = sanitizeGatewayUrl(state.gatewayUrl);
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 2500);
+  const timer = window.setTimeout(() => controller.abort(), 8000);
   try {
     const res = await fetch(`${base}/health`, { signal: controller.signal });
     return res.ok;
