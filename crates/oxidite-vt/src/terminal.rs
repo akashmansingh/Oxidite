@@ -847,7 +847,11 @@ mod tests {
         assert!(term.cwd.is_none());
 
         let cwd = std::env::current_dir().unwrap();
-        let uri = format!("file://localhost/{}", cwd.display());
+        let uri = if cfg!(windows) {
+            format!("file://localhost/{}", cwd.display())
+        } else {
+            format!("file://localhost{}", cwd.display())
+        };
         term.set_working_directory(&uri);
         assert!(term.cwd.is_some());
     }

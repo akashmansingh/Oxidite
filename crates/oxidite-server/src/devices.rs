@@ -421,7 +421,7 @@ impl DeviceStore {
         user_id: &str,
         ttl: Duration,
     ) -> Result<IssuedGrant, DeviceAuthError> {
-        let ttl = Duration::from_secs(ttl.as_secs().clamp(10, 3600));
+        let ttl = ttl.clamp(Duration::from_millis(1), Duration::from_secs(3600));
         let grant_id = Uuid::new_v4();
         let grant_token = format!("eg_{}_{}", Uuid::new_v4(), Uuid::new_v4());
         let token_hash = grant_hash(&grant_token);
