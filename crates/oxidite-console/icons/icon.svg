@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <clipPath id="v4-squircle">
+      <rect x="32" y="32" width="448" height="448" rx="100"/>
+    </clipPath>
+    <linearGradient id="v4-bg" x1="256" y1="32" x2="256" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#161C22"/>
+      <stop offset="100%" stop-color="#0A0D10"/>
+    </linearGradient>
+    <linearGradient id="v4-chev" x1="134" y1="184" x2="262" y2="376" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#24FFA9"/>
+      <stop offset="100%" stop-color="#00B87A"/>
+    </linearGradient>
+  </defs>
+
+  <g clip-path="url(#v4-squircle)">
+    <rect x="32" y="32" width="448" height="448" fill="url(#v4-bg)"/>
+    <!-- Subtle terminal window titlebar -->
+    <rect x="32" y="32" width="448" height="92" fill="#202830"/>
+    <line x1="32" y1="124" x2="480" y2="124" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="2"/>
+    <!-- Window indicator dots -->
+    <circle cx="104" cy="82" r="12" fill="#00ED9B"/>
+    <circle cx="144" cy="82" r="12" fill="#3D4954"/>
+    <circle cx="184" cy="82" r="12" fill="#3D4954"/>
+  </g>
+
+  <rect x="33.5" y="33.5" width="445" height="445" rx="98.5" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="3"/>
+
+  <!-- Bold > chevron + tall active block cursor -->
+  <polygon fill="url(#v4-chev)" points="134,190 194,190 276,282 194,374 134,374 216,282"/>
+  <rect x="300" y="190" width="68" height="184" rx="10" fill="#F2F6FA"/>
+</svg>
