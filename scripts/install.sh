@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# Oxidite single-binary installer for Linux (x86_64).
-# Installs only the self-contained `oxidited` executable (with embedded web UI).
+# Oxidite installer for Linux (x86_64: portable binary or .deb) and macOS (arm64: CLI binary or .dmg).
 #
 # Usage:
 #   curl -sSfL https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.sh | bash
+#   curl -sSfL https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.sh | bash -s -- --beta
+#   curl -sSfL https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.sh | bash -s -- --deb
 #
 # Optional environment variables or flags:
-#   OXIDITE_VERSION     Release tag to install (default: latest), e.g. v0.2.0
-#   OXIDITE_INSTALL_DIR Target directory (default: /usr/local/bin if writable/sudo, else ~/.local/bin)
+#   OXIDITE_VERSION     Release tag to install (default: latest), e.g. v0.2.0-beta.1
+#   OXIDITE_INSTALL_DIR Target directory for binary install (default: /usr/local/bin or ~/.local/bin)
 #   --version <tag>     Install a specific release tag
+#   --beta|--prerelease Include pre-release beta builds when resolving latest
+#   --deb               Install the Debian .deb package (Linux Debian/Ubuntu)
+#   --dmg               Download & open the macOS .dmg installer (macOS)
+#   --with-systemd      Enable oxidited.service systemd user unit (Linux binary install)
 #   --install-dir <dir> Custom installation directory
 #   --uninstall         Remove the installed oxidited binary
 
@@ -20,17 +25,21 @@ VERSION="${OXIDITE_VERSION:-latest}"
 INSTALL_DIR="${OXIDITE_INSTALL_DIR:-}"
 UNINSTALL=0
 WITH_SYSTEMD=0
+PRERELEASE=0
+INSTALL_DEB=0
+INSTALL_DMG=0
 
 usage() {
     cat <<EOF
-Oxidite Installer
+Oxidite Installer (Linux & macOS)
 
 Usage:
-  install.sh [--version <tag>] [--install-dir <dir>] [--with-systemd] [--uninstall] [-h|--help]
+  install.sh [--version <tag>] [--beta|--prerelease] [--deb | --dmg] [--with-systemd] [--install-dir <dir>] [--uninstall] [-h|--help]
 
 Examples:
   curl -sSfL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | bash
-  curl -sSfL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | bash -s -- --version v0.2.0
+  curl -sSfL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | bash -s -- --beta --deb
+  curl -sSfL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | bash -s -- --beta --dmg
 EOF
 }
 
@@ -45,6 +54,18 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -ge 2 ] || { echo "Error: --install-dir requires a value" >&2; exit 1; }
             INSTALL_DIR="$2"
             shift 2
+            ;;
+        --beta|--prerelease)
+            PRERELEASE=1
+            shift
+            ;;
+        --deb)
+            INSTALL_DEB=1
+            shift
+            ;;
+        --dmg)
+            INSTALL_DMG=1
+            shift
             ;;
         --with-systemd)
             WITH_SYSTEMD=1
@@ -111,6 +132,32 @@ install_binary() {
     fi
 }
 
+verify_sha256() {
+    local file_path="$1"
+    local asset_name="$2"
+    local checksums_url="$3"
+    local tmp_dir="$4"
+    [ -n "$checksums_url" ] || return 0
+    local sums_path="${tmp_dir}/SHA256SUMS.txt"
+    if curl -fsSL "$checksums_url" -o "$sums_path" 2>/dev/null; then
+        local expected
+        expected="$(grep -F "$asset_name" "$sums_path" | awk '{print $1}' | head -n1 || true)"
+        [ -n "$expected" ] || return 0
+        local actual=""
+        if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$file_path" | awk '{print $1}')"
+        elif command -v shasum >/dev/null 2>&1; then
+            actual="$(shasum -a 256 "$file_path" | awk '{print $1}')"
+        fi
+        if [ -n "$actual" ]; then
+            if [ "$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')" ]; then
+                die "SHA-256 verification failed for ${asset_name} (expected ${expected}, got ${actual})."
+            fi
+            log "Verified SHA-256 checksum for ${asset_name}."
+        fi
+    fi
+}
+
 if [ "$UNINSTALL" -eq 1 ]; then
     TARGET_DIR="$(resolve_install_dir)"
     TARGET_BIN="$TARGET_DIR/$BIN_NAME"
@@ -134,9 +181,19 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 case "$OS" in
-    Linux) ;;
+    Linux)
+        PLATFORM="linux"
+        case "$ARCH" in
+            x86_64|amd64) TARGET_ARCH="x86_64"; DEB_ARCH="amd64" ;;
+            *) die "Prebuilt Linux packages are currently published for x86_64 only (detected: $ARCH). Build from source with Cargo." ;;
+        esac
+        ;;
     Darwin)
-        die "Prebuilt macOS archives are not published yet. Build from source with: cargo build --release -p oxidite-server --bin oxidited"
+        PLATFORM="macos"
+        case "$ARCH" in
+            arm64|aarch64) TARGET_ARCH="arm64" ;;
+            *) die "Prebuilt macOS packages are currently published for Apple Silicon (arm64) only (detected: $ARCH). Build from source with Cargo." ;;
+        esac
         ;;
     MINGW*|MSYS*|CYGWIN*)
         die "On Windows, use the PowerShell installer instead: irm https://raw.githubusercontent.com/${REPO}/main/scripts/install.ps1 | iex"
@@ -146,72 +203,99 @@ case "$OS" in
         ;;
 esac
 
-case "$ARCH" in
-    x86_64|amd64)
-        TARGET_ARCH="x86_64"
-        ;;
-    *)
-        die "Prebuilt Linux binaries are currently published for x86_64 only (detected: $ARCH). Build from source with Cargo."
-        ;;
-esac
-
 need_cmd curl
-need_cmd tar
-need_cmd install
 
-# 2. Resolve release metadata from GitHub Releases API
-if [ "$VERSION" = "latest" ]; then
+# 2. Resolve release metadata from GitHub Releases API (with automatic pre-release fallback)
+fetch_release_json() {
+    local url="$1"
+    curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: oxidite-installer" "$url"
+}
+
+RELEASE_JSON=""
+if [ "$VERSION" = "latest" ] && [ "$PRERELEASE" -eq 0 ]; then
     API_URL="https://api.github.com/repos/${REPO}/releases/latest"
-else
+    log "Fetching latest stable release metadata..."
+    if ! RELEASE_JSON="$(fetch_release_json "$API_URL" 2>/dev/null)"; then
+        log "No stable release published yet; falling back to latest pre-release beta..."
+        PRERELEASE=1
+    fi
+fi
+
+if [ "$VERSION" = "latest" ] && [ "$PRERELEASE" -eq 1 ]; then
+    LIST_JSON="$(fetch_release_json "https://api.github.com/repos/${REPO}/releases?per_page=10")" \
+        || die "Failed to fetch releases list from GitHub."
+    TAG="$(printf '%s' "$LIST_JSON" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
+    [ -n "$TAG" ] || die "No published releases found at https://github.com/${REPO}/releases."
+    API_URL="https://api.github.com/repos/${REPO}/releases/tags/${TAG}"
+    log "Fetching pre-release metadata (${TAG})..."
+    RELEASE_JSON="$(fetch_release_json "$API_URL")" || die "Failed to fetch release ${TAG}."
+elif [ "$VERSION" != "latest" ]; then
     case "$VERSION" in
         v*) TAG="$VERSION" ;;
         *)  TAG="v$VERSION" ;;
     esac
     API_URL="https://api.github.com/repos/${REPO}/releases/tags/${TAG}"
+    log "Fetching release metadata (${TAG})..."
+    RELEASE_JSON="$(fetch_release_json "$API_URL")" || die "Failed to fetch release ${TAG}."
 fi
-
-log "Fetching release metadata from ${API_URL}..."
-RELEASE_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: oxidite-installer" "$API_URL")" \
-    || die "Failed to fetch release metadata. Check that release '${VERSION}' exists at https://github.com/${REPO}/releases."
 
 RELEASE_TAG="$(printf '%s' "$RELEASE_JSON" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
 [ -n "$RELEASE_TAG" ] || die "Could not determine release tag from GitHub API response."
 
-ASSET_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*linux-'"${TARGET_ARCH}"'\.tar\.gz"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
-[ -n "$ASSET_URL" ] || die "No linux-${TARGET_ARCH}.tar.gz asset found in release ${RELEASE_TAG}."
-
 CHECKSUMS_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*SHA256SUMS\.txt"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
-ASSET_NAME="${ASSET_URL##*/}"
 
-# 3. Download, optionally verify SHA-256, and extract in an isolated temp directory
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+# 3A. Linux .deb package install mode
+if [ "$INSTALL_DEB" -eq 1 ]; then
+    [ "$PLATFORM" = "linux" ] || die "--deb is only supported on Linux."
+    ASSET_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*oxidite_[^"]*'"${DEB_ARCH}"'\.deb"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
+    [ -n "$ASSET_URL" ] || die "No .deb asset found in release ${RELEASE_TAG}."
+    ASSET_NAME="${ASSET_URL##*/}"
+    DEB_PATH="${TMP_DIR}/${ASSET_NAME}"
+    log "Downloading ${ASSET_NAME} (${RELEASE_TAG})..."
+    curl -fSL --progress-bar "$ASSET_URL" -o "$DEB_PATH"
+    verify_sha256 "$DEB_PATH" "$ASSET_NAME" "$CHECKSUMS_URL" "$TMP_DIR"
+    log "Installing ${ASSET_NAME} via apt/dpkg..."
+    if command -v apt-get >/dev/null 2>&1; then
+        sudo apt-get install -y "$DEB_PATH"
+    else
+        sudo dpkg -i "$DEB_PATH"
+    fi
+    log "Installed Oxidite ${RELEASE_TAG} (.deb). Launch 'oxidite-console' or run 'oxidited'."
+    exit 0
+fi
+
+# 3B. macOS .dmg installer mode
+if [ "$INSTALL_DMG" -eq 1 ]; then
+    [ "$PLATFORM" = "macos" ] || die "--dmg is only supported on macOS."
+    ASSET_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*macos-'"${TARGET_ARCH}"'\.dmg"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
+    [ -n "$ASSET_URL" ] || die "No macOS .dmg asset found in release ${RELEASE_TAG}."
+    ASSET_NAME="${ASSET_URL##*/}"
+    DL_DIR="${HOME}/Downloads"
+    mkdir -p "$DL_DIR"
+    DMG_PATH="${DL_DIR}/${ASSET_NAME}"
+    log "Downloading ${ASSET_NAME} (${RELEASE_TAG}) to ${DMG_PATH}..."
+    curl -fSL --progress-bar "$ASSET_URL" -o "$DMG_PATH"
+    verify_sha256 "$DMG_PATH" "$ASSET_NAME" "$CHECKSUMS_URL" "$TMP_DIR"
+    log "Opening ${DMG_PATH} — drag 'Oxidite Console.app' into Applications."
+    open "$DMG_PATH" || true
+    exit 0
+fi
+
+# 3C. Default portable CLI binary install (.tar.gz)
+need_cmd tar
+need_cmd install
+
+ASSET_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*'"${PLATFORM}"'-'"${TARGET_ARCH}"'\.tar\.gz"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
+[ -n "$ASSET_URL" ] || die "No ${PLATFORM}-${TARGET_ARCH}.tar.gz asset found in release ${RELEASE_TAG}."
+ASSET_NAME="${ASSET_URL##*/}"
 ARCHIVE_PATH="${TMP_DIR}/${ASSET_NAME}"
+
 log "Downloading ${ASSET_NAME} (${RELEASE_TAG})..."
 curl -fSL --progress-bar "$ASSET_URL" -o "$ARCHIVE_PATH"
-
-if [ -n "$CHECKSUMS_URL" ]; then
-    SUMS_PATH="${TMP_DIR}/SHA256SUMS.txt"
-    if curl -fsSL "$CHECKSUMS_URL" -o "$SUMS_PATH" 2>/dev/null; then
-        EXPECTED_SHA="$(grep -F "$ASSET_NAME" "$SUMS_PATH" | awk '{print $1}' | head -n1 || true)"
-        if [ -n "$EXPECTED_SHA" ]; then
-            if command -v sha256sum >/dev/null 2>&1; then
-                ACTUAL_SHA="$(sha256sum "$ARCHIVE_PATH" | awk '{print $1}')"
-            elif command -v shasum >/dev/null 2>&1; then
-                ACTUAL_SHA="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{print $1}')"
-            else
-                ACTUAL_SHA=""
-            fi
-            if [ -n "$ACTUAL_SHA" ]; then
-                if [ "$(printf '%s' "$ACTUAL_SHA" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$EXPECTED_SHA" | tr '[:upper:]' '[:lower:]')" ]; then
-                    die "SHA-256 verification failed for ${ASSET_NAME} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})."
-                fi
-                log "Verified SHA-256 checksum."
-            fi
-        fi
-    fi
-fi
+verify_sha256 "$ARCHIVE_PATH" "$ASSET_NAME" "$CHECKSUMS_URL" "$TMP_DIR"
 
 tar -xzf "$ARCHIVE_PATH" -C "$TMP_DIR"
 EXTRACTED_BIN="$(find "$TMP_DIR" -type f -name "$BIN_NAME" | head -n1)"
@@ -219,7 +303,6 @@ EXTRACTED_BIN="$(find "$TMP_DIR" -type f -name "$BIN_NAME" | head -n1)"
 
 TARGET_DIR="$(resolve_install_dir)"
 install_binary "$EXTRACTED_BIN" "$TARGET_DIR"
-
 log "Installed ${BIN_NAME} ${RELEASE_TAG} to ${TARGET_DIR}/${BIN_NAME}"
 
 case ":${PATH}:" in
@@ -230,7 +313,7 @@ case ":${PATH}:" in
         ;;
 esac
 
-if [ "$WITH_SYSTEMD" -eq 1 ]; then
+if [ "$PLATFORM" = "linux" ] && [ "$WITH_SYSTEMD" -eq 1 ]; then
     if command -v systemctl >/dev/null 2>&1; then
         UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
         mkdir -p "$UNIT_DIR"
@@ -260,7 +343,7 @@ UNIT
 fi
 
 if ! command -v tailscale >/dev/null 2>&1; then
-    log "Tip: Install Tailscale (https://tailscale.com/download/linux) and run 'tailscale serve --bg 3030' for secure phone access."
+    log "Tip: Install Tailscale and run 'tailscale serve --bg 3030' for secure phone access."
 fi
 if ! command -v tmux >/dev/null 2>&1; then
     log "Tip: Install 'tmux' on remote SSH targets to preserve sessions across network drops."

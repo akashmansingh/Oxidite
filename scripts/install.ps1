@@ -21,6 +21,8 @@ param(
     [string]$Version = "latest",
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Oxidite\bin"),
     [switch]$Msi,
+    [switch]$PreRelease,
+    [switch]$Beta,
     [switch]$SkipConsole,
     [switch]$InstallPrereqs,
     [switch]$SkipPrereqs,
@@ -155,20 +157,35 @@ if (-not [Environment]::Is64BitOperatingSystem) {
 
 Ensure-Prerequisites
 
-# Resolve release metadata from GitHub Releases API
-if ($Version -eq "latest") {
-    $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
-} else {
-    $tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
-    $apiUrl = "https://api.github.com/repos/$Repo/releases/tags/$tag"
-}
-
-Write-Step "Fetching release metadata from $apiUrl..."
+# Resolve release metadata from GitHub Releases API (supports stable & beta pre-releases)
 $headers = @{
     "Accept"     = "application/vnd.github+json"
     "User-Agent" = "oxidite-installer"
 }
-$release = Invoke-RestMethod -Uri $apiUrl -Headers $headers
+$wantPre = $PreRelease.IsPresent -or $Beta.IsPresent
+if ($Version -eq "latest" -and -not $wantPre) {
+    $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
+    Write-Step "Fetching latest stable release from $apiUrl..."
+    try {
+        $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers
+    } catch {
+        Write-Warn "No stable release found yet; falling back to latest pre-release beta..."
+        $all = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=10" -Headers $headers
+        $release = $all | Where-Object { -not $_.draft } | Select-Object -First 1
+        if (-not $release) { throw "No published releases found at https://github.com/$Repo/releases." }
+    }
+} elseif ($Version -eq "latest" -and $wantPre) {
+    $apiUrl = "https://api.github.com/repos/$Repo/releases?per_page=10"
+    Write-Step "Fetching latest pre-release beta from $apiUrl..."
+    $all = Invoke-RestMethod -Uri $apiUrl -Headers $headers
+    $release = $all | Where-Object { -not $_.draft } | Select-Object -First 1
+    if (-not $release) { throw "No published releases found at https://github.com/$Repo/releases." }
+} else {
+    $tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
+    $apiUrl = "https://api.github.com/repos/$Repo/releases/tags/$tag"
+    Write-Step "Fetching release metadata from $apiUrl..."
+    $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers
+}
 $releaseTag = $release.tag_name
 if (-not $releaseTag) {
     throw "Could not determine release tag from GitHub API response."

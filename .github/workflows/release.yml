@@ -7,30 +7,74 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 0.2.0)"
+        description: "Release version without leading v (e.g. 0.2.0-beta.1 or 0.2.0)"
         required: true
+      prerelease:
+        description: "Mark GitHub Release as a Pre-release (beta/rc)"
+        type: boolean
+        default: true
+      publish:
+        description: "Create/update GitHub Release for this manual dispatch"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
+  meta:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
+      make_latest: ${{ steps.ver.outputs.make_latest }}
+      release_name: ${{ steps.ver.outputs.release_name }}
+    steps:
+      - name: Compute version & pre-release flags
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            raw="${{ inputs.version }}"
+            ver="${raw#v}"
+            tag="v${ver}"
+            if [ "${{ inputs.prerelease }}" = "true" ] || [[ "$ver" == *-* ]]; then
+              pre="true"
+            else
+              pre="false"
+            fi
+          else
+            tag="${GITHUB_REF_NAME}"
+            ver="${tag#v}"
+            if [[ "$ver" == *-* ]]; then
+              pre="true"
+            else
+              pre="false"
+            fi
+          fi
+
+          if [ "$pre" = "true" ]; then
+            latest="false"
+            rname="Oxidite ${tag} (Pre-release Beta)"
+          else
+            latest="true"
+            rname="Oxidite ${tag}"
+          fi
+
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${pre}" >> "$GITHUB_OUTPUT"
+          echo "make_latest=${latest}" >> "$GITHUB_OUTPUT"
+          echo "release_name=${rname}" >> "$GITHUB_OUTPUT"
+
   build-windows:
-    name: Build Windows Release (Single-file EXE + MSI + WinGet)
+    name: Build Windows Release (.msi + .exe + WinGet)
+    needs: [meta]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Determine Version
-        id: ver
-        shell: pwsh
-        run: |
-          $v = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            "${{ inputs.version }}"
-          } else {
-            "${{ github.ref_name }}".TrimStart("v")
-          }
-          echo "version=$v" >> $env:GITHUB_OUTPUT
-
       - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -39,24 +83,69 @@ jobs:
         shell: pwsh
         run: dotnet tool install --global wix --version 5.0.2
 
-      - name: Build Single-File Binary, MSI & WinGet Manifests
+      - name: Build Single-File Binary, Per-User MSI & WinGet Manifests
         shell: pwsh
-        run: ./scripts/build-release.ps1 -Version "${{ steps.ver.outputs.version }}" -BuildMsi
+        run: |
+          ./scripts/build-release.ps1 -Version "${{ needs.meta.outputs.version }}" -BuildMsi
+          Copy-Item "dist/v${{ needs.meta.outputs.version }}/SHA256SUMS.txt" "dist/v${{ needs.meta.outputs.version }}/SHA256SUMS.windows.txt" -Force
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release
           path: |
-            dist/v${{ steps.ver.outputs.version }}/oxidited-windows-x64.exe
-            dist/v${{ steps.ver.outputs.version }}/oxidite-console-windows-x64.exe
-            dist/v${{ steps.ver.outputs.version }}/WebView2Loader.dll
-            dist/v${{ steps.ver.outputs.version }}/oxidite-${{ steps.ver.outputs.version }}-x64.msi
-            dist/v${{ steps.ver.outputs.version }}/SHA256SUMS.txt
-            dist/v${{ steps.ver.outputs.version }}/winget/*.yaml
+            dist/v${{ needs.meta.outputs.version }}/oxidited-windows-x64.exe
+            dist/v${{ needs.meta.outputs.version }}/oxidite-console-windows-x64.exe
+            dist/v${{ needs.meta.outputs.version }}/WebView2Loader.dll
+            dist/v${{ needs.meta.outputs.version }}/oxidite-${{ needs.meta.outputs.version }}-x64.msi
+            dist/v${{ needs.meta.outputs.version }}/SHA256SUMS.windows.txt
+            dist/v${{ needs.meta.outputs.version }}/winget/*.yaml
 
   build-linux:
-    name: Build Linux Release (linux-x86_64)
+    name: Build Linux Release (.deb + .tar.gz)
+    needs: [meta]
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri/GTK/Debian build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            dpkg-dev \
+            libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev
+
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build web assets
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Build oxidited & oxidite-console release binaries
+        run: |
+          cargo build --release --locked -p oxidite-server --bin oxidited
+          cargo build --release --locked -p oxidite-console --bin oxidite-console
+
+      - name: Package Debian (.deb) and portable .tar.gz
+        run: bash packaging/linux/build-deb.sh "${{ needs.meta.outputs.version }}" amd64 dist/linux
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: |
+            dist/linux/oxidite_*.deb
+            dist/linux/oxidite-*.tar.gz
+            dist/linux/SHA256SUMS.linux.txt
+
+  build-macos:
+    name: Build macOS Release (.dmg + .tar.gz, Apple Silicon)
+    needs: [meta]
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -69,41 +158,51 @@ jobs:
           bun install --frozen-lockfile
           bun run build
 
-      - name: Build oxidited release binary
-        run: cargo build --release --locked -p oxidite-server --bin oxidited
-
-      - name: Package Linux archive
+      - name: Build oxidited & oxidite-console release binaries
         run: |
-          ver="${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}"
-          mkdir -p "dist/oxidite-${ver}-linux-x86_64"
-          cp target/release/oxidited "dist/oxidite-${ver}-linux-x86_64/"
-          cp README.md docs/CHANGELOG.md "dist/oxidite-${ver}-linux-x86_64/"
-          tar -C dist -czf "oxidite-${ver}-linux-x86_64.tar.gz" "oxidite-${ver}-linux-x86_64"
-          sha256sum "oxidite-${ver}-linux-x86_64.tar.gz" > SHA256SUMS.linux.txt
+          cargo build --release --locked -p oxidite-server --bin oxidited
+          cargo build --release --locked -p oxidite-console --bin oxidite-console
+
+      - name: Package macOS .app, .dmg & .tar.gz
+        run: bash packaging/macos/build-dmg.sh "${{ needs.meta.outputs.version }}" arm64 dist/macos
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-release
+          name: macos-release
           path: |
-            oxidite-*.tar.gz
-            SHA256SUMS.linux.txt
+            dist/macos/oxidite-*.dmg
+            dist/macos/oxidite-*.tar.gz
+            dist/macos/SHA256SUMS.macos.txt
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-windows, build-linux]
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    needs: [meta, build-windows, build-linux, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Merge Linux SHA256 into SHA256SUMS.txt
+
+      - name: Merge platform checksums into SHA256SUMS.txt
         run: |
-          if [ -f artifacts/SHA256SUMS.linux.txt ]; then
-            cat artifacts/SHA256SUMS.linux.txt >> artifacts/SHA256SUMS.txt
-            rm -f artifacts/SHA256SUMS.linux.txt
-          fi
-      - uses: softprops/action-gh-release@v2
+          rm -f artifacts/SHA256SUMS.txt
+          for f in artifacts/SHA256SUMS.windows.txt artifacts/SHA256SUMS.linux.txt artifacts/SHA256SUMS.macos.txt; do
+            if [ -f "$f" ]; then
+              cat "$f" >> artifacts/SHA256SUMS.txt
+              rm -f "$f"
+            fi
+          done
+          cat artifacts/SHA256SUMS.txt
+
+      - name: Publish Release Assets
+        uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: ${{ needs.meta.outputs.release_name }}
+          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.meta.outputs.make_latest }}
           generate_release_notes: true
-          files: artifacts/**/*
+          files: |
+            artifacts/**/*

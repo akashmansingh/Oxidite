@@ -9,7 +9,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    [ValidatePattern('^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$')]
     [string]$Version,
     [switch]$BuildMsi,
     [string]$CertThumbprint = $env:OXIDITE_SIGN_THUMBPRINT,
@@ -158,11 +158,21 @@ if ($BuildMsi) {
         throw "WiX CLI ('wix') not found. Install via: dotnet tool install --global wix"
     }
     Write-Host "[4/4] Building per-user MSI installer via WiX..." -ForegroundColor Cyan
+    # Windows Installer MSI Package/@Version requires 3- or 4-part numeric values (no '-beta.1' suffix).
+    # Map e.g. '0.2.0-beta.1' -> '0.2.0.1' and '0.2.0' -> '0.2.0.0' while keeping the full SemVer in the filename.
+    $baseVer = ($Version -split '-')[0]
+    $preNum = 0
+    if ($Version -match '-.*?(\d+)$') {
+        $parsedPre = [int]$Matches[1]
+        if ($parsedPre -ge 1 -and $parsedPre -le 65534) { $preNum = $parsedPre }
+    }
+    $MsiNumericVersion = "$baseVer.$preNum"
+
     $WxsPath = Join-Path $RepoRoot "packaging\wix\Oxidite.wxs"
     $MsiOut = Join-Path $DistDir "oxidite-$Version-x64.msi"
     $WixArgs = @(
         "build", $WxsPath,
-        "-d", "Version=$Version",
+        "-d", "Version=$MsiNumericVersion",
         "-d", "GatewayBinPath=$GatewayBuilt",
         "-d", "ConsoleBinPath=$ConsoleBuilt",
         "-o", $MsiOut
