@@ -3,9 +3,9 @@
     Guided one-line installer for Oxidite on Windows x64 (for both technical and non-technical users).
 
 .DESCRIPTION
-    1. Checks required & recommended prerequisites (Microsoft Edge WebView2 Runtime, Tailscale)
-       and installs missing packages via winget (with user confirmation, or automatically with -InstallPrereqs).
-    2. Downloads SHA-256-verified release binaries (oxidited.exe, oxidite-console.exe, WebView2Loader.dll)
+    1. Checks recommended prerequisites (Tailscale for private phone access) and optionally installs
+       via winget (oxidite-console runs natively in pure Rust with zero WebView2 dependency).
+    2. Downloads SHA-256-verified release binaries (oxidited.exe, oxidite-console.exe)
        into %LOCALAPPDATA%\Oxidite\bin and adds them to your user PATH (no Administrator prompt needed),
        OR downloads and runs the per-user Windows MSI installer when -Msi is specified.
     3. Creates Start Menu and Desktop shortcuts for Oxidite Console and can launch it immediately.
@@ -69,14 +69,12 @@ function Test-TailscaleInstalled {
 function Ensure-Prerequisites {
     if ($SkipPrereqs) { return }
     $missing = @()
-    if (-not (Test-WebView2Installed)) {
-        $missing += [PSCustomObject]@{ Name = "Microsoft Edge WebView2 Runtime"; Id = "Microsoft.EdgeWebView2Runtime"; Required = $true }
-    }
+    # Native Rust GPU console requires no Edge WebView2 Runtime.
     if (-not (Test-TailscaleInstalled)) {
         $missing += [PSCustomObject]@{ Name = "Tailscale (for secure phone access)"; Id = "Tailscale.Tailscale"; Required = $false }
     }
     if ($missing.Count -eq 0) {
-        Write-Ok "All prerequisites (Edge WebView2 Runtime, Tailscale) are already installed."
+        Write-Ok "All recommended prerequisites (Tailscale) are installed."
         return
     }
 

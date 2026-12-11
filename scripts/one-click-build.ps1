@@ -8,7 +8,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    [ValidatePattern('^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$')]
     [string]$Version = "0.2.0",
     [switch]$FullTests,
     [switch]$SkipMsi,
@@ -68,10 +68,7 @@ if (-not [string]::IsNullOrWhiteSpace($PfxPassword)) { $ReleaseArgs["PfxPassword
 # 3. Verify output artifacts & optionally launch console
 $DistDir = Join-Path $RepoRoot "dist\v$Version"
 $ConsoleExe = Join-Path $DistDir "oxidite-console-windows-x64.exe"
-$LoaderDll = Join-Path $DistDir "WebView2Loader.dll"
-if (-not (Test-Path $LoaderDll)) {
-    Write-Warning "WebView2Loader.dll not found next to $ConsoleExe (expected only on MSVC builds)."
-}
+
 
 Write-Host "[3/3] Artifacts ready in $DistDir" -ForegroundColor Green
 if ($Launch) {

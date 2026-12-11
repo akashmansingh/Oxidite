@@ -1,159 +1,180 @@
 # Oxidite
 
-A browser- and mobile-accessible terminal and workspace platform backed by a Rust session server (`oxidited`) and a low-RAM Tauri v2 desktop control panel (`oxidite-console`).
+A browser- and mobile-accessible persistent terminal workspace backed by a single-file Rust gateway (`oxidited`) and a native Rust GPU desktop control panel (`oxidite-console`).
 
-> [!CAUTION]
-> This project is in an experimental phase. Some features may not work as expected and may undergo significant changes.
+![Oxidite Terminal Workspace](docs/assets/terminal.png)
+
+> [!NOTE]
+> Oxidite is in **public beta (`v0.2.0-beta`)**. Core sessions, device pairing, and installers are ready for daily testing; APIs and UI polish may still evolve before `v1.0`.
 
 ## Features
 
-Written in Rust and TypeScript, Oxidite is built for session persistence, low overhead, and secure remote access.
+- Persistent server-owned PTY and native `russh` SSH sessions that survive disconnects and network switches
+- Instant horizontal and vertical split panes without losing background sessions when switching tabs
+- Built-in Git sidebar (`Diff`, `Stage`, `Commit`, `Branches`, `Fetch` / `Pull` / `Push`), file tree, and Markdown previewer
+- Coding agent detection (`Claude Code`, `Codex`, `Cursor`, `Devin`, `Antigravity`) and responsive project overview banner
+- Native Rust GPU desktop console (`oxidite-console`, zero WebView2/Chromium) with 1-click private Tailscale setup, diagnostics, and live QR pairing
+- Installable mobile PWA with touch key bar (`Tab`, sticky `Ctrl`, `Esc`, `Shift+Enter`, arrows, `Scroll-Lock`) and adaptive low-RAM scrollback
+- Optional PostgreSQL clustering with session leases, cross-node routing, and SSH + `tmux` orphan adoption
+- Windows (`.msi`), macOS (`.dmg`), and Linux (`.deb` / `.tar.gz`) releases
 
-- **Server-Owned Persistent Sessions:** Shells live inside `oxidited` rather than browser tabs. Disconnect, switch between Wi-Fi and cellular, or open from another device and resume from a 64-bit byte-offset replay buffer (8 MiB ring buffer) or ANSI repaint snapshot.
-- **Single-File Gateway Binary:** `oxidited` embeds the compiled `web/dist` frontend directly via `rust-embed`, distributing as a single self-contained executable with no companion static folder.
-- **Native SSH and Multiplexing:** Connects to remote hosts natively via `russh` (never spawning an external `ssh` binary) with password, public-key, and keyboard-interactive auth, TOFU host-key verification, automatic reconnect backoff, and optional `tmux` persistence.
-- **Low-RAM Desktop Control Panel:** `oxidite-console` uses Tauri v2 with the system Edge WebView2 runtime (`--renderer-process-limit=1 --js-flags=--max-old-space-size=64`) to manage the gateway, paired devices, sessions, cluster nodes, Windows logon startup, and in-app diagnostics.
-- **Mobile-First Web Client and PWA:** Installable standalone PWA with a non-blurring mobile keyboard bar (`Tab`, sticky `Ctrl` with Android IME handling, `Esc`, `Shift+Enter`, press-and-hold arrows, `Paste`, `Scroll-Lock`), command blocks, tab completion, and automatic raw mode for full-screen TUIs (`vim`, `htop`).
-- **Workspace Cockpit and Agentic CLI Detection:** Built-in Git sidebar (`Diff`, `Stage`, `Commit`, `Branches`, bounded non-interactive `Fetch` / `Pull --ff-only` / `Push`), file/Markdown viewer, project-detection startup banner, and foreground coding-agent tab detection (`Codex`, `Claude Code`, `Devin`, `Cursor`, `Antigravity`).
-- **Multi-Node Clustering:** Optional PostgreSQL-backed session directory with TTL leases, fencing tokens, cross-node WebSocket session routing, cluster-wide `/api/sessions` and `/api/nodes`, and CAS-based lazy orphan adoption for SSH + `tmux` sessions.
+---
 
-## Use Cases
-
-- **Always-On Personal Laptop Access:** Keep `oxidited` bound to loopback behind Tailscale Serve HTTPS (`tailscale serve --bg 3030`) and control local shells, builds, and coding agents from your phone over 4G/5G.
-- **Remote Server Administration:** Manage Linux servers over native SSH + `tmux` from any browser without installing a local SSH client.
-- **Long-Running Tasks and AI Agents:** Leave builds, watchers, or agentic CLI sessions running for hours (configurable idle suspension, 6 hours by default) and reconnect without losing scrollback or terminal state.
-- **Multi-Gateway Deployments:** Run multiple `oxidited` gateways behind a shared PostgreSQL database so clients can attach to any session through any node.
-
-## Quickstart
-
-### Windows (PowerShell)
-
-Install `oxidited.exe` and `oxidite-console.exe` into `%LOCALAPPDATA%\Oxidite\bin` and add them to your user `PATH` (verifies SHA-256 checksums automatically):
-
-```powershell
-irm https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.ps1 | iex
+```text
+01 — TERMINAL ──────────────────────────────────────────────────────
 ```
 
-To install using the per-user Windows MSI installer instead (includes Start Menu and Desktop shortcuts):
+**Sessions stay alive when tabs close.** Shells run inside `oxidited`, not inside your browser. Disconnect, switch from Wi-Fi to 5G, or pick up on your phone and resume seamlessly from an 8 MiB `O(1)` ring buffer or ANSI repaint snapshot.
 
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.ps1))) -Msi
+- **Command Blocks & Raw Mode:** Clean Warp-style blocks with tab autocomplete by default, switching automatically to raw terminal mode for full-screen TUIs (`vim`, `htop`) and coding agents.
+- **Workspace Cockpit:** Browse worktrees, preview Rendered/Raw Markdown, stage and commit diffs, and detect active repo stacks without leaving the terminal.
+
+```text
+02 — CONSOLE ───────────────────────────────────────────────────────
 ```
 
-Start the desktop control panel or run the gateway directly:
+![Oxidite Desktop Console](docs/assets/console.png)
 
-```powershell
-oxidite-console
-# or run the gateway daemon directly
-oxidited
+**One control panel for your gateway.** `oxidite-console` renders natively in pure Rust on the GPU (`eframe`/`egui`) with zero WebView2 or WebKitGTK dependency, pitch-black dark mode, and pure-white light mode.
+
+- Start/stop `oxidited`, inspect live sessions, paired devices, and cluster nodes with search, filter pills, and pagination.
+- Run built-in diagnostics (Gateway, Tailscale, Tailscale Serve, Native GPU Renderer) and toggle Windows logon startup.
+- Enable **Private Phone Access** in one click — configures `tailscale serve` HTTPS on your private tailnet (never public Funnel) and generates a live pairing QR code.
+
+```text
+03 — PHONE & QR PAIRING ────────────────────────────────────────────
 ```
 
-### Linux (x86_64)
+<p align="center">
+  <img src="docs/assets/mobile.png" alt="Oxidite Mobile PWA View" width="320" />
+</p>
 
-Install the single `oxidited` binary to `/usr/local/bin/oxidited` (or `~/.local/bin/oxidited` when running without root):
+**Scan once, unlock with a PIN.** No copying links over chat apps and no native SSH client required.
+
+- Open **Pair New Device (QR)** in `oxidite-console` (or run `oxidited pair`) and scan with your phone camera while connected to your private Tailscale tailnet.
+- Each QR code carries only a single-use pairing grant (10-minute auto-refresh) and permanently disables the moment your phone connects.
+- Install as a standalone PWA (**Add to Home Screen** on Android or iOS) for full-screen terminal access and protected vault storage.
+
+---
+
+## Shortcuts
+
+Oxidite uses browser-safe `Alt+Shift` bindings and a universal `Ctrl+B` prefix chord so shortcuts never collide with browser tab/window keys (`Ctrl+W`, `Ctrl+T`, `Alt+Left`).
+
+| Action | Primary | Prefix (`Ctrl+B`, then…) |
+|---|---|---|
+| Split pane right (instant) | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> | <kbd>%</kbd> or <kbd>\|</kbd> |
+| Split pane down (instant) | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> | <kbd>"</kbd> or <kbd>-</kbd> |
+| Toggle horizontal / vertical split | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> | <kbd>e</kbd> |
+| Unsplit panes (keep both running) | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>U</kbd> | <kbd>u</kbd> |
+| Move focus across panes / tabs | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>→</kbd> | <kbd>o</kbd> or <kbd>←</kbd> / <kbd>→</kbd> |
+| Jump to tab 1–9 | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>1</kbd>–<kbd>9</kbd> | <kbd>1</kbd>–<kbd>9</kbd> |
+| New session dialog | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd> | <kbd>c</kbd> |
+| Close focused pane / tab | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>W</kbd> | <kbd>x</kbd> |
+| Toggle Raw / Blocks mode | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> | <kbd>r</kbd> |
+| Toggle focus mode | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> | <kbd>z</kbd> |
+| Clear buffer | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>K</kbd> | <kbd>k</kbd> |
+| Settings | <kbd>Ctrl</kbd>+<kbd>,</kbd> | <kbd>,</kbd> |
+| Font size up / down / reset | <kbd>Ctrl</kbd>+<kbd>=</kbd> / <kbd>-</kbd> / <kbd>0</kbd> | — |
+
+- Copy: <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> · Paste: <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> · <kbd>Ctrl</kbd>+<kbd>C</kbd> stays shell interrupt when nothing is selected.
+- Pressing <kbd>Ctrl</kbd>+<kbd>B</kbd> twice forwards a literal `Ctrl+B` to your shell. Full list: [Keyboard Shortcuts →](docs/KEYBOARD_SHORTCUTS.md)
+
+---
+
+## Private by design
+
+Your gateway stays bound to `127.0.0.1:3030` with zero open inbound firewall ports and zero telemetry. Your Local Vault PIN never leaves your browser or phone, and keystrokes, output bytes, tokens, and SSH keys are never logged. [The threat model →](docs/threat-model.md)
+
+- **Encrypted local device vault:** Paired `od1.` tokens are encrypted locally in IndexedDB with AES-256-GCM (PBKDF2-SHA-256, 310,000 iterations, origin + deviceId AAD) with progressive backoff and 10-failure auto-wipe.
+- **Persistent owner-only master token:** Stored at `~/.oxidite/gateway.token` (`0600` on Unix, owner-only NTFS ACL on Windows) and never auto-printed on restarts. Run `oxidited token` or `oxidited rotate-token` when needed.
+- **Hardened server defaults:** Argon2id device hashing, strict exact-origin CORS/WebSocket validation, private Tailscale proxy boundary guards, and blocked workspace access to `~/.oxidite`, `~/.ssh`, `~/.gnupg`, and `~/.aws`.
+
+---
+
+## Install & Releases
+
+Download installers from [GitHub Releases](https://github.com/akashmansingh/Oxidite/releases) (all assets verified via `SHA256SUMS.txt`), or use the one-line installers below.
+
+<details open>
+<summary><strong>Installing on Windows, macOS, and Linux</strong></summary>
+
+Beta installers are not signed with a paid certificate yet, so your OS may show a first-run warning.
+
+- **Windows (`.msi` or portable):**
+  ```powershell
+  # Guided installer (checks Tailscale, verifies SHA-256, adds Start Menu & Desktop shortcuts)
+  irm https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.ps1 | iex
+
+  # Or install the per-user .msi beta directly
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.ps1))) -Beta -Msi -Launch
+  ```
+  If SmartScreen appears, choose **More info → Run anyway**.
+
+- **Linux (`.deb` or binary):**
+  ```bash
+  # Debian / Ubuntu (.deb includes oxidited, oxidite-console, desktop entry & systemd user service)
+  curl -sSfL https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.sh | bash -s -- --beta --deb
+
+  # Portable binary + optional systemd user unit
+  curl -sSfL https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.sh | bash -s -- --beta --with-systemd
+  ```
+
+- **macOS (Apple Silicon `.dmg`):**
+  ```bash
+  curl -sSfL https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.sh | bash -s -- --beta --dmg
+  ```
+  Drag **Oxidite Console.app** into Applications, then right-click → **Open** on first launch.
+
+</details>
+
+<details>
+<summary><strong>Connecting your phone (PWA + private Tailscale)</strong></summary>
+
+1. Install [Tailscale](https://tailscale.com/download) on both your computer and your phone, and sign into the same account.
+2. Open **Oxidite Console** on your computer and click **Enable Phone Access (QR)**.
+3. If prompted once, toggle **MagicDNS** and **HTTPS Certificates** in your Tailscale DNS settings, then click **Retry**.
+4. Scan the QR code with your phone camera, confirm your device name, and choose a 6-digit Local Vault PIN.
+5. Install the page as an app (**Install App** on Android Chrome, or **Share → Add to Home Screen** on iOS Safari).
+
+</details>
+
+<details>
+<summary><strong>Building from source & multi-node Docker</strong></summary>
+
+Requires **Rust 1.90+** (edition 2024) and **Bun** (or Node.js 20+):
 
 ```bash
-curl -sSfL https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.sh | bash
+# 1. Build the embedded web bundle
+cd web && bun install --frozen-lockfile && bun run build && cd ..
+
+# 2. Build oxidited (single-file gateway) and oxidite-console (desktop app)
+cargo build --release --locked -p oxidite-server --bin oxidited
+cargo build --release --locked -p oxidite-console --bin oxidite-console
 ```
 
-Start the gateway:
-
-```bash
-oxidited
-```
-
-Open `http://127.0.0.1:3030` in your browser for the terminal workspace, or `http://127.0.0.1:3030/console` for the web Admin Console.
-
-### Personal Always-On Access via Tailscale (Windows)
+For local development with Vite hot-reload on Windows:
 
 ```powershell
-.\scripts\setup-personal-tailscale.ps1
-```
-
-This keeps `oxidited` bound to `127.0.0.1:3030`, exposes trusted HTTPS on your tailnet via `tailscale serve --bg 3030`, sets `OXIDITE_ALLOWED_ORIGINS` to your exact `*.ts.net` hostname, and registers the `OxiditeGateway` Windows logon task.
-
-### Build from Source
-
-Requires Rust (edition 2024 / toolchain 1.90+) and Bun (or Node.js):
-
-```powershell
-# Windows one-click build, test, and MSI packaging
-.\scripts\one-click-build.ps1 -Version 0.2.0 -Launch
-
-# Or start gateway + Vite dev server together
 .\scripts\dev.ps1
 ```
 
-### Multi-Node Docker Compose Demo
+For the multi-node PostgreSQL + two-gateway Docker demo:
 
 ```bash
+cp .env.example .env   # set secrets in .env (gitignored)
 docker compose -f deploy/docker-compose.yml up -d --build postgres gateway-1 gateway-2
 ```
 
-## How It Works
+</details>
 
-```mermaid
-flowchart LR
-    A["Browser / Phone (xterm.js + PWA)"] <-->|"Binary MessagePack WS (/ws)"| B["oxidited Gateway"]
-    D["oxidite-console (Tauri v2 / WebView2)"] -->|"Local Control + Diagnostics"| B
-    B <-->|"Local PTY (portable-pty)"| C["Local Shells & Agents"]
-    B <-->|"Native SSH (russh + tmux)"| E["Remote Hosts"]
-    B <-->|"Optional Leases & Device Auth"| F["PostgreSQL / SQLite"]
-```
-
-Oxidite is composed of four parts:
-
-- **Gateway Server (`oxidited`):** Owns every terminal session (`SessionActor`), parses VT output into an in-memory terminal grid and replay ring buffer, enforces backpressure watermarks (1 MiB high / 256 KiB low), serves the embedded web client, and exposes REST and WebSocket APIs.
-- **Browser and Mobile Client (`web/`):** Connects over `/ws` using binary MessagePack frames with cumulative byte offsets so reconnects replay missed output seamlessly, alongside a Git sidebar, file previewer, and mobile touch controls.
-- **Desktop Control Panel (`oxidite-console`):** A minimal Tauri v2 launcher that starts and stops `oxidited`, surfaces live sessions/devices/nodes, runs in-app diagnostics (Gateway, Tailscale, Tailscale Serve, WebView2), and opens terminal sessions in your default browser.
-- **Session Directory and Device Store:** Uses persistent SQLite WAL storage and an in-memory directory in single-node mode, or shared PostgreSQL for cluster-wide device tokens, revocation, node heartbeats, session leases, and cross-node routing.
-
-## Why Oxidite
-
-- **Survives disconnects and network switches:** Closing a mobile browser or switching between Wi-Fi and cellular does not terminate running commands; output resumes from the last acknowledged byte offset.
-- **No open inbound firewall ports required:** Designed to bind to loopback (`127.0.0.1:3030`) and sit behind Tailscale Serve HTTPS rather than exposing raw ports to the public internet.
-- **Bounded memory under noisy output:** Watermark-based flow control, a 25-second stalled-writer ack watchdog, and capped VT scrollback prevent a slow phone connection or runaway build log from exhausting host RAM.
-- **Zero-dependency client access:** Connect from any modern desktop or mobile browser with no native SSH client required.
-
-## Security
-
-Oxidite enforces secure defaults across both single-node and clustered deployments:
-
-- **Loopback-first binding:** Binds to `127.0.0.1:3030` by default and refuses non-loopback binds unless TLS (`OXIDITE_TLS_CERT` and `OXIDITE_TLS_KEY`) is explicitly configured.
-- **Strong authentication and device pairing:** Passwords and `od1.` device tokens are hashed with Argon2id on blocking worker threads; admin and cluster tokens are verified in constant time; mobile pairing uses single-use `#pair=` fragment grants that stay out of HTTP logs.
-- **Strict origin and proxy boundaries:** WebSocket upgrades and CORS validate exact configured origins (`OXIDITE_ALLOWED_ORIGINS`), reject arbitrary wildcard `*.ts.net` origins, and trust `X-Forwarded-Host` / `X-Forwarded-For` headers only from loopback peers.
-- **Workspace and subprocess safety:** Filesystem, project scan, and Git endpoints enforce `is_workspace_path_allowed` confinement; remote Git network commands run non-interactively (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `BatchMode=yes`) with a 45-second timeout and Windows Job Object subtree cleanup.
-- **Zero secret logging:** Keystrokes, terminal output bytes, passwords, tokens, and SSH private keys are never logged.
-
-## Repository Structure
-
-| Path | Role |
-|---|---|
-| `crates/oxidite-vt` | Pure VT parser (`vte`), grid, scrollback, terminal state machine, and ANSI repaint snapshot serializer. |
-| `crates/oxidite-pty` | Cross-platform `portable-pty` wrapper, shell validation, PowerShell fallback, and foreground process/CWD detection. |
-| `crates/oxidite-proto` | Wire protocol (`ClientMsg`, `ServerMsg`, `SessionState`) and MessagePack serialization. |
-| `crates/oxidite-session` | Async `Backend` trait, `LocalPtyBackend`, `SessionActor`, `SessionManager`, `ReplayBuffer`, and durable log. |
-| `crates/oxidite-ssh` | Native `russh` SSH client, TOFU `KnownHostsStore`, keepalive watchdog, reconnect, pooling, and `tmux` handling. |
-| `crates/oxidite-directory` | `SessionDirectory` trait with in-memory and PostgreSQL lease/fencing implementations. |
-| `crates/oxidite-server` | `oxidited` binary: Axum HTTP/WS server, embedded `web/dist`, Git/FS/project-scan APIs, device store, cluster bridge, and metrics. |
-| `crates/oxidite-console` | `oxidite-console` Tauri v2 desktop control panel backed by system WebView2. |
-| `crates/oxidite-theme` | Terminal color preset definitions and TOML loader. |
-| `web/` | TypeScript + Vite client (`index.html` terminal workspace and `console.html` Admin Console). |
-| `packaging/` | Per-user WiX MSI (`packaging/wix/Oxidite.wxs`) and WinGet 1.10.0 manifests (`packaging/winget/`). |
-| `deploy/` | Multi-stage `Dockerfile` and two-gateway `docker-compose.yml` with PostgreSQL and dev TLS init. |
-| `scripts/` | `install.sh`, `install.ps1`, `one-click-build.ps1`, `build-release.ps1`, `dev.ps1`, `setup-personal-tailscale.ps1`. |
+---
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md) — System architecture and data flow
-- [docs/DESIGN.md](docs/DESIGN.md) — Design notes
-- [docs/CHANGELOG.md](docs/CHANGELOG.md) — Release history
-- [docs/guarantees.md](docs/guarantees.md) — Failure semantics and recovery guarantees
-- [docs/threat-model.md](docs/threat-model.md) — Security threats and mitigations
-- [docs/multi-node.md](docs/multi-node.md) — Multi-node leasing, fencing, cross-node routing, and orphan adoption
-- [docs/config.md](docs/config.md) — Configuration and environment variables
-- [docs/KEYBOARD_SHORTCUTS.md](docs/KEYBOARD_SHORTCUTS.md) — Keyboard shortcuts
+- [Architecture](docs/architecture.md) · [Failure Guarantees](docs/guarantees.md) · [Threat Model](docs/threat-model.md)
+- [Multi-Node Clustering](docs/multi-node.md) · [Configuration](docs/config.md) · [Keyboard Shortcuts](docs/KEYBOARD_SHORTCUTS.md) · [Changelog](docs/CHANGELOG.md)
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+[MIT](LICENSE)

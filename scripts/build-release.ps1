@@ -3,7 +3,7 @@
     Builds release artifacts for Oxidite:
       1. web/dist (including console.html + index.html)
       2. oxidited.exe (single-file gateway with embedded web/dist)
-      3. oxidite-console.exe (ultra-low-RAM Tauri v2 wry control panel)
+      3. oxidite-console.exe (native pure-Rust GPU control panel — zero WebView2)
       4. SHA256SUMS.txt, WinGet 1.10.0 manifests, and per-user WiX .msi bundling both executables
 #>
 [CmdletBinding()]
@@ -67,23 +67,7 @@ $ConsoleBuilt = Join-Path $RepoRoot "target\release\oxidite-console.exe"
 if (-not (Test-Path $GatewayBuilt)) { throw "Missing built binary: $GatewayBuilt" }
 if (-not (Test-Path $ConsoleBuilt)) { throw "Missing built binary: $ConsoleBuilt" }
 
-# `webview2-com-sys` copies the loader DLL into target\release on a clean build, but a restored
-# CI build cache can skip that copy and leave only the per-architecture build output. Fall back to
-# the cached x64 loader so the portable launcher and the MSI still ship it.
-$WebView2LoaderBuilt = Join-Path $RepoRoot "target\release\WebView2Loader.dll"
-if (-not (Test-Path $WebView2LoaderBuilt)) {
-    $cachedLoader = Get-ChildItem -Path (Join-Path $RepoRoot "target\release\build") `
-        -Filter "WebView2Loader.dll" -Recurse -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -match '\\out\\x64\\' } |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1
-    if ($cachedLoader) {
-        $WebView2LoaderBuilt = $cachedLoader.FullName
-        Write-Host "    Using cached x64 loader: $WebView2LoaderBuilt" -ForegroundColor DarkGray
-    } else {
-        Write-Warning "WebView2Loader.dll not found. The portable console launcher will need the WebView2 Runtime installed; the MSI will omit the loader."
-    }
-}
+# oxidite-console is a standalone pure-Rust native GPU binary (no WebView2Loader.dll needed).
 
 function Invoke-AuthenticodeSign {
     param([string]$FilePath)
@@ -115,7 +99,6 @@ function Invoke-AuthenticodeSign {
     Write-Host "    Signed $(Split-Path -Leaf $FilePath): $($sig.Status)" -ForegroundColor Cyan
 }
 
-if (Test-Path $WebView2LoaderBuilt) { Invoke-AuthenticodeSign -FilePath $WebView2LoaderBuilt }
 Invoke-AuthenticodeSign -FilePath $GatewayBuilt
 Invoke-AuthenticodeSign -FilePath $ConsoleBuilt
 
@@ -127,11 +110,7 @@ Copy-Item -Path $GatewayBuilt -Destination $OutGateway -Force
 Copy-Item -Path $ConsoleBuilt -Destination $OutConsole -Force
 
 $DistArtifacts = @($OutGateway, $OutConsole)
-if (Test-Path $WebView2LoaderBuilt) {
-    $OutLoader = Join-Path $DistDir "WebView2Loader.dll"
-    Copy-Item -Path $WebView2LoaderBuilt -Destination $OutLoader -Force
-    $DistArtifacts += $OutLoader
-}
+
 
 $GatewaySha = ""
 foreach ($artifact in $DistArtifacts) {
@@ -177,9 +156,7 @@ if ($BuildMsi) {
         "-d", "ConsoleBinPath=$ConsoleBuilt",
         "-o", $MsiOut
     )
-    if (Test-Path $WebView2LoaderBuilt) {
-        $WixArgs += @("-d", "WebView2LoaderPath=$WebView2LoaderBuilt")
-    }
+
     $AppIconPath = Join-Path $RepoRoot "crates\oxidite-console\icons\icon.ico"
     if (Test-Path $AppIconPath) {
         $WixArgs += @("-d", "IconPath=$AppIconPath")
