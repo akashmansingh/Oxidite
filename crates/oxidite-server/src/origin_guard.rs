@@ -56,6 +56,17 @@ impl OriginPolicy {
         self.is_origin_str_allowed(origin_str)
     }
 
+    /// Returns an explicitly allowed `https://<machine>.ts.net` origin when configured,
+    /// deterministic by lexicographical order.
+    #[must_use]
+    pub fn preferred_tailscale_origin(&self) -> Option<&str> {
+        self.allowed_exact
+            .iter()
+            .filter(|o| o.starts_with("https://") && o.ends_with(".ts.net"))
+            .min()
+            .map(String::as_str)
+    }
+
     pub fn is_origin_str_allowed(&self, origin: &str) -> bool {
         let normalized = origin.trim().trim_end_matches('/').to_ascii_lowercase();
         if is_loopback_origin(&normalized) {

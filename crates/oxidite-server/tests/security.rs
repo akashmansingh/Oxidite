@@ -848,3 +848,121 @@ async fn test_viewer_share_token_cannot_escalate_to_writer_or_kill() {
         ))
         .await;
 }
+
+#[tokio::test]
+async fn test_tailscale_proxy_boundary_hardening_metrics_shutdown_headers_and_qr_url() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut sec = SecurityConfig::default();
+    sec.allowed_origins = vec!["https://victus.tail999.ts.net".into()];
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = "ts-proxy-hardening-secret".to_string();
+    let state = AppState {
+        manager: SessionManager::new(),
+        token: token.clone(),
+        static_dir: "web/dist".into(),
+        known_hosts: oxidite_ssh::KnownHostsStore::new(),
+        security: sec,
+        auth: UserStore::new(),
+        shares: oxidite_server::share::ShareStore::new(),
+        rate_limiter: RateLimiter::new(),
+        metrics: oxidite_server::metrics::MetricsCollector::new(),
+        node_id: "node-ts-boundary".into(),
+        directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
+        devices: oxidite_server::devices::DeviceStore::default(),
+        device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
+    };
+
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            create_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    async fn send_raw(addr: std::net::SocketAddr, req: &str) -> (u16, String, String) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (code, head.to_ascii_lowercase(), body.to_string())
+    }
+
+    // 1. Proxied GET /metrics over Tailscale Serve MUST require auth (401 without Bearer, 200 with Bearer)
+    let (code_unauth, hdrs_ts, _) = send_raw(
+        addr,
+        &format!(
+            "GET /metrics HTTP/1.1\r\nHost: {addr}\r\nX-Forwarded-For: 100.64.0.42\r\nX-Forwarded-Proto: https\r\nTailscale-User-Login: alice@example.com\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(
+        code_unauth, 401,
+        "proxied /metrics must require Bearer auth"
+    );
+    assert!(
+        hdrs_ts.contains("referrer-policy: no-referrer"),
+        "missing no-referrer: {hdrs_ts}"
+    );
+    assert!(
+        hdrs_ts.contains("strict-transport-security:"),
+        "missing HSTS on proxied HTTPS: {hdrs_ts}"
+    );
+    assert!(
+        hdrs_ts.contains("cross-origin-opener-policy: same-origin"),
+        "missing COOP: {hdrs_ts}"
+    );
+
+    let (code_auth, _, _) = send_raw(
+        addr,
+        &format!(
+            "GET /metrics HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nX-Forwarded-For: 100.64.0.42\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(code_auth, 200);
+
+    // 2. Proxied POST /api/v1/admin/shutdown over Tailscale Serve MUST be forbidden (403) even with master token
+    let (code_sd, _, _) = send_raw(
+        addr,
+        &format!(
+            "POST /api/v1/admin/shutdown HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nTailscale-User-Login: alice@example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(
+        code_sd, 403,
+        "proxied shutdown over Tailscale Serve must be blocked"
+    );
+
+    // 3. Direct localhost POST /api/v1/devices/grant prefers configured Tailscale HTTPS URL for QR codes
+    let body = r#"{"ttl_secs":600}"#;
+    let (code_gr, _, body_gr) = send_raw(
+        addr,
+        &format!(
+            "POST /api/v1/devices/grant HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert_eq!(code_gr, 200);
+    let gr_json: serde_json::Value = serde_json::from_str(&body_gr).unwrap();
+    assert!(
+        gr_json["share_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("https://victus.tail999.ts.net/#pair=eg_")),
+        "direct localhost QR grant should use verified Tailscale HTTPS origin: {gr_json}"
+    );
+}

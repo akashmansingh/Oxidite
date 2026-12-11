@@ -26,6 +26,7 @@ export class Connection {
   private ws?: WebSocket;
   private attempt = 0;
   private done = false;
+  private authPaused = false;
   private creating = false;
   private lastPong = 0;
   private pendingPingAt: number | null = null;
@@ -59,12 +60,15 @@ export class Connection {
   answer(answers: string[]): void { this.tx(pack("AuthResponse", { answers })); }
   takeoverWriter(): void { this.tx(pack("TakeoverWriter")); }
   kill(): void { this.tx(pack("Kill")); }
-  setToken(token: string): void { this.token = token; }
+  setToken(token: string): void {
+    this.token = token;
+    if (token) this.authPaused = false;
+  }
   reconnectNow(): void {
     this.forceReconnect();
   }
   private forceReconnect(): void {
-    if (this.done) return;
+    if (this.done || this.authPaused) return;
     if (this.ws && this.ws.readyState === WebSocket.CONNECTING) return;
     clearInterval(this.pingT);
     clearTimeout(this.retryT);
@@ -192,10 +196,15 @@ export class Connection {
       case "Error":
         this.h.error(String(m.message));
         if (m.code === "Unauthorized") {
-          this.done = true;
-          this.wakeProbe.destroy();
+          // Pause retries until the user provides a fresh token via setToken() + reconnectNow().
+          this.authPaused = true;
           this.stop();
-          this.ws?.close();
+          if (this.ws) {
+            const stale = this.ws;
+            stale.onclose = null;
+            stale.close();
+            this.ws = undefined;
+          }
           this.h.unauthorized?.();
         }
         break;

@@ -328,6 +328,22 @@ pub fn is_master_token(presented: &str, configured: &str) -> bool {
     !configured.is_empty() && constant_time_eq(presented.as_bytes(), configured.as_bytes())
 }
 
+/// Returns `true` when the request carries reverse-proxy or Tailscale Serve forwarding headers.
+///
+/// Security invariant: Tailscale Serve connects to `oxidited` over `127.0.0.1`, so local-only
+/// privileged endpoints (`POST /api/v1/admin/shutdown`, `GET /metrics`, `device-hint`,
+/// `open-console`) MUST reject or authenticate proxied requests rather than trusting loopback peer IP.
+#[must_use]
+pub fn is_proxied_request(headers: &axum::http::HeaderMap) -> bool {
+    headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-forwarded-host")
+        || headers.contains_key("x-forwarded-proto")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("forwarded")
+        || headers.contains_key("tailscale-user-login")
+        || headers.contains_key("tailscale-user-name")
+}
+
 /// Extracts a bounded client rate-limit bucket key anchored to the direct TCP peer IP.
 /// Only trusts `X-Forwarded-For` / `X-Real-IP` when the direct TCP peer is loopback
 /// (e.g. local `tailscale serve` or nginx reverse proxy).
@@ -485,6 +501,17 @@ pub async fn security_headers_middleware(
     request: Request,
     next: Next,
 ) -> Response {
+    let is_https_proxied = request
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .next()
+                .map(str::trim)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+        });
+
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
 
@@ -493,19 +520,24 @@ pub async fn security_headers_middleware(
         HeaderValue::from_static("nosniff"),
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // Strict no-referrer ensures private Tailscale `.ts.net` hostnames are never sent to external links/CDNs.
     headers.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("strict-origin-when-cross-origin"),
+        HeaderValue::from_static("no-referrer"),
     );
     headers.insert(
         header::HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static("same-origin"),
     );
     headers.insert(
+        header::HeaderName::from_static("cross-origin-opener-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
         header::HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static("camera=(), microphone=(), geolocation=(), usb=()"),
     );
-    if state.security.is_non_loopback() {
+    if state.security.is_non_loopback() || is_https_proxied {
         headers.insert(
             header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=31536000; includeSubDomains"),

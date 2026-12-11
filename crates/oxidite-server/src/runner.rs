@@ -445,6 +445,23 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
                 .map(String::from),
         );
     }
+    let disable_auto_ts = std::env::var("OXIDITE_DISABLE_AUTO_TAILSCALE_ORIGIN")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let detected_tailscale_url = if disable_auto_ts {
+        None
+    } else {
+        detect_tailscale_remote_url()
+    };
+    if let Some(ref ts_url) = detected_tailscale_url {
+        let already_present = security
+            .allowed_origins
+            .iter()
+            .any(|o| o.trim().trim_end_matches('/').eq_ignore_ascii_case(ts_url));
+        if !already_present {
+            security.allowed_origins.push(ts_url.clone());
+        }
+    }
     if let Ok(allow_local) = std::env::var("OXIDITE_ALLOW_LOCAL_PTY") {
         security.allow_non_loopback_pty = matches!(
             allow_local.trim().to_ascii_lowercase().as_str(),
@@ -605,7 +622,7 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
             let _ = merged_tx.send(());
         });
 
-        if let Some(ts_url) = detect_tailscale_remote_url() {
+        if let Some(ts_url) = detected_tailscale_url {
             println!("Remote URL (Private Tailscale HTTPS): {ts_url}");
             println!(
                 "Open Oxidite Console -> Pair New Device (QR) (or run `oxidited pair`) for a 10-minute single-use phone QR code."

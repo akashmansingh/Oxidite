@@ -142,15 +142,19 @@ impl MetricsCollector {
 }
 
 /// Handler for `GET /metrics` exporting Prometheus metrics.
-/// Allows unauthenticated scraping from loopback (or unit tests without `ConnectInfo`),
-/// while requiring valid Bearer auth from non-loopback network peers.
+/// Allows unauthenticated scraping ONLY from direct unproxied loopback (or unit tests without
+/// `ConnectInfo`), while requiring valid Bearer auth from non-loopback or reverse-proxied
+/// (e.g., Tailscale Serve) callers.
 pub async fn prometheus_metrics_handler(
     State(state): State<AppState>,
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    if let Some(axum::extract::ConnectInfo(addr)) = peer
-        && !addr.ip().is_loopback()
+    let is_remote_or_proxied = peer
+        .as_ref()
+        .is_some_and(|axum::extract::ConnectInfo(addr)| !addr.ip().is_loopback())
+        || crate::security::is_proxied_request(&headers);
+    if is_remote_or_proxied
         && crate::authorize_rest_bearer(&state, &headers)
             .await
             .is_err()

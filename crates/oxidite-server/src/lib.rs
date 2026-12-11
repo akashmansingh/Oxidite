@@ -359,9 +359,9 @@ async fn admin_shutdown_handler(
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<StatusCode, api_error::ApiError> {
-    if !peer.is_some_and(|p| p.0.ip().is_loopback()) {
+    if !peer.is_some_and(|p| p.0.ip().is_loopback()) || security::is_proxied_request(&headers) {
         return Err(api_error::ApiError::forbidden(
-            "Daemon shutdown is restricted to loopback callers",
+            "Daemon shutdown is restricted to direct local loopback callers",
         ));
     }
     let principal = authz::authenticate_bearer(&state, &headers).await?;
@@ -612,7 +612,18 @@ async fn issue_device_grant_handler(
                 .bind_addr
                 .map(|a| a.to_string())
                 .unwrap_or_else(|| "127.0.0.1:3030".to_string());
-            let base = origin_policy_for(&state).external_base_url(peer_addr, &headers, &fallback);
+            let policy = origin_policy_for(&state);
+            // When the laptop calls from direct localhost (no X-Forwarded-Host), prefer the verified
+            // private Tailscale HTTPS origin so phone cameras scanning the QR reach the laptop cleanly.
+            let base = if peer_addr.ip().is_loopback() && !headers.contains_key("x-forwarded-host")
+            {
+                policy
+                    .preferred_tailscale_origin()
+                    .map(String::from)
+                    .unwrap_or_else(|| policy.external_base_url(peer_addr, &headers, &fallback))
+            } else {
+                policy.external_base_url(peer_addr, &headers, &fallback)
+            };
             Ok(Json(DeviceGrantResponse {
                 grant_id: issued.grant_id.to_string(),
                 share_url: Some(format!("{base}/#pair={}", issued.grant)),
@@ -816,11 +827,7 @@ async fn runtime_device_hint_handler(
     headers: HeaderMap,
 ) -> Json<RuntimeDeviceHintResponse> {
     let is_direct_loopback = peer.is_some_and(|p| p.0.ip().is_loopback());
-    let has_proxy_headers = headers.contains_key("x-forwarded-for")
-        || headers.contains_key("x-forwarded-host")
-        || headers.contains_key("x-real-ip")
-        || headers.contains_key("tailscale-user-login");
-    if !is_direct_loopback || has_proxy_headers {
+    if !is_direct_loopback || security::is_proxied_request(&headers) {
         return Json(RuntimeDeviceHintResponse { hostname: None });
     }
     let hostname = local_machine_hostname();
@@ -887,11 +894,7 @@ async fn runtime_open_console_handler(
 ) -> Result<Json<OpenConsoleResponse>, api_error::ApiError> {
     let peer_addr = peer.map(|c| c.0);
     let is_direct_loopback = peer_addr.is_some_and(|p| p.ip().is_loopback());
-    let has_proxy_headers = headers.contains_key("x-forwarded-for")
-        || headers.contains_key("x-forwarded-host")
-        || headers.contains_key("x-real-ip")
-        || headers.contains_key("tailscale-user-login");
-    if !is_direct_loopback || has_proxy_headers {
+    if !is_direct_loopback || security::is_proxied_request(&headers) {
         return Err(api_error::ApiError::forbidden(
             "Desktop console launch is restricted to direct local loopback sessions",
         ));

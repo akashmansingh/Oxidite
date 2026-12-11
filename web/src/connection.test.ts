@@ -228,4 +228,22 @@ describe("Connection", () => {
     expect(decode(ws2.sent[1]!)).toHaveProperty("Create");
     conn.detach();
   });
+
+  test("resumes cleanly with setToken + reconnectNow after Unauthorized", () => {
+    const { conn, calls } = makeConn();
+    conn.open({ id: "11111111-1111-1111-1111-111111111111" });
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.triggerOpen();
+    ws1.triggerServerMsg({ Error: { code: "Unauthorized", message: "Revoked" } });
+    expect(calls).toContain("unauthorized");
+
+    // Re-authenticating with a fresh token must open a new WebSocket instead of silently no-oping
+    conn.setToken("od1.fresh.token");
+    conn.reconnectNow();
+    expect(MockWebSocket.instances.length).toBe(2);
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.triggerOpen();
+    const hello = decode(ws2.sent[0]!) as { Hello: { token: string } };
+    expect(hello.Hello.token).toBe("od1.fresh.token");
+  });
 });

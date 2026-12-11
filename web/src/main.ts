@@ -2424,8 +2424,11 @@ bindVisibilityToggle("#tok-vis", "#tok");
 bindVisibilityToggle("#pin-vis", "#tok-pin");
 bindVisibilityToggle("#vault-pin-vis", "#vault-pin");
 
+let gateSubmitting = false;
+
 gateForm.onsubmit = async (e) => {
   e.preventDefault();
+  if (gateSubmitting) return;
   gateErr.hidden = true;
   const raw = $<HTMLInputElement>("#tok").value.trim();
   const label = sanitizeDeviceLabel($<HTMLInputElement>("#tok-label").value) || defaultDeviceLabel();
@@ -2444,107 +2447,125 @@ gateForm.onsubmit = async (e) => {
     return;
   }
 
-  let enrolledToken: string | null = null;
-  let enrolledDeviceId: string | null = null;
-  let enrolledLabel = label;
-
-  const priorVaultInfo =
-    DeviceVault.isAvailable() && window.isSecureContext
-      ? await DeviceVault.getEnrolledInfo().catch(() => null)
-      : null;
-  const replaceDeviceId = activeDeviceId ?? priorVaultInfo?.deviceId ?? getLastKnownDeviceId();
+  const submitBtn = gateForm.querySelector<HTMLButtonElement>('button[value="go"]');
+  const prevBtnText = submitBtn?.textContent ?? "Pair & Unlock";
+  gateSubmitting = true;
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Pairing…";
+  }
 
   try {
-    // 1. Try treating input directly as a single-use pairing grant (bootstrap or issued eg_...)
-    const enrollRes = await fetch("/api/v1/devices/enroll", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        grant: raw,
-        label,
-        ...(replaceDeviceId ? { replace_device_id: replaceDeviceId } : {}),
-      }),
-    });
-    if (enrollRes.status >= 500) {
-      gateErr.textContent = `Gateway error (HTTP ${enrollRes.status}). Make sure oxidited is running on the same port as this UI / Vite proxy.`;
-      gateErr.hidden = false;
-      return;
-    }
-    if (enrollRes.ok) {
-      const enrolled = (await enrollRes.json()) as { device_id: string; token: string; label: string };
-      enrolledToken = enrolled.token;
-      enrolledDeviceId = enrolled.device_id;
-      enrolledLabel = enrolled.label || label;
-    } else {
-      // 2. Otherwise verify raw as an existing bearer / od1 device / gateway token
-      const verifyRes = await fetch("/api/sessions", {
-        headers: { Authorization: `Bearer ${raw}` },
+    let enrolledToken: string | null = null;
+    let enrolledDeviceId: string | null = null;
+    let enrolledLabel = label;
+
+    const priorVaultInfo =
+      DeviceVault.isAvailable() && window.isSecureContext
+        ? await DeviceVault.getEnrolledInfo().catch(() => null)
+        : null;
+    const replaceDeviceId = activeDeviceId ?? priorVaultInfo?.deviceId ?? getLastKnownDeviceId();
+
+    try {
+      // 1. Try treating input directly as a single-use pairing grant (bootstrap or issued eg_...)
+      const enrollRes = await fetch("/api/v1/devices/enroll", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          grant: raw,
+          label,
+          ...(replaceDeviceId ? { replace_device_id: replaceDeviceId } : {}),
+        }),
       });
-      if (!verifyRes.ok) {
-        gateErr.textContent =
-          verifyRes.status === 401
-            ? "Token rejected. Check the startup token or generate a fresh pairing link from a paired device."
-            : `Gateway error (HTTP ${verifyRes.status}). Make sure oxidited is running on the same port as this UI / Vite proxy.`;
+      if (enrollRes.status >= 500) {
+        gateErr.textContent = `Gateway error (HTTP ${enrollRes.status}). Make sure oxidited is running on the same port as this UI / Vite proxy.`;
         gateErr.hidden = false;
         return;
       }
+      if (enrollRes.ok) {
+        const enrolled = (await enrollRes.json()) as { device_id: string; token: string; label: string };
+        enrolledToken = enrolled.token;
+        enrolledDeviceId = enrolled.device_id;
+        enrolledLabel = enrolled.label || label;
+      } else {
+        // 2. Otherwise verify raw as an existing bearer / od1 device / gateway token
+        const verifyRes = await fetch("/api/v1/sessions", {
+          headers: { Authorization: `Bearer ${raw}` },
+        });
+        if (!verifyRes.ok) {
+          gateErr.textContent =
+            verifyRes.status === 401
+              ? "Token rejected. Check the startup token or generate a fresh pairing link from a paired device."
+              : `Gateway error (HTTP ${verifyRes.status}). Make sure oxidited is running on the same port as this UI / Vite proxy.`;
+          gateErr.hidden = false;
+          return;
+        }
 
-      enrolledToken = raw;
-      enrolledDeviceId = raw.startsWith("od1.") ? raw.split(".")[1] ?? null : null;
-      if (!raw.startsWith("od1.")) {
-        // Automatically convert a bootstrap/gateway token into a unique persistent od1. token for this device
-        try {
-          const grantRes = await fetch("/api/devices/grant", {
-            method: "POST",
-            headers: { Authorization: `Bearer ${raw}`, "Content-Type": "application/json" },
-            body: JSON.stringify({ ttl_secs: 300 }),
-          });
-          if (grantRes.ok) {
-            const { grant } = (await grantRes.json()) as { grant: string };
-            const devRes = await fetch("/api/v1/devices/enroll", {
+        enrolledToken = raw;
+        enrolledDeviceId = raw.startsWith("od1.") ? raw.split(".")[1] ?? null : null;
+        if (!raw.startsWith("od1.")) {
+          // Automatically convert a bootstrap/gateway token into a unique persistent od1. token for this device
+          try {
+            const grantRes = await fetch("/api/v1/devices/grant", {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                grant,
-                label,
-                ...(replaceDeviceId ? { replace_device_id: replaceDeviceId } : {}),
-              }),
+              headers: { Authorization: `Bearer ${raw}`, "Content-Type": "application/json" },
+              body: JSON.stringify({ ttl_secs: 600 }),
             });
-            if (devRes.ok) {
-              const enrolled = (await devRes.json()) as { device_id: string; token: string; label?: string };
-              enrolledToken = enrolled.token;
-              enrolledDeviceId = enrolled.device_id;
-              if (enrolled.label) enrolledLabel = enrolled.label;
+            if (grantRes.ok) {
+              const { grant } = (await grantRes.json()) as { grant: string };
+              const devRes = await fetch("/api/v1/devices/enroll", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  grant,
+                  label,
+                  ...(replaceDeviceId ? { replace_device_id: replaceDeviceId } : {}),
+                }),
+              });
+              if (devRes.ok) {
+                const enrolled = (await devRes.json()) as { device_id: string; token: string; label?: string };
+                enrolledToken = enrolled.token;
+                enrolledDeviceId = enrolled.device_id;
+                if (enrolled.label) enrolledLabel = enrolled.label;
+              }
             }
+          } catch {
+            // Fallback: keep raw verified token in memory
           }
-        } catch {
-          // Fallback: keep raw verified token in memory
         }
       }
+    } catch {
+      gateErr.textContent = "Cannot reach the gateway server. Is oxidited running?";
+      gateErr.hidden = false;
+      return;
     }
-  } catch {
-    gateErr.textContent = "Cannot reach the gateway server. Is oxidited running?";
-    gateErr.hidden = false;
-    return;
-  }
 
-  if (!enrolledToken) return;
+    if (!enrolledToken) return;
 
-  rememberDeviceLabel(enrolledLabel);
-  if (!ephemeral && pin) {
-    const vaultErrMsg = await tryStoreInVault(enrolledDeviceId, enrolledToken, enrolledLabel, pin);
-    if (vaultErrMsg) {
-      $("#msg").textContent = `Paired in memory, but local vault could not save: ${vaultErrMsg}`;
+    rememberDeviceLabel(enrolledLabel);
+    if (!ephemeral && pin) {
+      const vaultErrMsg = await tryStoreInVault(enrolledDeviceId, enrolledToken, enrolledLabel, pin);
+      if (vaultErrMsg) {
+        $("#msg").textContent = `Paired in memory, but local vault could not save: ${vaultErrMsg}`;
+      }
+    }
+
+    $<HTMLInputElement>("#tok").value = "";
+    tokPinInput.value = "";
+    gate.close();
+    applyAuthenticatedToken(enrolledToken, enrolledDeviceId);
+  } finally {
+    gateSubmitting = false;
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = prevBtnText;
     }
   }
-
-  $<HTMLInputElement>("#tok").value = "";
-  tokPinInput.value = "";
-  gate.close();
-  applyAuthenticatedToken(enrolledToken, enrolledDeviceId);
 };
 
 gate.oncancel = () => {
+  $<HTMLInputElement>("#tok").value = "";
+  tokPinInput.value = "";
   authPrompted = false;
   renderOfflineFallback("Gateway locked. Click Unlock / Pair when ready.", false);
 };
@@ -2564,7 +2585,7 @@ vaultForm.onsubmit = async (e) => {
 
     // Verify unlocked od1. token with gateway so revoked devices don't trap the user in a PIN loop
     try {
-      const verifyRes = await fetch("/api/sessions", {
+      const verifyRes = await fetch("/api/v1/sessions", {
         headers: { Authorization: `Bearer ${unlocked}` },
       });
       if (verifyRes.status === 401 || verifyRes.status === 403) {
