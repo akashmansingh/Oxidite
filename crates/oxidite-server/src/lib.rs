@@ -17,6 +17,7 @@ pub mod lease_keeper;
 pub mod metrics;
 pub mod origin_guard;
 pub mod project_scan;
+pub mod qr;
 pub mod routing;
 pub mod runner;
 pub mod security;
@@ -1102,26 +1103,21 @@ async fn api_project_scan(
 
 async fn runtime_shells_handler(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<oxidite_proto::ShellCapability>>, StatusCode> {
-    let auth_header = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok());
-
-    let token = match auth_header.and_then(|h| h.strip_prefix("Bearer ")) {
-        Some(t) => t.trim(),
-        None => return Err(StatusCode::UNAUTHORIZED),
-    };
-
-    let _user_id = if let Ok(principal) = state.devices.authenticate(token).await {
-        principal.user_id
-    } else if let Some(uid) = state.auth.validate_token(token) {
-        uid
-    } else if security::is_master_token(token, &state.token) {
-        "admin".to_string()
-    } else {
-        return Err(StatusCode::UNAUTHORIZED);
-    };
+) -> Result<Json<Vec<oxidite_proto::ShellCapability>>, api_error::ApiError> {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "runtime_shells");
+    if !state.rate_limiter.check_limit(
+        &rl_key,
+        state.security.rate_limit_per_minute,
+        Duration::from_secs(60),
+    ) {
+        return Err(api_error::ApiError::rate_limited(
+            "Rate limit exceeded on runtime shells endpoint",
+        ));
+    }
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    authz::authorize(&principal, authz::Action::AccessWorkspace)?;
 
     let allow_local = state.security.is_local_pty_allowed();
     let pwsh_available = allow_local && oxidite_pty::is_powershell_available();
@@ -1577,7 +1573,10 @@ async fn ws_handler(
         .into_response();
     };
 
-    ws.on_upgrade(move |socket| handle_ws(socket, state, handshake_permit))
+    let max_ws_bytes = state.security.max_message_size.max(64 * 1024);
+    ws.max_message_size(max_ws_bytes)
+        .max_frame_size(max_ws_bytes)
+        .on_upgrade(move |socket| handle_ws(socket, state, handshake_permit))
 }
 
 /// Tells the client its bridge to the owning node died. The short pause lets the forwarder flush the
@@ -1614,6 +1613,16 @@ async fn handle_ws(
             return;
         }
         Ok(Some(Ok(Message::Binary(bin)))) => {
+            if bin.len() > state.security.max_message_size {
+                let err = pack_server_msg(&ServerMsg::Error {
+                    code: ErrorCode::InvalidMessage,
+                    message: "Hello frame exceeds maximum allowed size".into(),
+                })
+                .unwrap_or_default();
+                let _ = socket.send(Message::Binary(err.into())).await;
+                let _ = socket.close().await;
+                return;
+            }
             match unpack_client_msg(&bin) {
                 Ok(ClientMsg::Hello {
                     protocol_version,
@@ -1948,6 +1957,49 @@ async fn handle_ws(
                 .send(ServerMsg::Error {
                     code: ErrorCode::Unauthorized,
                     message: "Cluster connections cannot create sessions or answer prompts".into(),
+                })
+                .await;
+            continue;
+        }
+
+        // Enforce read-only Viewer share-link immutability BEFORE remote bridging or local dispatch
+        // so a viewer share token can never escalate via TakeoverWriter, send Input, Resize, or Kill.
+        if matches!(shared_access, Some((_, AttachMode::Viewer)))
+            && matches!(
+                client_msg,
+                ClientMsg::TakeoverWriter
+                    | ClientMsg::Input(_)
+                    | ClientMsg::Resize(_)
+                    | ClientMsg::Kill
+                    | ClientMsg::Create { .. }
+                    | ClientMsg::HostKeyDecision { .. }
+                    | ClientMsg::AuthResponse { .. }
+            )
+        {
+            let _ = server_tx
+                .send(ServerMsg::Error {
+                    code: ErrorCode::Unauthorized,
+                    message:
+                        "Read-only share link cannot modify or take write control of this session"
+                            .into(),
+                })
+                .await;
+            continue;
+        }
+
+        // Any share token (viewer or writer) is scoped to one session and cannot create sessions or answer SSH prompts.
+        if shared_access.is_some()
+            && matches!(
+                client_msg,
+                ClientMsg::HostKeyDecision { .. }
+                    | ClientMsg::AuthResponse { .. }
+                    | ClientMsg::Kill
+            )
+        {
+            let _ = server_tx
+                .send(ServerMsg::Error {
+                    code: ErrorCode::Unauthorized,
+                    message: "Share tokens cannot terminate sessions or answer host prompts".into(),
                 })
                 .await;
             continue;
@@ -2388,7 +2440,21 @@ async fn handle_ws(
                 }
 
                 if let Some(handle) = state.manager.get(session) {
-                    remote = None;
+                    if let Some(prev_link) = remote.take() {
+                        prev_link.close().await;
+                    }
+                    if current_session != Some(session)
+                        && let Some(prev_tx) = current_tx.take()
+                    {
+                        let _ = prev_tx
+                            .send(ActorCmd::Detach {
+                                client_id: Some(client_id),
+                            })
+                            .await;
+                    }
+                    if let Some(prev_fwd) = session_forward_task.take() {
+                        prev_fwd.abort();
+                    }
                     current_session = Some(session);
                     current_tx = Some(handle.tx.clone());
 

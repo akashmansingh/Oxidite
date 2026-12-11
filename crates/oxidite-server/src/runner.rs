@@ -193,6 +193,50 @@ pub fn resolved_token_file_path() -> PathBuf {
     default_token_file_path()
 }
 
+/// Detects the active private Tailscale Serve HTTPS URL (`https://<machine>.ts.net`),
+/// checking `OXIDITE_ALLOWED_ORIGINS` first and falling back to `tailscale serve status --json`.
+pub fn detect_tailscale_remote_url() -> Option<String> {
+    if let Ok(raw) = std::env::var("OXIDITE_ALLOWED_ORIGINS") {
+        for part in raw.split(',') {
+            let candidate = part.trim().trim_end_matches('/');
+            if candidate.starts_with("https://") && candidate.ends_with(".ts.net") {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+
+    let mut cmd = std::process::Command::new("tailscale");
+    cmd.args(["serve", "status", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .env_remove("OXIDITE_TOKEN")
+        .env_remove("OXIDITE_CLUSTER_TOKEN");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let web = val.get("Web")?.as_object()?;
+    for (host_port, _) in web {
+        let host = host_port
+            .split(':')
+            .next()
+            .unwrap_or(host_port)
+            .trim_end_matches('.');
+        if host.ends_with(".ts.net") {
+            return Some(format!("https://{host}"));
+        }
+    }
+    None
+}
+
 /// Loads the persisted gateway master token from `path`, or atomically generates and persists
 /// a new 256-bit CSPRNG token (`oxg_<64 hex>`) with owner-only permissions.
 /// Returns `(token, newly_created)`.
@@ -561,6 +605,10 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
             let _ = merged_tx.send(());
         });
 
+        if let Some(ts_url) = detect_tailscale_remote_url() {
+            println!("Remote URL (Private Tailscale HTTPS): {ts_url}");
+            println!("Run `oxidited pair` to display a 5-minute phone pairing QR code.");
+        }
         if let Some(cfg) = tls_config {
             tracing::info!("Oxidite session gateway listening on https://{bound_addr}");
             if let Err(err) = serve_tls(listener, cfg, app, merged_rx).await {
@@ -671,19 +719,36 @@ async fn serve_tls(
     use hyper_util::rt::TokioIo;
     use tower::ServiceExt;
 
+    const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 128;
+
     let acceptor = tokio_rustls::TlsAcceptor::from(tls_config);
+    let handshake_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES));
 
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => break,
             accept_res = listener.accept() => {
                 let (tcp_stream, peer_addr) = accept_res?;
+                let Ok(permit) = Arc::clone(&handshake_slots).try_acquire_owned() else {
+                    tracing::warn!(%peer_addr, "dropping TLS connection: too many concurrent handshakes");
+                    drop(tcp_stream);
+                    continue;
+                };
+                let _ = tcp_stream.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let app = app.clone();
                 tokio::spawn(async move {
-                    let Ok(tls_stream) = acceptor.accept(tcp_stream).await else {
-                        return;
+                    let tls_stream = match tokio::time::timeout(
+                        TLS_HANDSHAKE_TIMEOUT,
+                        acceptor.accept(tcp_stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(_)) | Err(_) => return,
                     };
+                    drop(permit);
                     let io = TokioIo::new(tls_stream);
                     let service = service_fn(move |req: hyper::Request<Incoming>| {
                         let svc = app.clone();

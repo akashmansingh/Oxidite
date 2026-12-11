@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Output, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -244,10 +244,29 @@ fn validate_relative_repo_path(raw: &str) -> Result<PathBuf, StatusCode> {
     Ok(clean)
 }
 
+const LOCAL_GIT_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+
 pub(crate) async fn run_git_output(cwd: PathBuf, args: Vec<String>) -> Result<Output, StatusCode> {
-    tokio::task::spawn_blocking(move || Command::new("git").current_dir(&cwd).args(&args).output())
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(&cwd)
+        .args(&args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("GIT_ASKPASS", "")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    tokio::time::timeout(LOCAL_GIT_CMD_TIMEOUT, cmd.output())
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
@@ -620,6 +639,8 @@ pub async fn git_stage_handler(
         args.extend(clean_paths);
     }
 
+    let lock = repo_op_locks().lock_for(&repo_root);
+    let _guard = lock.try_lock().map_err(|_| StatusCode::CONFLICT)?;
     let output = run_git_output(repo_root, args).await?;
     if output.status.success() {
         Ok(StatusCode::OK)
@@ -646,6 +667,9 @@ pub async fn git_commit_handler(
     if msg.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
+
+    let lock = repo_op_locks().lock_for(&repo_root);
+    let _guard = lock.try_lock().map_err(|_| StatusCode::CONFLICT)?;
 
     let mode = payload.mode.as_deref().map(str::trim).unwrap_or("staged");
     let args = match mode {
@@ -733,6 +757,8 @@ pub async fn git_checkout_handler(
         return Err(StatusCode::BAD_REQUEST);
     }
 
+    let lock = repo_op_locks().lock_for(&repo_root);
+    let _guard = lock.try_lock().map_err(|_| StatusCode::CONFLICT)?;
     let output = run_git_output(repo_root, vec!["checkout".into(), branch, "--".into()]).await?;
     if output.status.success() {
         Ok(StatusCode::OK)

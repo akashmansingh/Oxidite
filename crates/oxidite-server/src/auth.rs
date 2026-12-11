@@ -122,17 +122,30 @@ impl UserStore {
     }
 
     fn issue_token(&self, user_id: String, ttl: Duration) -> SessionToken {
+        const MAX_ACTIVE_TOKENS: usize = 4096;
+        let safe_ttl = Duration::from_secs(ttl.as_secs().clamp(1, 86_400));
+        let now = Instant::now();
+        let expires_at = now
+            .checked_add(safe_ttl)
+            .unwrap_or_else(|| now + Duration::from_secs(3600));
         let token_str = format!("tok_{}", Uuid::new_v4());
         let session_token = SessionToken {
             token: token_str.clone(),
             user_id,
-            expires_at: Instant::now() + ttl,
+            expires_at,
         };
 
-        self.tokens
-            .write()
-            .unwrap()
-            .insert(token_str, session_token.clone());
+        let mut tokens = self.tokens.write().unwrap();
+        tokens.retain(|_, t| t.expires_at > now);
+        if tokens.len() >= MAX_ACTIVE_TOKENS
+            && let Some(oldest_key) = tokens
+                .iter()
+                .min_by_key(|(_, t)| t.expires_at)
+                .map(|(k, _)| k.clone())
+        {
+            tokens.remove(&oldest_key);
+        }
+        tokens.insert(token_str, session_token.clone());
         session_token
     }
 

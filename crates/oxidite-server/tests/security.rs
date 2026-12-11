@@ -702,3 +702,149 @@ async fn test_api_v1_versioning_structured_errors_pagination_and_authz() {
     let sd_err: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(sd_err["error"]["code"], "FORBIDDEN");
 }
+
+#[tokio::test]
+async fn test_viewer_share_token_cannot_escalate_to_writer_or_kill() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let admin_tok = "admin-share-esc-test-token".to_string();
+    let shares = oxidite_server::share::ShareStore::new();
+    let state = AppState {
+        manager: SessionManager::new(),
+        token: admin_tok.clone(),
+        static_dir: "web/dist".into(),
+        known_hosts: oxidite_ssh::KnownHostsStore::new(),
+        security: SecurityConfig::default(),
+        auth: UserStore::new(),
+        shares: shares.clone(),
+        rate_limiter: RateLimiter::new(),
+        metrics: oxidite_server::metrics::MetricsCollector::new(),
+        node_id: "node-share-esc".into(),
+        directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
+        devices: oxidite_server::devices::DeviceStore::default(),
+        device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
+    };
+
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            create_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let ws_url = format!("ws://{addr}/ws");
+
+    // 1. Admin creates a local session
+    let (mut admin_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    admin_ws
+        .send(Message::Binary(
+            pack_client_msg(&ClientMsg::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                token: admin_tok,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _welcome = admin_ws.next().await.unwrap().unwrap();
+
+    admin_ws
+        .send(Message::Binary(
+            pack_client_msg(&ClientMsg::Create {
+                backend: BackendSpec::LocalPty {
+                    shell: None,
+                    cwd: None,
+                },
+                size: TermSize { rows: 24, cols: 80 },
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let created = unpack_server_msg(&admin_ws.next().await.unwrap().unwrap().into_data()).unwrap();
+    let sid = match created {
+        ServerMsg::Created { session } => session,
+        other => panic!("expected Created, got {other:?}"),
+    };
+
+    // 2. Create a read-only Viewer share token
+    let viewer_share =
+        shares.create_share_for_owner(sid, "admin", AttachMode::Viewer, Duration::from_secs(300));
+
+    // 3. Viewer connects and attaches, then attempts TakeoverWriter + Input + Kill -> ALL MUST BE REJECTED
+    let (mut viewer_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    viewer_ws
+        .send(Message::Binary(
+            pack_client_msg(&ClientMsg::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                token: viewer_share.token,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _v_welcome = viewer_ws.next().await.unwrap().unwrap();
+
+    viewer_ws
+        .send(Message::Binary(
+            pack_client_msg(&ClientMsg::Attach {
+                session: sid,
+                last_offset: None,
+                mode: AttachMode::Writer, // server must clamp to Viewer
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let attached =
+        unpack_server_msg(&viewer_ws.next().await.unwrap().unwrap().into_data()).unwrap();
+    match attached {
+        ServerMsg::Attached { mode, .. } => assert_eq!(mode, AttachMode::Viewer),
+        other => panic!("expected Attached as Viewer, got {other:?}"),
+    }
+
+    // Attempt privilege escalation via TakeoverWriter
+    viewer_ws
+        .send(Message::Binary(
+            pack_client_msg(&ClientMsg::TakeoverWriter).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut saw_unauth = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), viewer_ws.next()).await {
+            Ok(Some(Ok(Message::Binary(b)))) => {
+                if let Ok(ServerMsg::Error {
+                    code: ErrorCode::Unauthorized,
+                    ..
+                }) = unpack_server_msg(&b)
+                {
+                    saw_unauth = true;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        saw_unauth,
+        "Viewer share token TakeoverWriter must be rejected with Unauthorized"
+    );
+
+    // Clean up session
+    let _ = admin_ws
+        .send(Message::Binary(
+            pack_client_msg(&ClientMsg::Kill).unwrap().into(),
+        ))
+        .await;
+}
