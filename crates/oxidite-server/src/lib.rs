@@ -92,8 +92,12 @@ fn is_ws_origin_allowed(
     .and_then(|raw| raw.split(',').next())
     .map(str::trim);
 
-    // Block arbitrary *.ts.net Origins unless explicitly listed in OXIDITE_ALLOWED_ORIGINS.
-    if origin_str.to_ascii_lowercase().contains(".ts.net") {
+    // Block arbitrary *.ts.net Origins unless explicitly listed in OXIDITE_ALLOWED_ORIGINS,
+    // and never trust tauri.localhost over a reverse proxy (e.g. Tailscale Serve).
+    let lower = origin_str.to_ascii_lowercase();
+    if lower.contains(".ts.net")
+        || (security::is_proxied_request(headers) && lower.contains("tauri.localhost"))
+    {
         return false;
     }
     state
@@ -202,7 +206,11 @@ pub fn create_app(state: AppState) -> Router {
             if policy.is_origin_str_allowed(origin_str) {
                 return true;
             }
-            if origin_str.to_ascii_lowercase().contains(".ts.net") {
+            let lower = origin_str.to_ascii_lowercase();
+            if lower.contains(".ts.net")
+                || (security::is_proxied_request(&request_parts.headers)
+                    && lower.contains("tauri.localhost"))
+            {
                 return false;
             }
             let is_loopback_peer = request_parts
@@ -1030,6 +1038,9 @@ async fn fs_list_handler(
 
     let target = match q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
+            if security::has_ntfs_ads(raw) {
+                return Err(StatusCode::FORBIDDEN);
+            }
             let raw_owned = raw.to_string();
             let sec = state.security.clone();
             tokio::task::spawn_blocking(move || {
@@ -1086,6 +1097,15 @@ async fn fs_read_handler(
 ) -> Result<Json<FsReadResponse>, StatusCode> {
     const MAX_PREVIEW_BYTES: usize = 256 * 1024;
     let user_id = git_api::check_auth(&state, peer.map(|c| c.0), &headers).await?;
+    let raw = q
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if security::has_ntfs_ads(raw) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let cwd = match git_api::resolve_session_cwd(&state, &user_id, q.session.as_deref()).await? {
         Some(dir) => dir,
         None => {
@@ -1096,13 +1116,6 @@ async fn fs_read_handler(
                 .ok_or(StatusCode::BAD_REQUEST)?
         }
     };
-
-    let raw = q
-        .path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or(StatusCode::BAD_REQUEST)?;
     let raw_owned = raw.to_string();
     let sec = state.security.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<FsReadResponse, StatusCode> {
@@ -1670,7 +1683,7 @@ async fn handle_ws(
     let ws_start = std::time::Instant::now();
     // Handshake: Expect ClientMsg::Hello within WS_HELLO_TIMEOUT (prevents pre-auth Slowloris)
     let first_frame = tokio::time::timeout(WS_HELLO_TIMEOUT, socket.recv()).await;
-    let (user_id, shared_access, device_id, is_cluster) = match first_frame {
+    let (user_id, shared_access, active_share_token, device_id, is_cluster) = match first_frame {
         Err(_) => {
             let err = pack_server_msg(&ServerMsg::Error {
                 code: ErrorCode::Unauthorized,
@@ -1717,16 +1730,22 @@ async fn handle_ws(
                         .is_some_and(|c| c.is_cluster_token(&token))
                     {
                         // A peer gateway routing a client's session-scoped traffic to this node.
-                        ("cluster".to_string(), None, None, true)
+                        ("cluster".to_string(), None, None, None, true)
                     } else if let Ok(principal) = state.devices.authenticate(&token).await {
                         let dev_id_str = principal.device_id.to_string();
                         AuditLogger::record(AuditEvent::DeviceAuthenticated {
                             device_id: &dev_id_str,
                             user: &principal.user_id,
                         });
-                        (principal.user_id, None, Some(principal.device_id), false)
+                        (
+                            principal.user_id,
+                            None,
+                            None,
+                            Some(principal.device_id),
+                            false,
+                        )
                     } else if security::is_master_token(&token, &state.token) {
-                        ("admin".to_string(), None, None, false)
+                        ("admin".to_string(), None, None, None, false)
                     } else if token.starts_with("share_") {
                         if let Some((sid, mode)) = state.shares.validate_share(&token) {
                             (
@@ -1735,6 +1754,7 @@ async fn handle_ws(
                                     token.chars().skip(6).take(8).collect::<String>()
                                 ),
                                 Some((sid, mode)),
+                                Some(token.clone()),
                                 None,
                                 false,
                             )
@@ -1749,7 +1769,7 @@ async fn handle_ws(
                             return;
                         }
                     } else if let Some(uid) = state.auth.validate_token(&token) {
-                        (uid, None, None, false)
+                        (uid, None, None, None, false)
                     } else {
                         let err = pack_server_msg(&ServerMsg::Error {
                             code: ErrorCode::Unauthorized,
@@ -1869,6 +1889,18 @@ async fn handle_ws(
                 continue;
             }
             _ = revalidate_interval.tick() => {
+                if let Some(ref share_tok) = active_share_token
+                    && state.shares.validate_share(share_tok).is_none()
+                {
+                    let _ = server_tx
+                        .send(ServerMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "Share link expired or revoked".into(),
+                        })
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    break;
+                }
                 if let Some(dev_id) = device_id {
                     if state.device_connections.requires_revalidation(client_id, Duration::from_secs(30)) {
                         match state.devices.is_revoked(dev_id).await {
@@ -2319,24 +2351,41 @@ async fn handle_ws(
                         host,
                         port,
                         user,
-                        auth,
+                        mut auth,
                         multiplexer,
                     } => {
-                        if let oxidite_proto::AuthSpec::PublicKey { ref key_path, .. } = auth {
+                        if let oxidite_proto::AuthSpec::PublicKey {
+                            ref mut key_path, ..
+                        } = auth
+                        {
                             let sec_ssh = state.security.clone();
                             let kp = key_path.clone();
-                            let check = tokio::task::spawn_blocking(move || {
+                            match tokio::task::spawn_blocking(move || {
                                 sec_ssh.validate_ssh_key_path(&kp)
                             })
-                            .await;
-                            if let Ok(Err(msg)) = check {
-                                let _ = server_tx
-                                    .send(ServerMsg::Error {
-                                        code: ErrorCode::Unauthorized,
-                                        message: msg.to_string(),
-                                    })
-                                    .await;
-                                continue;
+                            .await
+                            {
+                                Ok(Ok(canon_key)) => {
+                                    *key_path = canon_key.to_string_lossy().into_owned();
+                                }
+                                Ok(Err(msg)) => {
+                                    let _ = server_tx
+                                        .send(ServerMsg::Error {
+                                            code: ErrorCode::Unauthorized,
+                                            message: msg.to_string(),
+                                        })
+                                        .await;
+                                    continue;
+                                }
+                                Err(_) => {
+                                    let _ = server_tx
+                                        .send(ServerMsg::Error {
+                                            code: ErrorCode::BackendError,
+                                            message: "SSH key validation failed".into(),
+                                        })
+                                        .await;
+                                    continue;
+                                }
                             }
                         }
 

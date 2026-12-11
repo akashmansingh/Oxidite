@@ -187,10 +187,15 @@ impl SecurityConfig {
         })
     }
 
-    /// Validates whether a server-side SSH private key path may be read for SSH auth.
-    pub fn validate_ssh_key_path(&self, raw_path: &str) -> Result<(), &'static str> {
+    /// Validates whether a server-side SSH private key path may be read for SSH auth,
+    /// returning its canonicalized path for `russh` (fixing `~` expansion) while confining keys
+    /// strictly to `OXIDITE_SSH_KEY_DIR` (or `~/.ssh` on loopback defaults).
+    pub fn validate_ssh_key_path(
+        &self,
+        raw_path: &str,
+    ) -> Result<std::path::PathBuf, &'static str> {
         let trimmed = raw_path.trim();
-        if trimmed.is_empty() || trimmed.contains('\0') {
+        if trimmed.is_empty() || trimmed.contains('\0') || has_ntfs_ads(trimmed) {
             return Err("SSH private key path is required");
         }
         if self.is_non_loopback() && self.ssh_key_dir.is_none() {
@@ -204,14 +209,18 @@ impl SecurityConfig {
         if !canon_key.is_file() {
             return Err("SSH key path is not permitted or unavailable");
         }
-        if let Some(ref allowed_dir) = self.ssh_key_dir {
-            let canon_dir = std::fs::canonicalize(allowed_dir)
-                .map_err(|_| "SSH key path is not permitted or unavailable")?;
-            if !canon_key.starts_with(&canon_dir) {
-                return Err("SSH key path is not permitted or unavailable");
-            }
+        let allowed_dir = match self.ssh_key_dir {
+            Some(ref explicit) => explicit.clone(),
+            None => user_home_dir()
+                .map(|h| h.join(".ssh"))
+                .ok_or("SSH key path is not permitted or unavailable")?,
+        };
+        let canon_dir = std::fs::canonicalize(&allowed_dir)
+            .map_err(|_| "SSH key path is not permitted or unavailable")?;
+        if !canon_key.starts_with(&canon_dir) {
+            return Err("SSH key path is not permitted or unavailable");
         }
-        Ok(())
+        Ok(strip_win_verbatim_prefix(canon_key))
     }
 }
 
@@ -306,7 +315,56 @@ fn is_sensitive_system_path(path: &std::path::Path) -> bool {
             return true;
         }
     }
+
+    // Never expose Oxidite's own secret store or user credential directories via workspace APIs.
+    if let Some(home) = user_home_dir().and_then(|h| canonical_clean_path(&h)) {
+        let home_norm = normalize_path_str(&home);
+        for secret_dir in [".oxidite", ".ssh", ".gnupg", ".aws"] {
+            let blocked_dir = format!("{home_norm}/{secret_dir}");
+            if norm == blocked_dir || norm.starts_with(&format!("{blocked_dir}/")) {
+                return true;
+            }
+        }
+    }
+
+    for env_key in [
+        "OXIDITE_TOKEN_FILE",
+        "OXIDITE_DB_PATH",
+        "OXIDITE_SETTINGS_PATH",
+        "OXIDITE_KNOWN_HOSTS",
+    ] {
+        if let Ok(raw) = std::env::var(env_key)
+            && !raw.trim().is_empty()
+        {
+            let target = canonical_clean_path(std::path::Path::new(raw.trim()))
+                .unwrap_or_else(|| std::path::PathBuf::from(raw.trim()));
+            let target_norm = normalize_path_str(&target);
+            if norm == target_norm
+                || norm.starts_with(&format!("{target_norm}-"))
+                || norm.starts_with(&format!("{target_norm}/"))
+            {
+                return true;
+            }
+        }
+    }
+
     false
+}
+
+/// Detects Windows NTFS Alternate Data Stream (ADS) suffixes such as `file::$DATA` or `file:stream`.
+#[must_use]
+pub fn has_ntfs_ads(raw: &str) -> bool {
+    if raw.contains("::") {
+        return true;
+    }
+    // Allow a single leading Windows drive letter colon (e.g. `C:\...`), reject any later `:`.
+    let bytes = raw.as_bytes();
+    let skip = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        2
+    } else {
+        0
+    };
+    raw[skip..].contains(':')
 }
 
 /// Constant-time byte comparison for sensitive bearer secrets.

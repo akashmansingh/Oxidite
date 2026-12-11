@@ -165,14 +165,18 @@ async fn serve_from_disk(base: &Path, requested: &str, is_head: bool) -> Respons
     } else {
         Body::from(bytes)
     };
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime_for_path(&target.0))
         .header(header::CACHE_CONTROL, "no-cache")
         .header(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
-        )
+        );
+    if target.0 == "sw.js" {
+        builder = builder.header("service-worker-allowed", "/");
+    }
+    builder
         .body(body)
         .unwrap_or_else(|_| status_response(StatusCode::INTERNAL_SERVER_ERROR))
 }
@@ -182,9 +186,9 @@ fn sanitize_relative_path(raw: &str) -> Option<PathBuf> {
     for comp in Path::new(raw).components() {
         match comp {
             Component::Normal(seg) => {
-                // Never serve hidden dotfiles (e.g. .env, .git/config) except .well-known
+                // Never serve hidden dotfiles (e.g. .env, .git/config) or Windows NTFS ADS (`::$DATA`)
                 let s = seg.to_str()?;
-                if s.starts_with('.') && s != ".well-known" {
+                if (s.starts_with('.') && s != ".well-known") || s.contains(':') {
                     return None;
                 }
                 clean.push(seg);

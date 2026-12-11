@@ -966,3 +966,95 @@ async fn test_tailscale_proxy_boundary_hardening_metrics_shutdown_headers_and_qr
         "direct localhost QR grant should use verified Tailscale HTTPS origin: {gr_json}"
     );
 }
+
+#[tokio::test]
+async fn test_secret_dirs_and_ntfs_ads_blocked_and_ssh_key_canonicalized() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp_dir = std::env::temp_dir().join(format!("oxidite_sec_final_{}", uuid::Uuid::new_v4()));
+    let ssh_dir = tmp_dir.join("ssh_keys");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    let key_file = ssh_dir.join("id_ed25519");
+    let outside_file = tmp_dir.join("gateway.token");
+    std::fs::write(&key_file, "dummy-key").unwrap();
+    std::fs::write(&outside_file, "oxg_dummy_secret").unwrap();
+
+    // 1. validate_ssh_key_path returns canonicalized path inside ssh_key_dir and rejects outside files
+    let mut sec = SecurityConfig::default();
+    sec.ssh_key_dir = Some(ssh_dir.clone());
+    let validated = sec
+        .validate_ssh_key_path(key_file.to_str().unwrap())
+        .expect("key inside ssh_key_dir must be accepted");
+    assert!(validated.ends_with("id_ed25519"));
+    assert!(
+        sec.validate_ssh_key_path(outside_file.to_str().unwrap())
+            .is_err(),
+        "file outside ssh_key_dir must be rejected"
+    );
+
+    // 2. ~/.oxidite and ~/.ssh are ALWAYS blocked from workspace APIs even when workspace_roots is empty
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+        && !home.trim().is_empty()
+    {
+        let home_path = std::path::PathBuf::from(home);
+        assert!(!sec.is_workspace_path_allowed(&home_path.join(".oxidite").join("gateway.token")));
+        assert!(!sec.is_workspace_path_allowed(&home_path.join(".ssh").join("id_ed25519")));
+    }
+
+    // 3. NTFS ADS (`::$DATA`) is rejected on /api/v1/fs/read and proxied tauri.localhost is rejected on CORS
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = "final-audit-secret".to_string();
+    let state = AppState {
+        manager: SessionManager::new(),
+        token: token.clone(),
+        static_dir: "web/dist".into(),
+        known_hosts: oxidite_ssh::KnownHostsStore::new(),
+        security: sec,
+        auth: UserStore::new(),
+        shares: oxidite_server::share::ShareStore::new(),
+        rate_limiter: RateLimiter::new(),
+        metrics: oxidite_server::metrics::MetricsCollector::new(),
+        node_id: "node-final-sec".into(),
+        directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
+        devices: oxidite_server::devices::DeviceStore::default(),
+        device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
+    };
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            create_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let mut s_ads = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req_ads = format!(
+        "GET /api/v1/fs/read?path=README.md::$DATA HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    s_ads.write_all(req_ads.as_bytes()).await.unwrap();
+    let mut raw_ads = String::new();
+    s_ads.read_to_string(&mut raw_ads).await.unwrap();
+    assert!(
+        raw_ads.starts_with("HTTP/1.1 403"),
+        "NTFS ADS path must return 403: {raw_ads}"
+    );
+
+    let mut s_tauri = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req_tauri = format!(
+        "GET /api/v1/sessions HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://tauri.localhost\r\nX-Forwarded-For: 100.64.0.9\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    s_tauri.write_all(req_tauri.as_bytes()).await.unwrap();
+    let mut raw_tauri = String::new();
+    s_tauri.read_to_string(&mut raw_tauri).await.unwrap();
+    assert!(
+        !raw_tauri
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin:"),
+        "proxied tauri.localhost origin must not receive CORS header: {raw_tauri}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
