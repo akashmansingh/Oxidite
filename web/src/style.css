@@ -838,3 +838,64 @@ article.blk:first-of-type { border-top: 0; padding-top: 0; }
   .set-card, .set-card-row { flex-direction: column; align-items: flex-start; }
   .set-select, .set-text { width: 100% !important; }
 }
+
+/* Offline QR pairing card & non-intrusive PWA install banner */
+.qr-card {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  margin: .65rem auto .35rem;
+  padding: .65rem;
+  width: fit-content;
+  background: #ffffff;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+}
+
+.qr-card svg {
+  display: block;
+  border-radius: 4px;
+}
+
+.qr-hint {
+  padding: .2rem 0 .4rem !important;
+  font-size: .78rem;
+  text-align: center;
+}
+
+.pwa-banner {
+  position: fixed;
+  right: 1rem;
+  bottom: 2.8rem;
+  z-index: 35;
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  max-width: min(28rem, calc(100vw - 1.5rem));
+  padding: .6rem .85rem;
+  border-radius: 9px;
+  border: 1px solid var(--acc);
+  background: var(--bg2);
+  color: var(--fg);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .55);
+  font-size: .82rem;
+}
+
+.pwa-banner-text {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.pwa-banner-acts {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  flex: none;
+}
+
+.pwa-btn {
+  padding: .3rem .62rem !important;
+  border-radius: 6px;
+  font-size: .78rem !important;
+}

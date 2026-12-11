@@ -1,13 +1,22 @@
 {
+  "id": "/",
   "name": "Oxidite",
   "short_name": "Oxidite",
-  "description": "Always-on personal terminal accessible anywhere via Tailscale HTTPS",
+  "description": "Browser- and mobile-accessible persistent terminal gateway over private Tailscale HTTPS",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "display_override": [
+    "window-controls-overlay",
+    "standalone"
+  ],
   "orientation": "any",
   "background_color": "#000000",
   "theme_color": "#000000",
+  "categories": [
+    "developer",
+    "utilities"
+  ],
   "icons": [
     {
       "src": "/icons/icon-192.png",
@@ -20,6 +29,30 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Terminal Workspace",
+      "short_name": "Terminal",
+      "url": "/",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    },
+    {
+      "name": "Admin Console",
+      "short_name": "Console",
+      "url": "/console",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192"
+        }
+      ]
     }
   ]
 }

@@ -14,6 +14,8 @@ import {
 import { Connection, type Handlers } from "./connection";
 import { stateName, type BackendSpec, type Msg, type SessionState, type ShellCapability } from "./protocol";
 import { DeviceVault } from "./device-vault";
+import { createQrSvgElement } from "./qr";
+import { initPwa } from "./pwa";
 import { createComposer, type Composer, type CompletionResult } from "./composer";
 import { createCommandBlocks, type CommandBlockView } from "./blocks";
 import { createProjectBanner, type ProjectBannerHandle } from "./project-banner";
@@ -2591,13 +2593,22 @@ $("#pair-new-btn").onclick = async () => {
   const devErr = $("#dev-err");
   devErr.hidden = true;
   try {
-    const res = await api<{ grant: string; expires_in_secs: number; share_url?: string }>("/api/devices/grant", { ttl_secs: 300 });
+    const res = await api<{ grant: string; expires_in_secs: number; share_url?: string }>("/api/v1/devices/grant", { ttl_secs: 300 });
+    const pairUrl = res.share_url || buildPairShareUrl(location.origin, location.pathname, res.grant);
     $("#pair-ttl").textContent = `${Math.max(1, Math.round(res.expires_in_secs / 60))}m`;
-    $<HTMLInputElement>("#pair-link").value = res.share_url || buildPairShareUrl(location.origin, location.pathname, res.grant);
+    $<HTMLInputElement>("#pair-link").value = pairUrl;
     $<HTMLInputElement>("#pair-grant").value = res.grant;
+    const qrBox = $("#pair-qr");
+    try {
+      qrBox.replaceChildren(createQrSvgElement(pairUrl, 184));
+      qrBox.hidden = false;
+    } catch {
+      qrBox.replaceChildren();
+      qrBox.hidden = true;
+    }
     $("#pair-result").hidden = false;
   } catch {
-    devErr.textContent = "Failed to generate pairing link. Verify gateway access.";
+    devErr.textContent = "Failed to generate pairing QR/link. Verify gateway access.";
     devErr.hidden = false;
   }
 };
@@ -2660,6 +2671,38 @@ async function initAuth(): Promise<void> {
 }
 
 installVisualViewportSync();
+const pwaBannerEl = document.getElementById("pwa-banner");
+const pwaBannerText = document.getElementById("pwa-banner-text");
+const pwaInstallBtn = document.getElementById("pwa-install-btn") as HTMLButtonElement | null;
+const pwaDismissBtn = document.getElementById("pwa-dismiss-btn") as HTMLButtonElement | null;
+const pwaCtrl = initPwa({
+  onStateChange: (st) => {
+    if (!pwaBannerEl || !pwaBannerText || !pwaInstallBtn) return;
+    if (st.standalone || st.dismissed) {
+      pwaBannerEl.hidden = true;
+      return;
+    }
+    if (st.canPromptInstall) {
+      pwaBannerText.textContent = "Install Oxidite as an app for full-screen access and instant PIN unlock.";
+      pwaInstallBtn.hidden = false;
+      pwaBannerEl.hidden = false;
+    } else if (st.isIosSafari) {
+      pwaBannerText.textContent = "Tip: Tap Share -> Add to Home Screen for full-screen mobile terminal & protected PIN vault.";
+      pwaInstallBtn.hidden = true;
+      pwaBannerEl.hidden = false;
+    } else {
+      pwaBannerEl.hidden = true;
+    }
+  },
+});
+if (pwaInstallBtn) {
+  pwaInstallBtn.onclick = () => {
+    void pwaCtrl.triggerInstall();
+  };
+}
+if (pwaDismissBtn) {
+  pwaDismissBtn.onclick = () => pwaCtrl.dismiss();
+}
 if (typeof matchMedia === "function") {
   matchMedia("(max-width: 900px)").addEventListener("change", () => renderTabs());
 }

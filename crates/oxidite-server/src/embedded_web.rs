@@ -110,7 +110,7 @@ fn build_embedded_response(
         Body::from(file.data.into_owned())
     };
 
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, cache_control)
@@ -118,7 +118,11 @@ fn build_embedded_response(
         .header(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
-        )
+        );
+    if path == "sw.js" {
+        builder = builder.header("service-worker-allowed", "/");
+    }
+    builder
         .body(body)
         .unwrap_or_else(|_| status_response(StatusCode::INTERNAL_SERVER_ERROR))
 }
@@ -203,7 +207,11 @@ fn looks_like_file_asset(path: &str) -> bool {
 fn cache_control_for(path: &str) -> &'static str {
     if path.starts_with("assets/") {
         "public, max-age=31536000, immutable"
-    } else if path == "index.html" || path == "console.html" || path.ends_with(".webmanifest") {
+    } else if path == "index.html"
+        || path == "console.html"
+        || path == "sw.js"
+        || path.ends_with(".webmanifest")
+    {
         "no-cache"
     } else {
         "public, max-age=3600"

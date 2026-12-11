@@ -121,6 +121,14 @@
     </div>
   </aside>
 
+  <div id="pwa-banner" class="pwa-banner" role="region" aria-label="Install Oxidite app" hidden>
+    <span id="pwa-banner-text" class="pwa-banner-text">Install Oxidite as an app for full-screen mobile terminal access.</span>
+    <div class="pwa-banner-acts">
+      <button id="pwa-install-btn" class="btn pwa-btn" type="button" hidden>Install App</button>
+      <button id="pwa-dismiss-btn" class="btn alt pwa-btn" type="button" aria-label="Dismiss install hint">Dismiss</button>
+    </div>
+  </div>
+
   <footer id="bar">
     <div id="chain" data-a="retry" data-b="ok" role="status" aria-live="polite">
       <span class="node">you</span><i class="link a"></i><span class="node">gateway</span><i class="link b"></i><span class="node" id="node-t">host</span>
@@ -176,9 +184,11 @@
     <p class="note">Each laptop, phone, or browser uses its own unique persistent token. Revoking a device disconnects it everywhere.</p>
     <div id="devices-list" class="dev-list"></div>
     <div class="pair-box">
-      <button id="pair-new-btn" class="btn" type="button">Create pairing link for another device</button>
+      <button id="pair-new-btn" class="btn" type="button">Show Phone Pairing QR &amp; Link</button>
       <div id="pair-result" hidden>
-        <label>Single-use pairing link (expires in <span id="pair-ttl">5m</span>)
+        <div id="pair-qr" class="qr-card" aria-label="Scan with phone camera"></div>
+        <p class="note qr-hint">Scan with your phone camera while connected to your private Tailscale tailnet (expires in <span id="pair-ttl">5m</span>, single-use).</p>
+        <label>Single-use pairing link
           <input id="pair-link" type="text" readonly>
         </label>
         <label>Pairing grant token
