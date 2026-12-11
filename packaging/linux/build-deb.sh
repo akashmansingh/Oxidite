@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds a proper Debian (.deb) package and portable .tar.gz archive for Oxidite on Linux x86_64.
-# Packages both `oxidited` (single-file gateway with embedded web UI) and `oxidite-console` (Tauri v2),
+# Packages both `oxidited` (single-file gateway with embedded web UI) and `oxidite-console` (native Rust GPU),
 # plus desktop entry, hicolor app icons, and a systemd --user service unit.
 #
 # Usage:
@@ -91,12 +91,12 @@ Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: Akash Mansingh <noreply@github.com>
 Homepage: https://github.com/akashmansingh/Oxidite
-Depends: libc6, libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0, libayatana-appindicator3-1 | libappindicator3-1
+Depends: libc6, libxkbcommon0, libgl1 | libegl1
 Recommends: tmux
 Description: Browser- and mobile-accessible terminal gateway and desktop console
  Oxidite runs persistent server-owned local PTY and native SSH terminal sessions
  behind a single-file Rust gateway (oxidited) with a low-RAM Tauri v2 control
- panel (oxidite-console).
+ native Rust GPU control panel (oxidite-console).
 CONTROL
 chmod 0644 "${PKG_ROOT}/DEBIAN/control"
 
