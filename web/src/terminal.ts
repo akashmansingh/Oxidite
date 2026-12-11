@@ -360,6 +360,7 @@ export interface TerminalOpts {
   cursorBlink?: boolean;
   gpuRendering?: boolean;
   wordSeparator?: string;
+  customKeyEventHandler?: (ev: KeyboardEvent) => boolean;
 }
 
 /** Detects mobile or constrained-RAM/CPU devices to keep terminal RAM and GPU usage lean. */
@@ -395,6 +396,9 @@ export function makeTerminal(
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
+  if (opts.customKeyEventHandler) {
+    term.attachCustomKeyEventHandler(opts.customKeyEventHandler);
+  }
   term.open(host);
   // Avoid mobile WebGL context exhaustion & 20-40 MB VRAM glyph atlases per tab on phones/low-end devices.
   const enableWebgl = opts.gpuRendering !== false && !constrained;

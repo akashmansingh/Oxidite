@@ -135,6 +135,7 @@
     </div>
     <span id="msg">No session open</span>
     <button id="reclaim" class="btn alt reclaim-btn" type="button" hidden>Reclaim control</button>
+    <span id="leader-pill" class="leader-pill" hidden>PREFIX (Ctrl+B)</span>
     <span id="off"></span>
   </footer>
 </div>
@@ -187,7 +188,7 @@
       <button id="pair-new-btn" class="btn" type="button">Show Phone Pairing QR &amp; Link</button>
       <div id="pair-result" hidden>
         <div id="pair-qr" class="qr-card" aria-label="Scan with phone camera"></div>
-        <p class="note qr-hint">Scan with your phone camera while connected to your private Tailscale tailnet (expires in <span id="pair-ttl">5m</span>, single-use).</p>
+        <p id="pair-qr-status" class="note qr-hint">Scan with your phone camera while connected to your private Tailscale tailnet (expires in <span id="pair-ttl">10:00</span>, single-use).</p>
         <label>Single-use pairing link
           <input id="pair-link" type="text" readonly>
         </label>

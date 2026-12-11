@@ -16,6 +16,7 @@ import { stateName, type BackendSpec, type Msg, type SessionState, type ShellCap
 import { DeviceVault } from "./device-vault";
 import { createQrSvgElement } from "./qr";
 import { initPwa } from "./pwa";
+import { resolveTerminalShortcut, tryLockPwaShortcuts, type ShortcutAction } from "./shortcuts";
 import { createComposer, type Composer, type CompletionResult } from "./composer";
 import { createCommandBlocks, type CommandBlockView } from "./blocks";
 import { createProjectBanner, type ProjectBannerHandle } from "./project-banner";
@@ -149,6 +150,36 @@ let userSettings: UserSettings = loadLocalSettings();
 let theme: ThemeName = userSettings.theme in THEMES ? userSettings.theme : ((localStorage.getItem("oxidite.theme") as ThemeName | null) ?? "onyx");
 const tabs: Tab[] = [];
 let cur: Tab | null = null;
+/** Active keyboard-focused pane (equals `cur` or `cur.pair` when split). */
+let focusedTab: Tab | null = null;
+let leaderArmed = false;
+let leaderTimer: number | undefined;
+
+function setLeaderArmed(armed: boolean): void {
+  leaderArmed = armed;
+  window.clearTimeout(leaderTimer);
+  leaderTimer = undefined;
+  const pill = document.getElementById("leader-pill");
+  if (pill) pill.hidden = !armed;
+  if (armed) {
+    leaderTimer = window.setTimeout(() => setLeaderArmed(false), 2500);
+  }
+}
+
+function activeFocusTab(): Tab | null {
+  if (focusedTab && (focusedTab === cur || focusedTab === cur?.pair)) return focusedTab;
+  return cur;
+}
+
+function focusTabPane(target: Tab): void {
+  focusedTab = target;
+  if (!matchMedia("(max-width: 900px), (pointer: coarse)").matches) {
+    requestAnimationFrame(() => {
+      if (target.el.dataset.mode === "raw" || target.composer.isRaw()) target.term.focus();
+      else target.composer.focus();
+    });
+  }
+}
 let raf = 0;
 let splitDir: "h" | "v" = "h";
 let splitNext = false;
@@ -317,31 +348,45 @@ function renderTabs(): void {
 }
 
 function select(t: Tab | null): void {
-  if (cur && cur !== t) cur.composer.clearStickyModifiers();
-  cur = t;
+  if (focusedTab && focusedTab !== t) focusedTab.composer.clearStickyModifiers();
+  // Never collapse a split when clicking its secondary pane — keep both panes visible and focus the clicked one.
+  let anchor = t;
+  if (t) {
+    const owner = tabs.find((x) => x.pair === t);
+    if (owner) anchor = owner;
+  }
+  cur = anchor;
+  focusedTab = t ?? anchor;
   $("#app").classList.remove("show-side");
-  for (const x of tabs) x.el.hidden = !(x === t || (t !== null && x === t.pair));
+  // Switching sessions ONLY toggles visibility — it NEVER detaches or closes background session WebSockets.
+  for (const x of tabs) x.el.hidden = !(x === anchor || (anchor !== null && x === anchor.pair));
   $("#panes").classList.toggle("has", tabs.length > 0);
-  $("#panes").classList.toggle("split", !!t?.pair);
+  $("#panes").classList.toggle("split", !!anchor?.pair);
   $("#panes").classList.toggle("v", splitDir === "v");
-  const spLabel = !t?.pair ? "Split terminal" : splitDir === "h" ? "Stack terminals" : "Unsplit";
+  const spLabel = !anchor?.pair
+    ? "Split terminal (Alt+Shift+D)"
+    : splitDir === "h"
+      ? "Stack terminals vertically (Alt+Shift+E)"
+      : "Unsplit panes (Alt+Shift+U)";
   $("#sp").title = spLabel;
   $("#sp").setAttribute("aria-label", spLabel);
-  $("#sp").setAttribute("aria-pressed", String(!!t?.pair));
+  $("#sp").setAttribute("aria-pressed", String(!!anchor?.pair));
   $("#branches").hidden = true;
   $("#branch").setAttribute("aria-expanded", "false");
   $("#dtitle").textContent = "";
   note($("#diff"), "Select a changed file on the right to see its diff.");
-  if (t && !matchMedia("(max-width: 900px), (pointer: coarse)").matches) {
+  const targetFocus = focusedTab;
+  if (targetFocus && !matchMedia("(max-width: 900px), (pointer: coarse)").matches) {
     requestAnimationFrame(() => {
       fitVisible();
-      if (t.composer.isRaw()) t.term.focus();
-      else t.composer.focus();
+      if (targetFocus.el.dataset.mode === "raw" || targetFocus.composer.isRaw()) targetFocus.term.focus();
+      else targetFocus.composer.focus();
     });
-  } else if (t) {
+  } else if (anchor) {
     requestAnimationFrame(() => fitVisible());
   }
-  t?.flushBlocksSync();
+  anchor?.flushBlocksSync();
+  anchor?.pair?.flushBlocksSync();
   renderTabs();
   paint();
   void loadChanges();
@@ -356,10 +401,13 @@ function removeTabUi(t: Tab): void {
   t.composer.destroy();
   t.term.dispose();
   t.el.remove();
-  tabs.splice(tabs.indexOf(t), 1);
+  const survivingPair = t.pair;
+  const idx = tabs.indexOf(t);
+  if (idx >= 0) tabs.splice(idx, 1);
   for (const x of tabs) if (x.pair === t) x.pair = null;
+  if (focusedTab === t) focusedTab = null;
   renderActivity();
-  select(cur === t ? (tabs.at(-1) ?? null) : cur);
+  select(cur === t ? (survivingPair && tabs.includes(survivingPair) ? survivingPair : (tabs.at(-1) ?? null)) : cur);
   void refresh();
 }
 
@@ -464,6 +512,17 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     cursorBlink: userSettings.cursor_blink,
     gpuRendering: userSettings.gpu_rendering,
     wordSeparator: userSettings.word_delimiters,
+    // Intercept Oxidite browser-safe shortcuts before xterm.js consumes them in Raw Mode.
+    customKeyEventHandler: (ev) => {
+      if (ev.type !== "keydown") return true;
+      const action = resolveTerminalShortcut(ev, leaderArmed, Boolean(cur), false);
+      if (!action) return true;
+      if (action.type === "passthrough_leader") {
+        setLeaderArmed(false);
+        return true;
+      }
+      return false;
+    },
   });
   term.onSelectionChange(() => {
     if (!userSettings.auto_copy_selection) return;
@@ -555,6 +614,12 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       if (blockSyncDirty) scheduleBlocksSync();
     },
   } as unknown as Tab;
+  pane.addEventListener("focusin", () => {
+    focusedTab = tab;
+  });
+  pane.addEventListener("pointerdown", () => {
+    focusedTab = tab;
+  });
   const updateLiveCwd = (rawPath: string): void => {
     const cleaned = rawPath
       .trim()
@@ -596,10 +661,16 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
   });
   const h: Handlers = {
     output: (b, done) => {
-      term.write(b, () => {
-        scheduleBlocksSync();
+      if (pane.hidden) {
+        // Hidden tabs stay attached in background without triggering the 25s stalled-writer watchdog.
+        term.write(b, () => scheduleBlocksSync());
         done?.();
-      });
+      } else {
+        term.write(b, () => {
+          scheduleBlocksSync();
+          done?.();
+        });
+      }
       if (!raf)
         raf = requestAnimationFrame(() => {
           raf = 0;
@@ -788,7 +859,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       $("#app").classList.add("nodiff");
       autoHid = true;
     }
-    select(cur);
+    select(tab);
     requestAnimationFrame(() => tab.composer.focus());
   } else select(tab);
 }
@@ -1541,68 +1612,197 @@ const syncRibbon = (): void => {
 new MutationObserver(syncRibbon).observe(appEl, { attributes: true, attributeFilter: ["class"] });
 syncRibbon();
 
-// Global keyboard shortcuts (including Ctrl+Shift+L raw mode, Ctrl+, settings, font size, scroll, tabs).
-document.addEventListener("keydown", (e) => {
-  if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key === ",") {
-    e.preventDefault();
-    openSettings();
+/** Immediately splits the active terminal without popping up the New Session modal. */
+function splitActiveTerminal(direction: "h" | "v"): void {
+  if (!cur) {
+    $("#msg").textContent = "Open a session first, then split it.";
     return;
   }
-  if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === "=" || e.key === "+" || e.key === "-" || e.key === "0")) {
-    e.preventDefault();
-    const nextSize = e.key === "0" ? 14 : Math.min(28, Math.max(10, userSettings.font_size + (e.key === "-" ? -1 : 1)));
-    applySettings({ ...userSettings, font_size: nextSize }, true);
+  if (cur.pair) {
+    splitDir = direction;
+    select(cur.pair);
     return;
   }
-  if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && (e.key === "ArrowLeft" || e.key === "ArrowRight") && tabs.length > 1 && cur) {
-    e.preventDefault();
-    const idx = tabs.indexOf(cur);
-    const next = tabs[(idx + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
-    if (next) select(next);
+  splitDir = direction;
+  const source = activeFocusTab() ?? cur;
+  if (!localShellAvailable && !powershellAvailable) {
+    splitNext = true;
+    if (!shellsProbed && token) void probeShellCapabilities();
+    applyShellAvailabilityUi();
+    $<HTMLDialogElement>("#newdlg").showModal();
     return;
   }
-  if (!cur || !e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey) return;
-  const k = e.key.toLowerCase();
-  if (k === "l") {
-    e.preventDefault();
-    if (cur.el.dataset.mode !== "raw") {
-      cur.el.dataset.mode = "raw";
-      cur.fit.fit();
-      cur.term.focus();
-    } else if (!cur.composer.isRaw()) {
-      cur.el.dataset.mode = "blocks";
-      cur.fit.fit();
-      cur.composer.focus();
+  const cwd = source.cwd ?? null;
+  const usePowershell = source.shellKind === "powershell" && powershellAvailable;
+  const shell = usePowershell ? "SystemPowerShell" : null;
+  const fallbackName = usePowershell ? "powershell" : "shell";
+  const initLbl = cwd ? (cwd.split(/[/\\]/).filter(Boolean).pop() ?? fallbackName) : fallbackName;
+  splitNext = true;
+  openTab({ spec: { LocalPty: { shell, cwd } } }, initLbl, fallbackName);
+}
+
+function unsplitActiveTerminal(): void {
+  if (!cur?.pair) return;
+  const keepFocused = activeFocusTab() ?? cur;
+  splitDir = "h";
+  cur.pair = null;
+  if (autoHid) {
+    $("#app").classList.remove("nodiff");
+    autoHid = false;
+  }
+  // Both sessions remain alive and attached as independent tabs!
+  select(keepFocused);
+}
+
+function executeShortcutAction(action: ShortcutAction): void {
+  const target = activeFocusTab();
+  switch (action.type) {
+    case "arm_leader":
+      setLeaderArmed(true);
+      return;
+    case "cancel_leader":
+    case "passthrough_leader":
+      setLeaderArmed(false);
+      return;
+    case "open_settings":
+      openSettings();
+      return;
+    case "new_session":
+      $("#new").click();
+      return;
+    case "split_right":
+      splitActiveTerminal("h");
+      return;
+    case "split_down":
+      splitActiveTerminal("v");
+      return;
+    case "toggle_split_layout":
+      if (!cur) return;
+      if (!cur.pair) {
+        splitActiveTerminal("h");
+      } else {
+        splitDir = splitDir === "h" ? "v" : "h";
+        select(target ?? cur);
+      }
+      return;
+    case "unsplit":
+      unsplitActiveTerminal();
+      return;
+    case "focus_pane_next":
+      if (cur?.pair) {
+        focusTabPane(target === cur ? cur.pair : cur);
+      } else if (tabs.length > 1 && cur) {
+        const idx = tabs.indexOf(cur);
+        const next = tabs[(idx + 1) % tabs.length];
+        if (next) select(next);
+      }
+      return;
+    case "focus_pane_prev":
+      if (cur?.pair) {
+        focusTabPane(target === cur ? cur.pair : cur);
+      } else if (tabs.length > 1 && cur) {
+        const idx = tabs.indexOf(cur);
+        const prev = tabs[(idx - 1 + tabs.length) % tabs.length];
+        if (prev) select(prev);
+      }
+      return;
+    case "tab_next":
+      if (tabs.length > 1 && cur) {
+        const idx = tabs.indexOf(cur);
+        const next = tabs[(idx + 1) % tabs.length];
+        if (next) select(next);
+      }
+      return;
+    case "tab_prev":
+      if (tabs.length > 1 && cur) {
+        const idx = tabs.indexOf(cur);
+        const prev = tabs[(idx - 1 + tabs.length) % tabs.length];
+        if (prev) select(prev);
+      }
+      return;
+    case "tab_index": {
+      const picked = tabs[action.index];
+      if (picked) select(picked);
+      return;
     }
-  } else if (k === "k") {
-    e.preventDefault();
-    cur.term.clear();
-  } else if (k === "w") {
-    e.preventDefault();
-    requestCloseTab(cur);
-  } else if (k === "d") {
-    e.preventDefault();
-    $("#sp").click();
-  } else if (e.key === "ArrowUp") {
-    e.preventDefault();
-    cur.term.scrollLines(-1);
-  } else if (e.key === "ArrowDown") {
-    e.preventDefault();
-    cur.term.scrollLines(1);
-  } else if (e.key === "PageUp") {
-    e.preventDefault();
-    cur.term.scrollPages(-1);
-  } else if (e.key === "PageDown") {
-    e.preventDefault();
-    cur.term.scrollPages(1);
-  } else if (e.key === "Home") {
-    e.preventDefault();
-    cur.term.scrollToTop();
-  } else if (e.key === "End") {
-    e.preventDefault();
-    cur.term.scrollToBottom();
+    case "close_pane":
+      if (target) requestCloseTab(target);
+      return;
+    case "clear_buffer":
+      if (target) target.term.clear();
+      return;
+    case "toggle_raw":
+      if (!target) return;
+      if (target.el.dataset.mode !== "raw") {
+        target.el.dataset.mode = "raw";
+        target.fit.fit();
+        target.term.focus();
+      } else if (!target.composer.isRaw()) {
+        target.el.dataset.mode = "blocks";
+        target.fit.fit();
+        target.composer.focus();
+      }
+      return;
+    case "toggle_focus_mode":
+      $("#app").classList.toggle("focus");
+      return;
+    case "font_zoom": {
+      const nextSize =
+        action.delta === 0 ? 14 : Math.min(28, Math.max(10, userSettings.font_size + action.delta));
+      applySettings({ ...userSettings, font_size: nextSize }, true);
+      return;
+    }
+    case "scroll_lines":
+      target?.term.scrollLines(action.delta);
+      return;
+    case "scroll_pages":
+      target?.term.scrollPages(action.delta);
+      return;
+    case "scroll_top":
+      target?.term.scrollToTop();
+      return;
+    case "scroll_bottom":
+      target?.term.scrollToBottom();
+      return;
   }
-});
+}
+
+// Capture-phase browser-safe keyboard shortcuts (Alt+Shift+* + Ctrl+B leader; never conflicts with browser/OS).
+window.addEventListener(
+  "keydown",
+  (e) => {
+    const anyDialogOpen = gate.open || vaultDlg.open || devicesDlg.open || settingsDlg.open || $<HTMLDialogElement>("#newdlg").open;
+    if (anyDialogOpen) {
+      if (leaderArmed) setLeaderArmed(false);
+      return;
+    }
+    const active = document.activeElement;
+    const isInTextField =
+      active instanceof HTMLInputElement ||
+      (active instanceof HTMLTextAreaElement && !active.closest(".xterm") && !active.closest(".composer"));
+
+    const action = resolveTerminalShortcut(e, leaderArmed, Boolean(cur), isInTextField);
+    if (!action) return;
+
+    if (action.type === "passthrough_leader") {
+      setLeaderArmed(false);
+      const t = activeFocusTab();
+      if (t && (t.el.dataset.mode === "raw" || t.composer.isRaw())) {
+        e.preventDefault();
+        t.conn.input(new Uint8Array([0x02]));
+      }
+      return;
+    }
+
+    e.preventDefault();
+    e.stopPropagation();
+    if (leaderArmed && action.type !== "arm_leader") {
+      setLeaderArmed(false);
+    }
+    executeShortcutAction(action);
+  },
+  { capture: true },
+);
 
 $("#tab-c").onclick = () => showTab(true);
 $("#tab-h").onclick = () => showTab(false);
@@ -1611,27 +1811,25 @@ $("#dt").onclick = () => {
   autoHid = false;
   $("#app").classList.toggle(small() ? "show-diff" : "nodiff");
 };
-$("#fs").onclick = () => $("#app").classList.toggle("focus");
+$("#fs").onclick = () => {
+  $("#app").classList.toggle("focus");
+  if ($("#app").classList.contains("focus")) void tryLockPwaShortcuts();
+};
 $("#sp").onclick = () => {
   if (!cur) {
     $("#msg").textContent = "Open a session first, then split it.";
     return;
   }
   if (!cur.pair) {
-    splitNext = true;
-    $<HTMLDialogElement>("#newdlg").showModal();
+    splitActiveTerminal("h");
     return;
   }
-  if (splitDir === "h") splitDir = "v";
-  else {
-    splitDir = "h";
-    cur.pair = null;
-    if (autoHid) {
-      $("#app").classList.remove("nodiff");
-      autoHid = false;
-    }
+  if (splitDir === "h") {
+    splitDir = "v";
+    select(activeFocusTab() ?? cur);
+  } else {
+    unsplitActiveTerminal();
   }
-  select(cur);
 };
 
 async function loadBranches(): Promise<void> {
@@ -2589,16 +2787,47 @@ $("#console-btn").onclick = async () => {
   }
 };
 
-$("#pair-new-btn").onclick = async () => {
+let activeTermGrantId: string | null = null;
+let termGrantPollTimer: number | undefined;
+let termGrantTickTimer: number | undefined;
+let termGrantExpiresAt = 0;
+
+function stopTermGrantLifecycle(revokeUnused = false): void {
+  window.clearInterval(termGrantPollTimer);
+  window.clearInterval(termGrantTickTimer);
+  termGrantPollTimer = undefined;
+  termGrantTickTimer = undefined;
+  const oldId = activeTermGrantId;
+  activeTermGrantId = null;
+  if (revokeUnused && oldId && token) {
+    void api(`/api/v1/devices/grant/${encodeURIComponent(oldId)}`, undefined, "DELETE").catch(() => {});
+  }
+}
+
+function fmtCountdown(secs: number): string {
+  const clamped = Math.max(0, Math.floor(secs));
+  const m = Math.floor(clamped / 60);
+  const s = clamped % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+async function issueTermPairQr(): Promise<void> {
   const devErr = $("#dev-err");
   devErr.hidden = true;
+  stopTermGrantLifecycle(true);
   try {
-    const res = await api<{ grant: string; expires_in_secs: number; share_url?: string }>("/api/v1/devices/grant", { ttl_secs: 300 });
+    const res = await api<{ grant_id?: string; grant: string; expires_in_secs: number; share_url?: string }>(
+      "/api/v1/devices/grant",
+      { ttl_secs: 600 },
+    );
     const pairUrl = res.share_url || buildPairShareUrl(location.origin, location.pathname, res.grant);
-    $("#pair-ttl").textContent = `${Math.max(1, Math.round(res.expires_in_secs / 60))}m`;
+    const qrBox = $("#pair-qr");
+    const statusEl = $("#pair-qr-status");
+    qrBox.classList.remove("is-disabled");
     $<HTMLInputElement>("#pair-link").value = pairUrl;
     $<HTMLInputElement>("#pair-grant").value = res.grant;
-    const qrBox = $("#pair-qr");
+    $<HTMLButtonElement>("#copy-pair-link").disabled = false;
+    $<HTMLButtonElement>("#copy-pair-grant").disabled = false;
     try {
       qrBox.replaceChildren(createQrSvgElement(pairUrl, 184));
       qrBox.hidden = false;
@@ -2607,10 +2836,59 @@ $("#pair-new-btn").onclick = async () => {
       qrBox.hidden = true;
     }
     $("#pair-result").hidden = false;
+
+    activeTermGrantId = res.grant_id ?? null;
+    termGrantExpiresAt = Date.now() + res.expires_in_secs * 1000;
+    const updateTick = () => {
+      const rem = Math.ceil((termGrantExpiresAt - Date.now()) / 1000);
+      statusEl.textContent = `Scan with your phone camera (single-use, auto-refreshes in ${fmtCountdown(rem)}).`;
+      if (rem <= 0 && devicesDlg.open) {
+        void issueTermPairQr();
+      }
+    };
+    updateTick();
+    termGrantTickTimer = window.setInterval(updateTick, 1000);
+
+    if (activeTermGrantId) {
+      const trackedId = activeTermGrantId;
+      termGrantPollTimer = window.setInterval(async () => {
+        if (!devicesDlg.open || activeTermGrantId !== trackedId) {
+          stopTermGrantLifecycle(false);
+          return;
+        }
+        try {
+          const st = await api<{ status: string; device_label?: string }>(
+            `/api/v1/devices/grant/${encodeURIComponent(trackedId)}`,
+          );
+          if (st.status === "consumed") {
+            stopTermGrantLifecycle(false);
+            qrBox.classList.add("is-disabled");
+            qrBox.replaceChildren(
+              el("div", "", `Connected${st.device_label ? `: ${st.device_label}` : ""} — QR code disabled.`),
+            );
+            statusEl.textContent = "This single-use pairing QR was redeemed and permanently invalidated.";
+            $<HTMLInputElement>("#pair-link").value = "";
+            $<HTMLInputElement>("#pair-grant").value = "";
+            $<HTMLButtonElement>("#copy-pair-link").disabled = true;
+            $<HTMLButtonElement>("#copy-pair-grant").disabled = true;
+            void loadDevicesList();
+          } else if (st.status === "expired") {
+            void issueTermPairQr();
+          }
+        } catch {
+          // Ignore transient poll errors
+        }
+      }, 2000);
+    }
   } catch {
     devErr.textContent = "Failed to generate pairing QR/link. Verify gateway access.";
     devErr.hidden = false;
   }
+}
+
+devicesDlg.addEventListener("close", () => stopTermGrantLifecycle(false));
+$("#pair-new-btn").onclick = () => {
+  void issueTermPairQr();
 };
 
 $("#copy-pair-link").onclick = () => {
@@ -2706,6 +2984,12 @@ if (pwaDismissBtn) {
 if (typeof matchMedia === "function") {
   matchMedia("(max-width: 900px)").addEventListener("change", () => renderTabs());
 }
+window.addEventListener("beforeunload", (e) => {
+  if (tabs.some((t) => t.b !== "down")) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && token && !gate.open && !vaultDlg.open) {
     void refresh();
