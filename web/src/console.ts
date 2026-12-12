@@ -2767,10 +2767,6 @@ async function bootstrap(): Promise<void> {
 
   await Promise.all([refreshGatewayData(), refreshStartupTaskState(), runDiagnostics()]);
 
-  if (!hasTauriIpc() && !state.authToken && state.gatewayRunning) {
-    await openConsoleAuthModal();
-  }
-
   // First-launch prerequisite check (prompts only once if anything is missing)
   if (hasTauriIpc()) {
     let alreadyPrompted = false;
