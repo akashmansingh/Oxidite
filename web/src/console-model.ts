@@ -141,6 +141,15 @@ export interface ConsoleConfigInfo {
   default_token: string | null;
 }
 
+/** Exact gateway-side counts from `GET /api/v1/overview`. */
+export interface OverviewSummary {
+  node_id: string;
+  version: string;
+  sessions: { total: number; running: number; detached: number };
+  devices: { total: number; connected: number; revoked: number };
+  nodes: { total: number; healthy: number };
+}
+
 export interface LatencyResult {
   ok: boolean;
   rtt_ms: number | null;
@@ -175,6 +184,7 @@ export interface ConsoleState {
   pairingLink: string | null;
   pairingError: string | null;
   lastFetchError: string | null;
+  overview: OverviewSummary | null;
 }
 
 export function createInitialState(): ConsoleState {
@@ -205,6 +215,7 @@ export function createInitialState(): ConsoleState {
     pairingLink: null,
     pairingError: null,
     lastFetchError: null,
+    overview: null,
   };
 }
 
@@ -457,7 +468,8 @@ export function normalizeDevicesPayload(payload: unknown): DeviceRecord[] {
         name: typeof raw.name === "string" ? raw.name : undefined,
         label: typeof raw.label === "string" ? raw.label : undefined,
         platform: typeof raw.platform === "string" ? raw.platform : typeof raw.user_id === "string" ? raw.user_id : undefined,
-        connected: typeof raw.connected === "boolean" ? raw.connected : !revoked,
+        // Only the gateway knows about live sockets; never infer "connected" from "not revoked".
+        connected: !revoked && raw.connected === true,
         last_seen:
           typeof raw.last_seen === "string"
             ? raw.last_seen
@@ -570,4 +582,52 @@ export function describeNodeHealth(nodes: readonly NodeRecord[]): string {
   if (nodes.length === 0) return "No nodes reported";
   const healthy = nodes.filter((n) => n.healthy).length;
   return `${healthy} of ${nodes.length} node${nodes.length === 1 ? "" : "s"} healthy`;
+}
+
+function countField(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
+}
+
+/** Validates a `/api/v1/overview` body; returns null for older gateways or malformed payloads. */
+export function normalizeOverviewPayload(payload: unknown): OverviewSummary | null {
+  if (!payload || typeof payload !== "object") return null;
+  const o = payload as Record<string, unknown>;
+  const group = (key: string): Record<string, unknown> | null =>
+    o[key] && typeof o[key] === "object" ? (o[key] as Record<string, unknown>) : null;
+  const s = group("sessions");
+  const d = group("devices");
+  const n = group("nodes");
+  if (!s || !d || !n) return null;
+
+  const sessions = { total: countField(s.total), running: countField(s.running), detached: countField(s.detached) };
+  const devices = { total: countField(d.total), connected: countField(d.connected), revoked: countField(d.revoked) };
+  const nodes = { total: countField(n.total), healthy: countField(n.healthy) };
+  const all = [...Object.values(sessions), ...Object.values(devices), ...Object.values(nodes)];
+  if (all.some((v) => v === null)) return null;
+
+  return {
+    node_id: typeof o.node_id === "string" ? o.node_id : "",
+    version: typeof o.version === "string" ? o.version : "",
+    sessions: sessions as OverviewSummary["sessions"],
+    devices: devices as OverviewSummary["devices"],
+    nodes: nodes as OverviewSummary["nodes"],
+  };
+}
+
+/** Pill text for a running-session count taken from the gateway's exact totals. */
+export function describeRunningSessions(running: number): string {
+  if (running === 0) return "No active sessions";
+  return `${running} active session${running === 1 ? "" : "s"}`;
+}
+
+/** Pill text for device totals, e.g. "2 paired · 1 online". */
+export function describeDevices(total: number, connected: number): string {
+  if (total === 0) return "No paired devices";
+  return `${total} paired · ${connected} online`;
+}
+
+/** Cluster pill text from exact counts, e.g. "2 of 3 nodes healthy". */
+export function describeNodeCounts(total: number, healthy: number): string {
+  if (total === 0) return "No nodes reported";
+  return `${healthy} of ${total} node${total === 1 ? "" : "s"} healthy`;
 }

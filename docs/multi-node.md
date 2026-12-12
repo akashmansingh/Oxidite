@@ -82,6 +82,9 @@ development only; gateway ports are published on loopback because the demo enabl
 
 - Peers are a static list (`OXIDITE_PEERS`); there is no dynamic peer discovery for outbound routing, though
   `GET /api/nodes` reports live node heartbeats from `cluster_nodes`.
+- `GET /api/v1/overview` (console Overview) returns exact session, device and node counts in one call. Device
+  `connected` on `GET /api/v1/devices` and `devices.connected` in the overview mean "holds a live WebSocket to
+  *this* gateway"; a device attached to a peer node is reported by that peer, not aggregated cluster-wide.
 - Orphaned SSH + `tmux` sessions are adopted lazily when a client sends `Attach` (using CAS `lease_epoch`
   fencing in Postgres); non-adoptable local PTY sessions from a crashed gateway are reaped automatically once
   their lease expires.

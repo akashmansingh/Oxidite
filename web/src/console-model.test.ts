@@ -9,7 +9,11 @@ import {
   tabForShortcut,
   formatRelativeTime,
   nextTheme,
+  describeDevices,
+  describeNodeCounts,
+  describeRunningSessions,
   normalizeDevicesPayload,
+  normalizeOverviewPayload,
   normalizeSessionsPayload,
   resolveGatewayTitle,
   resolvePreferredCopyUrl,
@@ -64,7 +68,10 @@ describe("console-model", () => {
       },
     ]);
     expect(devices[0]?.id).toBe("dev_1");
-    expect(devices[0]?.connected).toBe(true);
+    // No `connected` field from the gateway means unknown, never "online".
+    expect(devices[0]?.connected).toBe(false);
+    expect(normalizeDevicesPayload([{ device_id: "d2", connected: true }])[0]?.connected).toBe(true);
+    expect(normalizeDevicesPayload([{ device_id: "d3", connected: true, revoked: true }])[0]?.connected).toBe(false);
 
     const sessions = normalizeSessionsPayload([
       {
@@ -105,5 +112,30 @@ describe("console-model", () => {
         { node_id: "b", peer_url: "y", healthy: false, is_self: false },
       ]),
     ).toBe("1 of 2 nodes healthy");
+  });
+
+  test("validates the gateway overview payload and describes exact counts", () => {
+    const good = {
+      node_id: "node-a",
+      version: "0.3.0",
+      sessions: { total: 3, running: 2, detached: 1 },
+      devices: { total: 2, connected: 1, revoked: 1 },
+      nodes: { total: 2, healthy: 1 },
+    };
+    expect(normalizeOverviewPayload(good)?.sessions.running).toBe(2);
+    expect(normalizeOverviewPayload(good)?.devices.revoked).toBe(1);
+    expect(normalizeOverviewPayload(null)).toBeNull();
+    expect(normalizeOverviewPayload({ ...good, sessions: { total: 1 } })).toBeNull();
+    expect(normalizeOverviewPayload({ ...good, nodes: { total: -1, healthy: 0 } })).toBeNull();
+    expect(normalizeOverviewPayload({ ...good, devices: "x" })).toBeNull();
+
+    expect(describeRunningSessions(0)).toBe("No active sessions");
+    expect(describeRunningSessions(1)).toBe("1 active session");
+    expect(describeRunningSessions(40)).toBe("40 active sessions");
+    expect(describeDevices(0, 0)).toBe("No paired devices");
+    expect(describeDevices(5, 2)).toBe("5 paired · 2 online");
+    expect(describeNodeCounts(0, 0)).toBe("No nodes reported");
+    expect(describeNodeCounts(1, 1)).toBe("1 of 1 node healthy");
+    expect(describeNodeCounts(3, 2)).toBe("2 of 3 nodes healthy");
   });
 });

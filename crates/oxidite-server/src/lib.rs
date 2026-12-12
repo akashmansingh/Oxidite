@@ -248,6 +248,7 @@ pub fn create_app(state: AppState) -> Router {
             .route("/sessions/:id/suspend", post(suspend_session_handler))
             .route("/sessions/:id", delete(kill_session_handler))
             .route("/nodes", get(list_nodes_handler))
+            .route("/overview", get(overview_handler))
             .route("/sessions/:id/share", post(create_share_handler))
             .route("/shares/:token", delete(revoke_share_handler))
             .route("/devices/enroll", post(enroll_device_handler))
@@ -769,12 +770,121 @@ async fn list_devices_handler(
         }
     }
 
+    let devices: Vec<DeviceView> = devices
+        .into_iter()
+        .map(|info| DeviceView {
+            connected: !info.revoked && state.device_connections.is_connected(info.device_id),
+            info,
+        })
+        .collect();
+
     Ok(api_error::paginated_json_response(
         devices,
         query.limit,
         query.offset,
         query.envelope.unwrap_or(false),
     ))
+}
+
+/// A paired device plus whether it currently holds a live WebSocket to *this* gateway.
+#[derive(Serialize)]
+pub struct DeviceView {
+    #[serde(flatten)]
+    pub info: devices::DeviceInfo,
+    pub connected: bool,
+}
+
+#[derive(Serialize)]
+pub struct SessionCounts {
+    pub total: usize,
+    pub running: usize,
+    pub detached: usize,
+}
+
+#[derive(Serialize)]
+pub struct DeviceCounts {
+    /// Active (non-revoked) paired devices.
+    pub total: usize,
+    /// Active devices with a live WebSocket to this gateway.
+    pub connected: usize,
+    pub revoked: usize,
+}
+
+#[derive(Serialize)]
+pub struct NodeCounts {
+    pub total: usize,
+    pub healthy: usize,
+}
+
+/// Exact counts behind the console Overview, computed server-side so they never depend on a page size.
+#[derive(Serialize)]
+pub struct OverviewResponse {
+    pub node_id: String,
+    pub version: &'static str,
+    pub sessions: SessionCounts,
+    pub devices: DeviceCounts,
+    pub nodes: NodeCounts,
+}
+
+async fn overview_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<OverviewResponse>, api_error::ApiError> {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "overview");
+    if !state.rate_limiter.check_limit(
+        &rl_key,
+        state.security.rate_limit_per_minute,
+        Duration::from_secs(60),
+    ) {
+        return Err(api_error::ApiError::rate_limited(
+            "Rate limit exceeded on overview endpoint",
+        ));
+    }
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    authz::authorize(&principal, authz::Action::ViewOverview)?;
+
+    let sessions = collect_sessions(&state, &principal).await;
+    let running = sessions
+        .iter()
+        .filter(|s| matches!(s.state, SessionState::Running))
+        .count();
+    let detached = sessions
+        .iter()
+        .filter(|s| matches!(s.state, SessionState::Detached))
+        .count();
+
+    let all_devices = state
+        .devices
+        .list_for_user_with_revoked(&principal.user_id, true)
+        .await
+        .map_err(|_| api_error::ApiError::internal("Failed to query paired devices"))?;
+    let revoked = all_devices.iter().filter(|d| d.revoked).count();
+    let connected = all_devices
+        .iter()
+        .filter(|d| !d.revoked && state.device_connections.is_connected(d.device_id))
+        .count();
+
+    let nodes = collect_nodes(&state).await;
+
+    Ok(Json(OverviewResponse {
+        node_id: state.node_id.clone(),
+        version: env!("CARGO_PKG_VERSION"),
+        sessions: SessionCounts {
+            total: sessions.len(),
+            running,
+            detached,
+        },
+        devices: DeviceCounts {
+            total: all_devices.len() - revoked,
+            connected,
+            revoked,
+        },
+        nodes: NodeCounts {
+            total: nodes.len(),
+            healthy: nodes.iter().filter(|n| n.healthy).count(),
+        },
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1230,24 +1340,8 @@ pub struct ListSessionsQuery {
     pub envelope: Option<bool>,
 }
 
-async fn list_sessions(
-    State(state): State<AppState>,
-    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
-    headers: HeaderMap,
-    axum::extract::Query(query): axum::extract::Query<ListSessionsQuery>,
-) -> Result<Response, api_error::ApiError> {
-    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "sessions_list");
-    if !state.rate_limiter.check_limit(
-        &rl_key,
-        state.security.rate_limit_per_minute,
-        Duration::from_secs(60),
-    ) {
-        return Err(api_error::ApiError::rate_limited(
-            "Rate limit exceeded on sessions endpoint",
-        ));
-    }
-    let principal = authz::authenticate_bearer(&state, &headers).await?;
-    authz::authorize(&principal, authz::Action::ListSessions)?;
+/// Every session the principal may see: local actors plus (with Postgres) cluster-wide rows.
+async fn collect_sessions(state: &AppState, principal: &authz::AuthPrincipal) -> Vec<SessionInfo> {
     let user_id = principal.user_id.clone();
     let is_admin = principal.is_admin();
 
@@ -1412,6 +1506,29 @@ async fn list_sessions(
         }
     }
 
+    list
+}
+
+async fn list_sessions(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ListSessionsQuery>,
+) -> Result<Response, api_error::ApiError> {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "sessions_list");
+    if !state.rate_limiter.check_limit(
+        &rl_key,
+        state.security.rate_limit_per_minute,
+        Duration::from_secs(60),
+    ) {
+        return Err(api_error::ApiError::rate_limited(
+            "Rate limit exceeded on sessions endpoint",
+        ));
+    }
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    authz::authorize(&principal, authz::Action::ListSessions)?;
+    let mut list = collect_sessions(&state, &principal).await;
+
     if let Some(ref st_filter) = query.state {
         let target = st_filter.trim().to_ascii_lowercase();
         if !target.is_empty() {
@@ -1563,6 +1680,27 @@ pub struct ListNodesQuery {
     pub envelope: Option<bool>,
 }
 
+/// Cluster peers known to this gateway; a single-node deployment reports only itself.
+async fn collect_nodes(state: &AppState) -> Vec<cluster_adoption::ClusterNodeInfo> {
+    let local = || {
+        vec![cluster_adoption::ClusterNodeInfo {
+            node_id: state.node_id.clone(),
+            peer_url: "local".to_string(),
+            healthy: true,
+            is_self: true,
+        }]
+    };
+    match state.devices.pg_pool() {
+        Some(pg_pool) => {
+            match cluster_adoption::list_cluster_nodes(pg_pool, &state.node_id).await {
+                Ok(list) if !list.is_empty() => list,
+                _ => local(),
+            }
+        }
+        None => local(),
+    }
+}
+
 async fn list_nodes_handler(
     State(state): State<AppState>,
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
@@ -1582,24 +1720,7 @@ async fn list_nodes_handler(
     let principal = authz::authenticate_bearer(&state, &headers).await?;
     authz::authorize(&principal, authz::Action::ViewClusterNodes)?;
 
-    let mut nodes = if let Some(pg_pool) = state.devices.pg_pool() {
-        match cluster_adoption::list_cluster_nodes(pg_pool, &state.node_id).await {
-            Ok(list) if !list.is_empty() => list,
-            _ => vec![cluster_adoption::ClusterNodeInfo {
-                node_id: state.node_id.clone(),
-                peer_url: "local".to_string(),
-                healthy: true,
-                is_self: true,
-            }],
-        }
-    } else {
-        vec![cluster_adoption::ClusterNodeInfo {
-            node_id: state.node_id.clone(),
-            peer_url: "local".to_string(),
-            healthy: true,
-            is_self: true,
-        }]
-    };
+    let mut nodes = collect_nodes(&state).await;
 
     if let Some(h) = query.healthy {
         nodes.retain(|n| n.healthy == h);

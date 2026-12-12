@@ -3,7 +3,10 @@ import {
   createInitialState,
   describeActiveSessions,
   describeNetwork,
+  describeDevices,
+  describeNodeCounts,
   describeNodeHealth,
+  describeRunningSessions,
   filterDevices,
   filterNodes,
   filterSessions,
@@ -15,6 +18,7 @@ import {
   isSessionRunning,
   nextTheme,
   normalizeDevicesPayload,
+  normalizeOverviewPayload,
   normalizeSessionsPayload,
   resolveGatewayTitle,
   resolvePreferredCopyUrl,
@@ -475,6 +479,7 @@ async function refreshGatewayData(): Promise<void> {
       state.devices = [];
       state.sessions = [];
       state.nodes = [];
+      state.overview = null;
       state.gatewayTitle = "oxidite-gateway";
       state.lastFetchError = "Gateway unreachable — start oxidited or run diagnostics.";
       renderAll();
@@ -487,6 +492,7 @@ async function refreshGatewayData(): Promise<void> {
       state.devices = [];
       state.sessions = [];
       state.nodes = [];
+      state.overview = null;
       state.gatewayTitle = "oxidite-gateway";
       state.lastFetchError = "Locked — unlock with your Local Vault PIN to view devices and sessions.";
       consoleUnlockBtn.hidden = false;
@@ -537,11 +543,14 @@ async function refreshGatewayData(): Promise<void> {
     };
 
     state.lastFetchError = null;
-    const [devicesRes, sessionsRes, nodesRes] = await Promise.allSettled([
+    const [devicesRes, sessionsRes, nodesRes, overviewRes] = await Promise.allSettled([
       apiFetchJson<unknown>(buildPagedPath("/api/v1/devices", "devices")),
       apiFetchJson<unknown>(buildPagedPath("/api/v1/sessions", "sessions")),
       apiFetchJson<unknown>(buildPagedPath("/api/v1/nodes", "nodes")),
+      apiFetchJson<unknown>("/api/v1/overview"),
     ]);
+    // Older gateways have no /overview; the tiles then fall back to the loaded pages.
+    state.overview = overviewRes.status === "fulfilled" ? normalizeOverviewPayload(overviewRes.value) : null;
 
     let firstFailure: unknown = null;
     if (devicesRes.status === "fulfilled") {
@@ -1648,9 +1657,10 @@ function renderSidebar(): void {
     }
   }
 
-  const devTotal = pageState.devices.total || state.devices.length;
-  const sesTotal = pageState.sessions.total || state.sessions.length;
-  const nodeTotal = pageState.nodes.total || state.nodes.length;
+  const ov = state.overview;
+  const devTotal = ov ? ov.devices.total : pageState.devices.total || state.devices.length;
+  const sesTotal = ov ? ov.sessions.total : pageState.sessions.total || state.sessions.length;
+  const nodeTotal = ov ? ov.nodes.total : pageState.nodes.total || state.nodes.length;
   navCountDevices.textContent = devTotal > 0 ? String(devTotal) : "";
   navCountSessions.textContent = sesTotal > 0 ? String(sesTotal) : "";
   navCountNodes.textContent = nodeTotal > 0 ? String(nodeTotal) : "";
@@ -2009,28 +2019,31 @@ function renderOverview(): HTMLElement[] {
     ),
   );
 
-  const running = state.sessions.filter(isSessionRunning).length;
+  // Exact totals come from the gateway; without them (older gateway) fall back to the loaded page.
+  const ov = state.overview;
+  const running = ov ? ov.sessions.running : state.sessions.filter(isSessionRunning).length;
   grid.append(
     buildTile(
       "Sessions",
       !state.gatewayRunning
         ? chip("Gateway offline", "idle")
-        : chip(describeActiveSessions(state.sessions, pageState.sessions.hasMore), running > 0 ? "ok" : "idle"),
+        : chip(
+            ov ? describeRunningSessions(running) : describeActiveSessions(state.sessions, pageState.sessions.hasMore),
+            running > 0 ? "ok" : "idle",
+          ),
       null,
       () => goToTab("sessions"),
     ),
   );
 
-  const paired = pageState.devices.total || state.devices.length;
-  const online = state.devices.filter((d) => d.connected === true && d.revoked !== true).length;
+  const paired = ov ? ov.devices.total : pageState.devices.total || state.devices.length;
+  const online = ov ? ov.devices.connected : state.devices.filter((d) => d.connected && !d.revoked).length;
   grid.append(
     buildTile(
       "Devices",
       !state.gatewayRunning
         ? chip("Gateway offline", "idle")
-        : paired === 0
-          ? chip("No paired devices", "idle")
-          : chip(`${paired} paired · ${online} online`, online > 0 ? "ok" : "idle"),
+        : chip(describeDevices(paired, online), online > 0 ? "ok" : "idle"),
       null,
       () => goToTab("devices"),
     ),
@@ -2046,13 +2059,17 @@ function renderOverview(): HTMLElement[] {
     ),
   );
 
-  const unhealthy = state.nodes.some((n) => !n.healthy);
+  const nodeTotal = ov ? ov.nodes.total : state.nodes.length;
+  const nodeHealthy = ov ? ov.nodes.healthy : state.nodes.filter((n) => n.healthy).length;
   grid.append(
     buildTile(
       "Cluster Nodes",
       !state.gatewayRunning
         ? chip("Gateway offline", "idle")
-        : chip(describeNodeHealth(state.nodes), state.nodes.length === 0 ? "idle" : unhealthy ? "warn" : "ok"),
+        : chip(
+            ov ? describeNodeCounts(nodeTotal, nodeHealthy) : describeNodeHealth(state.nodes),
+            nodeTotal === 0 ? "idle" : nodeHealthy < nodeTotal ? "warn" : "ok",
+          ),
       null,
       () => goToTab("nodes"),
     ),
