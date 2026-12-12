@@ -1,5 +1,5 @@
 export type ThemeMode = "dark" | "light";
-export type ConsoleTab = "devices" | "sessions" | "nodes" | "diagnostics";
+export type ConsoleTab = "overview" | "devices" | "sessions" | "nodes" | "diagnostics";
 export type CheckSeverity = "ok" | "warn" | "error";
 
 export interface DeviceRecord {
@@ -180,7 +180,7 @@ export interface ConsoleState {
 export function createInitialState(): ConsoleState {
   return {
     theme: loadSavedTheme(),
-    activeTab: "sessions",
+    activeTab: "overview",
     searchQuery: "",
     gatewayUrl: "http://127.0.0.1:3030",
     remoteUrl: null,
@@ -509,4 +509,65 @@ export function normalizeSessionsPayload(payload: unknown): SessionRecord[] {
       };
     })
     .filter((s) => s.id.length > 0);
+}
+
+export const TAB_TITLES: Readonly<Record<ConsoleTab, string>> = {
+  overview: "Overview",
+  sessions: "Sessions",
+  devices: "Devices",
+  nodes: "Cluster Nodes",
+  diagnostics: "Diagnostics",
+};
+
+/** Digit shortcuts used when no input has focus: 1 = Overview … 5 = Diagnostics. */
+export function tabForShortcut(key: string): ConsoleTab | null {
+  switch (key) {
+    case "1":
+      return "overview";
+    case "2":
+      return "sessions";
+    case "3":
+      return "devices";
+    case "4":
+      return "nodes";
+    case "5":
+      return "diagnostics";
+    default:
+      return null;
+  }
+}
+
+/** Whether a tab is backed by a paginated, server-filtered list endpoint. */
+export function isListTab(tab: ConsoleTab): tab is "sessions" | "devices" | "nodes" {
+  return tab === "sessions" || tab === "devices" || tab === "nodes";
+}
+
+/**
+ * Label for the live "active sessions" pill. `hasMore` means the gateway holds
+ * more sessions than the loaded page, so the running count is a lower bound.
+ */
+export function describeActiveSessions(sessions: readonly SessionRecord[], hasMore: boolean): string {
+  const running = sessions.filter(isSessionRunning).length;
+  if (running === 0) return "No active sessions";
+  const count = hasMore ? `${running}+` : String(running);
+  return `${count} active session${running === 1 && !hasMore ? "" : "s"}`;
+}
+
+export interface NetworkSummary {
+  label: string;
+  tone: "ok" | "idle";
+}
+
+/** Summary of how the gateway is reachable: private Tailscale HTTPS, or local only. */
+export function describeNetwork(remoteUrl: string | null): NetworkSummary {
+  const remote = remoteUrl?.trim() ?? "";
+  if (/^https:\/\//i.test(remote)) return { label: "Private Tailscale HTTPS", tone: "ok" };
+  return { label: "Local only", tone: "idle" };
+}
+
+/** Cluster pill text, e.g. "2 of 3 nodes healthy". */
+export function describeNodeHealth(nodes: readonly NodeRecord[]): string {
+  if (nodes.length === 0) return "No nodes reported";
+  const healthy = nodes.filter((n) => n.healthy).length;
+  return `${healthy} of ${nodes.length} node${nodes.length === 1 ? "" : "s"} healthy`;
 }

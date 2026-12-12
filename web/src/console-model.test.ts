@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildBrowserLaunchUrl,
+  createInitialState,
+  describeActiveSessions,
+  describeNetwork,
+  describeNodeHealth,
+  isListTab,
+  tabForShortcut,
   formatRelativeTime,
   nextTheme,
   normalizeDevicesPayload,
@@ -72,5 +78,32 @@ describe("console-model", () => {
     expect(sessions[0]?.status).toBe("Detached");
     expect(sessions[0]?.suspended).toBe(true);
     expect(formatRelativeTime(undefined)).toBe("Unknown");
+  });
+
+  test("opens on the Overview tab and maps digit shortcuts to tabs", () => {
+    expect(createInitialState().activeTab).toBe("overview");
+    expect(tabForShortcut("1")).toBe("overview");
+    expect(tabForShortcut("5")).toBe("diagnostics");
+    expect(tabForShortcut("9")).toBeNull();
+    expect(isListTab("sessions")).toBe(true);
+    expect(isListTab("overview")).toBe(false);
+    expect(isListTab("diagnostics")).toBe(false);
+  });
+
+  test("describes live overview pills", () => {
+    expect(describeActiveSessions([], false)).toBe("No active sessions");
+    expect(describeActiveSessions([{ id: "a" }], false)).toBe("1 active session");
+    expect(describeActiveSessions([{ id: "a" }, { id: "b", suspended: true }], false)).toBe("1 active session");
+    expect(describeActiveSessions([{ id: "a" }, { id: "b" }], true)).toBe("2+ active sessions");
+    expect(describeNetwork("https://pc.tailnet.ts.net")).toEqual({ label: "Private Tailscale HTTPS", tone: "ok" });
+    expect(describeNetwork(null)).toEqual({ label: "Local only", tone: "idle" });
+    expect(describeNetwork("http://lan")).toEqual({ label: "Local only", tone: "idle" });
+    expect(describeNodeHealth([])).toBe("No nodes reported");
+    expect(
+      describeNodeHealth([
+        { node_id: "a", peer_url: "x", healthy: true, is_self: true },
+        { node_id: "b", peer_url: "y", healthy: false, is_self: false },
+      ]),
+    ).toBe("1 of 2 nodes healthy");
   });
 });

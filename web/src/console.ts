@@ -1,6 +1,9 @@
 import {
   buildBrowserLaunchUrl,
   createInitialState,
+  describeActiveSessions,
+  describeNetwork,
+  describeNodeHealth,
   filterDevices,
   filterNodes,
   filterSessions,
@@ -8,6 +11,7 @@ import {
   getDeviceDisplayName,
   getSessionDisplayName,
   httpToWsUrl,
+  isListTab,
   isSessionRunning,
   nextTheme,
   normalizeDevicesPayload,
@@ -16,6 +20,8 @@ import {
   resolvePreferredCopyUrl,
   sanitizeGatewayUrl,
   saveTheme,
+  tabForShortcut,
+  TAB_TITLES,
   type CheckSeverity,
   type ConsoleConfigInfo,
   type ConsoleTab,
@@ -187,6 +193,47 @@ const ICONS = {
       { tag: "polyline", points: "23 4 23 10 17 10" },
       { tag: "path", d: "M20.49 15a9 9 0 1 1-2.12-9.36L23 10" },
     ]),
+  plus: () =>
+    makeSvg(14, [
+      { tag: "line", x1: "12", y1: "5", x2: "12", y2: "19" },
+      { tag: "line", x1: "5", y1: "12", x2: "19", y2: "12" },
+    ]),
+  check: () => makeSvg(13, [{ tag: "polyline", points: "20 6 9 17 4 12" }]),
+  grid: () =>
+    makeSvg(16, [
+      { tag: "rect", x: "3", y: "3", width: "7", height: "7", rx: "1" },
+      { tag: "rect", x: "14", y: "3", width: "7", height: "7", rx: "1" },
+      { tag: "rect", x: "3", y: "14", width: "7", height: "7", rx: "1" },
+      { tag: "rect", x: "14", y: "14", width: "7", height: "7", rx: "1" },
+    ]),
+  checklist: () =>
+    makeSvg(16, [
+      { tag: "polyline", points: "3 6 5 8 9 4" },
+      { tag: "polyline", points: "3 14 5 16 9 12" },
+      { tag: "line", x1: "13", y1: "6", x2: "21", y2: "6" },
+      { tag: "line", x1: "13", y1: "14", x2: "21", y2: "14" },
+      { tag: "line", x1: "3", y1: "20", x2: "21", y2: "20" },
+    ]),
+  power: () =>
+    makeSvg(16, [
+      { tag: "path", d: "M18.36 6.64a9 9 0 1 1-12.73 0" },
+      { tag: "line", x1: "12", y1: "2", x2: "12", y2: "12" },
+    ]),
+  lock: () =>
+    makeSvg(16, [
+      { tag: "rect", x: "4", y: "11", width: "16", height: "10", rx: "2" },
+      { tag: "path", d: "M8 11V7a4 4 0 0 1 8 0v4" },
+    ]),
+  phone: () =>
+    makeSvg(14, [
+      { tag: "rect", x: "6", y: "2", width: "12", height: "20", rx: "2" },
+      { tag: "line", x1: "11", y1: "18", x2: "13", y2: "18" },
+    ]),
+  chevronsLeft: () =>
+    makeSvg(16, [
+      { tag: "polyline", points: "11 17 6 12 11 7" },
+      { tag: "polyline", points: "18 17 13 12 18 7" },
+    ]),
   close: () =>
     makeSvg(15, [
       { tag: "line", x1: "18", y1: "6", x2: "6", y2: "18" },
@@ -237,12 +284,16 @@ const gwStatusEl = byId<HTMLDivElement>("gw-status");
 const backTerminalBtn = byId<HTMLButtonElement>("back-terminal");
 const copyGwBtn = byId<HTMLButtonElement>("copy-gw");
 const copyFeedbackEl = byId<HTMLSpanElement>("copy-feedback");
-const diagBtn = byId<HTMLButtonElement>("diag");
 const themeBtn = byId<HTMLButtonElement>("theme");
-const quickLaunchCard = byId<HTMLDivElement>("quick-launch");
-const qlIconEl = byId<HTMLDivElement>("ql-icon");
-const qlPlayBtn = byId<HTMLButtonElement>("ql-play");
-const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".nav-item"));
+const appEl = byId<HTMLDivElement>("app");
+const brandIconEl = byId<HTMLSpanElement>("brand-icon");
+const crumbCurrentEl = byId<HTMLSpanElement>("crumb-current");
+const launchBtn = byId<HTMLButtonElement>("btn-launch");
+const launchIconEl = byId<HTMLSpanElement>("launch-icon");
+const phoneIconEl = byId<HTMLSpanElement>("phone-icon");
+const collapseBtn = byId<HTMLButtonElement>("btn-collapse");
+const tailscaleNavBtn = byId<HTMLButtonElement>("nav-tailscale");
+const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".nav-item[data-tab]"));
 const navCountDevices = byId<HTMLSpanElement>("nav-count-devices");
 const navCountSessions = byId<HTMLSpanElement>("nav-count-sessions");
 const navCountNodes = byId<HTMLSpanElement>("nav-count-nodes");
@@ -253,7 +304,6 @@ const startupErrorEl = byId<HTMLDivElement>("startup-error");
 const startupRegisterBtn = byId<HTMLButtonElement>("startup-register");
 const startupCardEl = byId<HTMLDivElement>("startup-card");
 const phoneAccessBtn = byId<HTMLButtonElement>("btn-phone-access");
-const pairDeviceBtn = byId<HTMLButtonElement>("btn-pair-device");
 const consoleUnlockBtn = byId<HTMLButtonElement>("btn-console-unlock");
 const prereqsBtn = byId<HTMLButtonElement>("btn-prereqs");
 const errorBannerEl = byId<HTMLDivElement>("console-error-banner");
@@ -261,11 +311,6 @@ const errorCodeEl = byId<HTMLSpanElement>("console-error-code");
 const errorMsgEl = byId<HTMLSpanElement>("console-error-msg");
 const errorRetryBtn = byId<HTMLButtonElement>("console-error-retry");
 const errorDismissBtn = byId<HTMLButtonElement>("console-error-dismiss");
-const filterPillsEl = byId<HTMLDivElement>("filter-pills");
-const listPaginationEl = byId<HTMLDivElement>("list-pagination");
-const pageSummaryEl = byId<HTMLSpanElement>("page-summary");
-const pagePrevBtn = byId<HTMLButtonElement>("page-prev");
-const pageNextBtn = byId<HTMLButtonElement>("page-next");
 const phoneModal = byId<HTMLDivElement>("phone-access-modal");
 const phoneModalCloseBtn = byId<HTMLButtonElement>("phone-modal-close");
 const phoneModalBody = byId<HTMLDivElement>("phone-modal-body");
@@ -288,10 +333,7 @@ const pairModalFooter = byId<HTMLDivElement>("pair-modal-footer");
 
 let consoleAuthMode: "pin" | "token" = "pin";
 let consoleHasVault = false;
-const listTitleEl = byId<HTMLHeadingElement>("list-title");
-const listRefreshBtn = byId<HTMLButtonElement>("list-refresh");
 const searchInput = byId<HTMLInputElement>("search-input");
-const itemListEl = byId<HTMLDivElement>("item-list");
 const detailPaneEl = byId<HTMLElement>("detail-pane");
 const prereqModal = byId<HTMLDivElement>("prereq-modal");
 const prereqCloseBtn = byId<HTMLButtonElement>("prereq-close");
@@ -305,6 +347,7 @@ let refreshInFlight = false;
 let activeWsProbe: WebSocket | null = null;
 let phoneWizardBusy = false;
 
+const SIDEBAR_STORAGE_KEY = "oxidite-console-sidebar";
 const PAGE_LIMIT = 15;
 const pageState: Record<"sessions" | "devices" | "nodes", { offset: number; total: number; hasMore: boolean }> = {
   sessions: { offset: 0, total: 0, hasMore: false },
@@ -452,20 +495,23 @@ async function refreshGatewayData(): Promise<void> {
     }
 
     const buildPagedPath = (base: string, tabKey: "sessions" | "devices" | "nodes"): string => {
+      // Only the visible tab is paged, searched and filtered; the others load
+      // their first unfiltered page so Overview totals stay accurate.
+      const isActive = state.activeTab === tabKey;
       const params = new URLSearchParams();
       params.set("limit", String(PAGE_LIMIT));
-      params.set("offset", String(pageState[tabKey].offset));
+      params.set("offset", String(isActive ? pageState[tabKey].offset : 0));
       params.set("envelope", "true");
-      if (state.activeTab === tabKey && state.searchQuery.trim()) {
+      if (isActive && state.searchQuery.trim()) {
         params.set("q", state.searchQuery.trim());
       }
-      if (tabKey === "sessions" && filterState.sessions !== "all") {
+      if (tabKey === "sessions" && isActive && filterState.sessions !== "all") {
         params.set("state", filterState.sessions);
       }
       if (tabKey === "devices") {
-        params.set("revoked", filterState.devices === "revoked" ? "true" : "false");
+        params.set("revoked", isActive && filterState.devices === "revoked" ? "true" : "false");
       }
-      if (tabKey === "nodes" && filterState.nodes === "healthy") {
+      if (tabKey === "nodes" && isActive && filterState.nodes === "healthy") {
         params.set("healthy", "true");
       }
       return `${base}?${params.toString()}`;
@@ -1546,6 +1592,8 @@ async function renderPhoneAccessWizard(
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
+type Tone = "ok" | "warn" | "err" | "idle";
+
 function applyTheme(): void {
   document.documentElement.setAttribute("data-theme", state.theme);
   // Dark theme -> Sun icon (switch to Light); Light theme -> Crescent Moon icon (switch to Dark)
@@ -1567,8 +1615,8 @@ function renderHeader(): void {
       ? "Stopping..."
       : "Starting..."
     : state.gatewayRunning
-      ? "Gateway running"
-      : "Disconnected";
+      ? "Running"
+      : "Offline";
 
   gwStatusEl.className = state.gatewayRunning
     ? "gateway-status is-running is-connected"
@@ -1576,16 +1624,28 @@ function renderHeader(): void {
 
   gwPowerBtn.setAttribute("aria-checked", String(state.gatewayRunning));
   gwPowerBtn.disabled = state.gatewayBusy || !hasTauriIpc();
+  gwPowerBtn.title = hasTauriIpc()
+    ? state.gatewayRunning
+      ? "Stop oxidited gateway"
+      : "Start oxidited gateway"
+    : "Gateway power is only available in the desktop console";
+
+  crumbCurrentEl.textContent = TAB_TITLES[state.activeTab];
 
   const copyTarget = resolvePreferredCopyUrl(state);
   copyGwBtn.title = `Copy ${state.remoteUrl ? "remote Tailscale" : "gateway"} URL (${copyTarget})`;
-  diagBtn.classList.toggle("is-active", state.activeTab === "diagnostics");
 }
 
 function renderSidebar(): void {
   for (const btn of navButtons) {
     const tab = btn.dataset.tab as ConsoleTab | undefined;
-    btn.classList.toggle("is-active", tab === state.activeTab);
+    const active = tab === state.activeTab;
+    btn.classList.toggle("is-active", active);
+    if (active) {
+      btn.setAttribute("aria-current", "page");
+    } else {
+      btn.removeAttribute("aria-current");
+    }
   }
 
   const devTotal = pageState.devices.total || state.devices.length;
@@ -1595,8 +1655,7 @@ function renderSidebar(): void {
   navCountSessions.textContent = sesTotal > 0 ? String(sesTotal) : "";
   navCountNodes.textContent = nodeTotal > 0 ? String(nodeTotal) : "";
 
-  const issueCount =
-    state.diagnostics?.checks.filter((c) => c.status !== "ok").length ?? 0;
+  const issueCount = state.diagnostics?.checks.filter((c) => c.status !== "ok").length ?? 0;
   navCountDiagnostics.textContent = issueCount > 0 ? String(issueCount) : "";
 }
 
@@ -1614,8 +1673,8 @@ function renderStartupCard(): void {
   startupStateText.textContent = state.startupBusy
     ? "Updating..."
     : st.exists
-      ? `Task: ${st.raw_state}`
-      : "Task not registered";
+      ? st.raw_state
+      : "Not registered";
 
   startupToggleBtn.textContent = st.enabled ? "ON" : "OFF";
   startupToggleBtn.setAttribute("aria-pressed", String(st.enabled));
@@ -1633,753 +1692,748 @@ function renderStartupCard(): void {
   startupRegisterBtn.disabled = state.startupBusy;
 }
 
-function renderList(): void {
-  const titles: Record<ConsoleTab, string> = {
-    devices: "Devices",
-    sessions: "Sessions",
-    nodes: "Cluster Nodes",
-    diagnostics: "Troubleshooter",
-  };
-  listTitleEl.textContent = titles[state.activeTab];
+// --- Small view builders ---------------------------------------------------
 
-  // Render contextual filter pills per tab
-  const makePill = (label: string, active: boolean, onClick: () => void): HTMLButtonElement => {
-    const b = el("button", "filter-pill", label);
-    b.type = "button";
-    b.setAttribute("aria-pressed", String(active));
-    b.addEventListener("click", onClick);
-    return b;
-  };
-  if (state.activeTab === "sessions") {
-    filterPillsEl.replaceChildren(
-      makePill("All", filterState.sessions === "all", () => {
-        filterState.sessions = "all";
-        pageState.sessions.offset = 0;
-        void refreshGatewayData();
-      }),
-      makePill("Running", filterState.sessions === "running", () => {
-        filterState.sessions = "running";
-        pageState.sessions.offset = 0;
-        void refreshGatewayData();
-      }),
-      makePill("Detached", filterState.sessions === "detached", () => {
-        filterState.sessions = "detached";
-        pageState.sessions.offset = 0;
-        void refreshGatewayData();
-      }),
-    );
-  } else if (state.activeTab === "devices") {
-    filterPillsEl.replaceChildren(
-      makePill("Active", filterState.devices === "active", () => {
-        filterState.devices = "active";
-        pageState.devices.offset = 0;
-        void refreshGatewayData();
-      }),
-      makePill("Revoked", filterState.devices === "revoked", () => {
-        filterState.devices = "revoked";
-        pageState.devices.offset = 0;
-        void refreshGatewayData();
-      }),
-    );
-  } else if (state.activeTab === "nodes") {
-    filterPillsEl.replaceChildren(
-      makePill("All", filterState.nodes === "all", () => {
-        filterState.nodes = "all";
-        pageState.nodes.offset = 0;
-        void refreshGatewayData();
-      }),
-      makePill("Healthy", filterState.nodes === "healthy", () => {
-        filterState.nodes = "healthy";
-        pageState.nodes.offset = 0;
-        void refreshGatewayData();
-      }),
-    );
-  } else {
-    filterPillsEl.replaceChildren();
-  }
-
-  // Update server-side pagination footer
-  if (state.activeTab === "sessions" || state.activeTab === "devices" || state.activeTab === "nodes") {
-    const pg = pageState[state.activeTab];
-    const shownCount =
-      state.activeTab === "sessions"
-        ? state.sessions.length
-        : state.activeTab === "devices"
-          ? state.devices.length
-          : state.nodes.length;
-    if (pg.total > 0) {
-      const start = pg.offset + 1;
-      const end = Math.min(pg.total, pg.offset + shownCount);
-      pageSummaryEl.textContent = `Showing ${start}–${end} of ${pg.total}`;
-      pagePrevBtn.disabled = pg.offset <= 0;
-      pageNextBtn.disabled = !pg.hasMore;
-      listPaginationEl.hidden = pg.total <= PAGE_LIMIT && pg.offset === 0;
-    } else {
-      listPaginationEl.hidden = true;
-    }
-  } else {
-    listPaginationEl.hidden = true;
-  }
-
-  const rows: Node[] = [];
-
-  if (state.activeTab === "sessions") {
-    const filtered = filterSessions(state.sessions, state.searchQuery);
-    if (filtered.length === 0) {
-      rows.push(renderEmptyList("No active sessions found."));
-    } else {
-      for (const s of filtered) {
-        const running = isSessionRunning(s);
-        const btn = el("button", "list-item");
-        btn.type = "button";
-        if (s.id === state.selectedSessionId) btn.classList.add("is-selected");
-        btn.append(statusDot(running ? "ok" : "idle"));
-
-        const body = el("div", "item-body");
-        body.append(
-          el("div", "item-title", getSessionDisplayName(s)),
-          el("div", "item-sub", s.cwd?.trim() || s.id)
-        );
-        btn.append(body);
-        btn.addEventListener("click", () => {
-          state.selectedSessionId = s.id;
-          renderList();
-          renderDetail();
-        });
-        rows.push(btn);
-      }
-    }
-  } else if (state.activeTab === "devices") {
-    const filtered = filterDevices(state.devices, state.searchQuery);
-    if (filtered.length === 0) {
-      rows.push(renderEmptyList("No paired devices found."));
-    } else {
-      for (const d of filtered) {
-        const btn = el("button", "list-item");
-        btn.type = "button";
-        if (d.id === state.selectedDeviceId) btn.classList.add("is-selected");
-        const sev: CheckSeverity | "idle" = d.revoked ? "error" : d.connected ? "ok" : "idle";
-        btn.append(statusDot(sev));
-
-        const body = el("div", "item-body");
-        body.append(
-          el("div", "item-title", getDeviceDisplayName(d)),
-          el("div", "item-sub", d.id)
-        );
-        btn.append(body);
-        btn.addEventListener("click", () => {
-          state.selectedDeviceId = d.id;
-          state.pairingLink = null;
-          state.pairingError = null;
-          renderList();
-          renderDetail();
-        });
-        rows.push(btn);
-      }
-    }
-  } else if (state.activeTab === "nodes") {
-    const filtered = filterNodes(state.nodes, state.searchQuery);
-    if (filtered.length === 0) {
-      rows.push(renderEmptyList("No cluster nodes reported."));
-    } else {
-      for (const n of filtered) {
-        const btn = el("button", "list-item");
-        btn.type = "button";
-        if (n.node_id === state.selectedNodeId) btn.classList.add("is-selected");
-        btn.append(statusDot(n.healthy ? "ok" : "error"));
-
-        const body = el("div", "item-body");
-        body.append(
-          el("div", "item-title", n.is_self ? `${n.node_id} (self)` : n.node_id),
-          el("div", "item-sub", n.peer_url)
-        );
-        btn.append(body);
-        btn.addEventListener("click", () => {
-          state.selectedNodeId = n.node_id;
-          renderList();
-          renderDetail();
-        });
-        rows.push(btn);
-      }
-    }
-  } else {
-    const checks = state.diagnostics?.checks ?? [];
-    if (checks.length === 0) {
-      rows.push(
-        renderEmptyList(
-          state.diagnosticsRunning ? "Running system checks..." : "Click Refresh to run checks."
-        )
-      );
-    } else {
-      for (const c of checks) {
-        const btn = el("button", "list-item");
-        btn.type = "button";
-        btn.append(statusDot(c.status));
-        const body = el("div", "item-body");
-        body.append(el("div", "item-title", c.title), el("div", "item-sub", c.summary));
-        btn.append(body);
-        btn.addEventListener("click", () => {
-          const card = document.getElementById(`diag-card-${c.id}`);
-          card?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        });
-        rows.push(btn);
-      }
-    }
-  }
-
-  itemListEl.replaceChildren(...rows);
+function chip(text: string, tone: Tone, withCheck = false): HTMLSpanElement {
+  const node = el("span", `chip is-${tone}`);
+  if (withCheck) node.append(ICONS.check());
+  node.append(el("span", undefined, text));
+  return node;
 }
 
-function renderEmptyList(message: string): HTMLDivElement {
-  const wrap = el("div", "list-empty");
-  wrap.append(el("div", undefined, message));
-  if (!state.gatewayRunning) {
-    wrap.append(el("div", undefined, "Gateway is currently stopped or unreachable."));
-    if (hasTauriIpc()) {
-      const startBtn = el("button", "btn-primary", "Start Gateway");
-      startBtn.type = "button";
-      startBtn.addEventListener("click", () => {
-        void toggleGatewayPower();
-      });
-      wrap.append(startBtn);
-    }
-    const diagLink = el("button", "btn", "Open Troubleshooter");
-    diagLink.type = "button";
-    diagLink.addEventListener("click", () => {
-      state.activeTab = "diagnostics";
+function button(label: string, className: string, onClick: () => void, icon?: SVGSVGElement): HTMLButtonElement {
+  const b = el("button", className);
+  b.type = "button";
+  if (icon) b.append(icon);
+  b.append(el("span", undefined, label));
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+function pageHeader(title: string, actions: readonly Node[] = []): HTMLDivElement {
+  const head = el("div", "page-head");
+  head.append(el("h1", "page-title", title));
+  if (actions.length > 0) {
+    const right = el("div", "page-actions");
+    right.append(...actions);
+    head.append(right);
+  }
+  return head;
+}
+
+function pairButton(className: string): HTMLButtonElement {
+  return button("Pair New Device (QR)", className, () => void openPairNewDeviceModal(), ICONS.plus());
+}
+
+function refreshButton(): HTMLButtonElement {
+  const b = el("button", "btn btn-icon");
+  b.type = "button";
+  b.title = "Refresh";
+  b.setAttribute("aria-label", "Refresh");
+  b.append(ICONS.refresh());
+  b.addEventListener("click", () => {
+    if (state.activeTab === "diagnostics") {
       void runDiagnostics();
-    });
-    wrap.append(diagLink);
+    } else {
+      void refreshGatewayData();
+    }
+  });
+  return b;
+}
+
+function goToTab(tab: ConsoleTab): void {
+  state.activeTab = tab;
+  state.searchQuery = "";
+  searchInput.value = "";
+  if (isListTab(tab)) pageState[tab].offset = 0;
+  renderAll();
+  detailPaneEl.scrollTo({ top: 0 });
+  if (isListTab(tab)) {
+    void refreshGatewayData();
+  } else if (tab === "diagnostics" && state.diagnostics === null) {
+    void runDiagnostics();
+  }
+}
+
+function buildNotice(): HTMLDivElement | null {
+  if (!state.lastFetchError) return null;
+  const notice = el("div", "notice");
+  notice.append(el("span", "notice-msg", state.lastFetchError));
+  const acts = el("div", "notice-acts");
+  if (!state.gatewayRunning && hasTauriIpc()) {
+    acts.append(button("Start gateway", "btn btn-xs btn-primary", () => void toggleGatewayPower()));
+  }
+  if (state.activeTab !== "diagnostics") {
+    acts.append(button("Run diagnostics", "btn btn-xs", () => goToTab("diagnostics")));
+  }
+  notice.append(acts);
+  return notice;
+}
+
+function buildLatencyControl(): HTMLDivElement {
+  const wrap = el("div", "latency");
+  const msg = el(
+    "span",
+    state.latency ? (state.latency.ok ? "latency-msg is-ok" : "latency-msg is-err") : "latency-msg",
+    state.latency ? state.latency.message : "Latency not measured",
+  );
+  wrap.append(msg);
+  if (state.latency && !state.latency.ok) {
+    wrap.append(button("Troubleshoot", "btn btn-xs", () => goToTab("diagnostics")));
+  }
+  const ping = button(state.latencyBusy ? "Pinging..." : "Ping", "btn btn-xs", () => void measureLatency());
+  ping.disabled = state.latencyBusy;
+  wrap.append(ping);
+  return wrap;
+}
+
+function pill(label: string, active: boolean, onClick: () => void): HTMLButtonElement {
+  const b = el("button", "filter-pill", label);
+  b.type = "button";
+  b.setAttribute("aria-pressed", String(active));
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+function listFilterPills(tab: "sessions" | "devices" | "nodes"): HTMLDivElement {
+  const group = el("div", "filter-pills");
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", "Filter items");
+  const apply = (assign: () => void) => () => {
+    assign();
+    pageState[tab].offset = 0;
+    renderDetail();
+    void refreshGatewayData();
+  };
+  if (tab === "sessions") {
+    for (const [label, value] of [
+      ["All", "all"],
+      ["Running", "running"],
+      ["Detached", "detached"],
+    ] as const) {
+      group.append(
+        pill(label, filterState.sessions === value, apply(() => {
+          filterState.sessions = value;
+        })),
+      );
+    }
+  } else if (tab === "devices") {
+    for (const [label, value] of [
+      ["Active", "active"],
+      ["Revoked", "revoked"],
+    ] as const) {
+      group.append(
+        pill(label, filterState.devices === value, apply(() => {
+          filterState.devices = value;
+        })),
+      );
+    }
+  } else {
+    for (const [label, value] of [
+      ["All", "all"],
+      ["Healthy", "healthy"],
+    ] as const) {
+      group.append(
+        pill(label, filterState.nodes === value, apply(() => {
+          filterState.nodes = value;
+        })),
+      );
+    }
+  }
+  return group;
+}
+
+function buildToolbar(tab: "sessions" | "devices" | "nodes" | "diagnostics"): HTMLDivElement {
+  const bar = el("div", "toolbar");
+  if (tab === "diagnostics") {
+    bar.append(el("div", "toolbar-spacer"));
+  } else {
+    bar.append(listFilterPills(tab), el("div", "toolbar-spacer"));
+  }
+  bar.append(buildLatencyControl());
+  return bar;
+}
+
+function buildPagination(tab: "sessions" | "devices" | "nodes", shown: number): HTMLDivElement | null {
+  const pg = pageState[tab];
+  if (pg.total <= 0) return null;
+  const foot = el("div", "table-foot");
+  const start = pg.offset + 1;
+  const end = Math.min(pg.total, pg.offset + Math.max(shown, 1));
+  foot.append(el("span", "page-summary", `Showing ${start}–${end} of ${pg.total}`));
+
+  const controls = el("div", "page-controls");
+  const prev = button("Prev", "btn btn-xs", () => {
+    pg.offset = Math.max(0, pg.offset - PAGE_LIMIT);
+    void refreshGatewayData();
+  });
+  prev.disabled = pg.offset <= 0;
+  const next = button("Next", "btn btn-xs", () => {
+    if (!pg.hasMore) return;
+    pg.offset += PAGE_LIMIT;
+    void refreshGatewayData();
+  });
+  next.disabled = !pg.hasMore;
+  controls.append(prev, next);
+  foot.append(controls);
+  return foot;
+}
+
+function buildEmptyState(message: string): HTMLDivElement {
+  const wrap = el("div", "empty-state");
+  wrap.append(el("div", "empty-title", message));
+  if (!state.gatewayRunning) {
+    wrap.append(el("div", "empty-sub", "The gateway is stopped or unreachable."));
+    const row = el("div", "btn-row");
+    if (hasTauriIpc()) {
+      row.append(button("Start gateway", "btn btn-primary", () => void toggleGatewayPower()));
+    }
+    row.append(button("Open diagnostics", "btn", () => goToTab("diagnostics")));
+    wrap.append(row);
   }
   return wrap;
 }
 
-function renderDetail(): void {
-  if (state.activeTab === "diagnostics") {
-    renderDiagnosticsDetail();
-    return;
-  }
+type Column = { label: string; className?: string };
 
-  if (state.activeTab === "sessions") {
-    const selected = state.sessions.find((s) => s.id === state.selectedSessionId) ?? null;
-    if (!selected) {
-      renderNoSelectionDetail("Sessions", "Select a running session or launch a remote instance in your browser.");
-      return;
-    }
-    renderSessionDetail(selected);
-    return;
+function buildTable(columns: readonly Column[], label: string): { table: HTMLTableElement; body: HTMLTableSectionElement } {
+  const table = el("table", "data-table");
+  table.setAttribute("aria-label", label);
+  const head = el("thead");
+  const tr = el("tr");
+  for (const col of columns) {
+    const th = el("th", col.className, col.label);
+    th.scope = "col";
+    tr.append(th);
   }
-
-  if (state.activeTab === "devices") {
-    const selected = state.devices.find((d) => d.id === state.selectedDeviceId) ?? null;
-    if (!selected) {
-      renderDeviceEmptyOrPairingDetail();
-      return;
-    }
-    renderDeviceDetail(selected);
-    return;
-  }
-
-  const selectedNode = state.nodes.find((n) => n.node_id === state.selectedNodeId) ?? null;
-  if (!selectedNode) {
-    renderNoSelectionDetail("Cluster Nodes", "Connect to a running gateway to inspect cluster peers from /api/nodes.");
-    return;
-  }
-  renderNodeDetail(selectedNode);
+  head.append(tr);
+  const body = el("tbody");
+  table.append(head, body);
+  return { table, body };
 }
 
-function buildDetailHeader(
-  titleText: string,
-  statusText: string,
-  severity: CheckSeverity | "idle",
-  sessionIdForOpen: string | null
-): HTMLDivElement {
-  const header = el("div", "detail-header");
-  const left = el("div");
-  left.append(el("h2", "detail-title", titleText));
+function nameCell(severity: CheckSeverity | "idle", title: string, sub: string): HTMLTableCellElement {
+  const td = el("td", "cell-name");
+  const wrap = el("div", "name-wrap");
+  wrap.append(statusDot(severity));
+  const text = el("div", "name-text");
+  text.append(el("div", "item-title", title), el("div", "item-sub", sub));
+  wrap.append(text);
+  td.append(wrap);
+  return td;
+}
 
-  const statusLine = el("div", "detail-status-line");
-  statusLine.append(statusDot(severity), el("span", undefined, statusText));
-  left.append(statusLine);
+function textCell(text: string, className?: string): HTMLTableCellElement {
+  return el("td", className, text);
+}
 
-  const openBtn = el("button", "btn", "↗ Open Terminal");
-  openBtn.type = "button";
-  openBtn.addEventListener("click", () => {
-    void openRemoteInBrowser(sessionIdForOpen);
+function chipCell(node: Node): HTMLTableCellElement {
+  const td = el("td");
+  td.append(node);
+  return td;
+}
+
+function actionsCell(...buttons: HTMLButtonElement[]): HTMLTableCellElement {
+  const td = el("td", "cell-actions");
+  const row = el("div", "row-actions");
+  row.append(...buttons);
+  td.append(row);
+  return td;
+}
+
+/** Runs a row action, then refreshes; failures surface in the page notice. */
+function rowAction(
+  label: string,
+  className: string,
+  failure: string,
+  run: () => Promise<boolean | void>,
+): HTMLButtonElement {
+  const b = button(label, className, () => {
+    b.disabled = true;
+    void (async () => {
+      try {
+        const proceed = await run();
+        if (proceed === false) {
+          b.disabled = false;
+          return;
+        }
+        await refreshGatewayData();
+      } catch (err) {
+        state.lastFetchError = `${failure}: ${String(err)}`;
+        renderDetail();
+      }
+    })();
   });
+  return b;
+}
 
-  header.append(left, openBtn);
-  return header;
+// --- Views -----------------------------------------------------------------
+
+function buildTile(
+  title: string,
+  statusChip: HTMLElement,
+  sub: string | null,
+  onClick: (() => void) | null,
+): HTMLElement {
+  const tile = onClick ? el("button", "tile") : el("div", "tile");
+  if (tile instanceof HTMLButtonElement) tile.type = "button";
+  tile.append(el("div", "tile-title", title), statusChip);
+  if (sub) tile.append(el("div", "tile-sub", sub));
+  if (onClick) tile.addEventListener("click", onClick);
+  return tile;
+}
+
+function buildDashedTile(label: string, onClick: () => void): HTMLButtonElement {
+  const tile = el("button", "tile tile-dashed");
+  tile.type = "button";
+  tile.append(ICONS.plus(), el("span", undefined, label));
+  tile.addEventListener("click", onClick);
+  return tile;
+}
+
+function renderOverview(): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  out.push(pageHeader("Overview", [pairButton("link-action")]));
+  const notice = buildNotice();
+  if (notice) out.push(notice);
+
+  out.push(el("h2", "section-title", "Status"));
+  const grid = el("div", "tile-grid");
+
+  grid.append(
+    buildTile(
+      state.gatewayTitle,
+      state.gatewayRunning ? chip("Gateway running", "ok", true) : chip("Gateway offline", "idle"),
+      sanitizeGatewayUrl(state.gatewayUrl),
+      () => goToTab("diagnostics"),
+    ),
+  );
+
+  const running = state.sessions.filter(isSessionRunning).length;
+  grid.append(
+    buildTile(
+      "Sessions",
+      !state.gatewayRunning
+        ? chip("Gateway offline", "idle")
+        : chip(describeActiveSessions(state.sessions, pageState.sessions.hasMore), running > 0 ? "ok" : "idle"),
+      null,
+      () => goToTab("sessions"),
+    ),
+  );
+
+  const paired = pageState.devices.total || state.devices.length;
+  const online = state.devices.filter((d) => d.connected === true && d.revoked !== true).length;
+  grid.append(
+    buildTile(
+      "Devices",
+      !state.gatewayRunning
+        ? chip("Gateway offline", "idle")
+        : paired === 0
+          ? chip("No paired devices", "idle")
+          : chip(`${paired} paired · ${online} online`, online > 0 ? "ok" : "idle"),
+      null,
+      () => goToTab("devices"),
+    ),
+  );
+
+  const network = describeNetwork(state.remoteUrl);
+  grid.append(
+    buildTile(
+      "Network",
+      chip(network.label, network.tone, network.tone === "ok"),
+      state.remoteUrl ?? "Enable phone access for a private HTTPS URL",
+      hasTauriIpc() ? () => void openPhoneAccessWizard(false) : null,
+    ),
+  );
+
+  const unhealthy = state.nodes.some((n) => !n.healthy);
+  grid.append(
+    buildTile(
+      "Cluster Nodes",
+      !state.gatewayRunning
+        ? chip("Gateway offline", "idle")
+        : chip(describeNodeHealth(state.nodes), state.nodes.length === 0 ? "idle" : unhealthy ? "warn" : "ok"),
+      null,
+      () => goToTab("nodes"),
+    ),
+  );
+
+  const report = state.diagnostics;
+  const issues = report?.checks.filter((c) => c.status !== "ok").length ?? 0;
+  grid.append(
+    buildTile(
+      "Diagnostics",
+      state.diagnosticsRunning
+        ? chip("Running checks...", "warn")
+        : report === null
+          ? chip("Not run yet", "idle")
+          : issues === 0
+            ? chip("All checks passing", "ok", true)
+            : chip(`${issues} issue${issues === 1 ? "" : "s"} detected`, "warn"),
+      null,
+      () => goToTab("diagnostics"),
+    ),
+  );
+
+  grid.append(
+    buildDashedTile("Launch Terminal", () => void openRemoteInBrowser(null)),
+    buildDashedTile("Pair New Device (QR)", () => void openPairNewDeviceModal()),
+  );
+  out.push(grid);
+  return out;
+}
+
+function renderSessionsView(): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  out.push(
+    pageHeader("Sessions", [
+      refreshButton(),
+      button("Launch Terminal", "btn", () => void openRemoteInBrowser(null), ICONS.plus()),
+    ]),
+  );
+  const notice = buildNotice();
+  if (notice) out.push(notice);
+  out.push(buildToolbar("sessions"));
+
+  const rows = filterSessions(state.sessions, state.searchQuery);
+  if (rows.length === 0) {
+    out.push(buildEmptyState(state.searchQuery.trim() ? "No sessions match your search." : "No sessions found."));
+    return out;
+  }
+
+  const { table, body } = buildTable(
+    [
+      { label: "Session" },
+      { label: "Status" },
+      { label: "Node", className: "col-hide-sm" },
+      { label: "Agent", className: "col-hide-sm" },
+      { label: "Actions", className: "col-actions" },
+    ],
+    "Sessions",
+  );
+  for (const s of rows) {
+    const live = isSessionRunning(s);
+    const name = getSessionDisplayName(s);
+    const tr = el("tr");
+    tr.append(
+      nameCell(live ? "ok" : "idle", name, s.cwd?.trim() || s.id),
+      chipCell(live ? chip("Running", "ok") : chip(s.suspended ? "Suspended" : (s.status ?? "Stopped"), "idle")),
+      textCell(s.owner_node_id || state.gatewayTitle, "col-hide-sm cell-mono"),
+      textCell(s.agent_label || s.active_agent || "None", "col-hide-sm"),
+      actionsCell(
+        button("Open", "btn btn-xs btn-primary", () => void openRemoteInBrowser(s.id)),
+        ...(live
+          ? [
+              rowAction("Suspend", "btn btn-xs", "Suspend failed", async () => {
+                await apiFetchJson<void>(`/api/v1/sessions/${encodeURIComponent(s.id)}/suspend`, { method: "POST" });
+              }),
+            ]
+          : []),
+        rowAction("Kill", "btn btn-xs btn-danger", "Kill failed", async () => {
+          if (!window.confirm(`Kill session '${name}' (${s.id})?`)) return false;
+          await apiFetchJson<void>(`/api/v1/sessions/${encodeURIComponent(s.id)}`, { method: "DELETE" });
+          return true;
+        }),
+      ),
+    );
+    body.append(tr);
+  }
+  const wrap = el("div", "table-wrap");
+  wrap.append(table);
+  out.push(wrap);
+  const foot = buildPagination("sessions", state.sessions.length);
+  if (foot) out.push(foot);
+  return out;
+}
+
+function buildPairingPanel(): HTMLElement {
+  const panel = el("section", "panel");
+  panel.append(el("h2", "section-title", "Pairing link"));
+  const row = el("div", "btn-row");
+
+  const genBtn = button("Generate pairing link", "btn", () => {
+    genBtn.disabled = true;
+    state.pairingError = null;
+    void (async () => {
+      try {
+        const grant = await apiFetchJson<DeviceGrantResponse>("/api/v1/devices/grant", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ttl_secs: QR_GRANT_TTL_SECS }),
+        });
+        const base = resolvePreferredCopyUrl(state);
+        const rawGrant = grant.grant ?? grant.token ?? grant.code ?? null;
+        state.pairingLink =
+          grant.share_url ?? grant.url ?? (rawGrant ? `${base}/#pair=${encodeURIComponent(rawGrant)}` : null);
+      } catch (err) {
+        state.pairingError = `Failed to generate pairing link: ${String(err)}`;
+      } finally {
+        renderDetail();
+      }
+    })();
+  });
+  genBtn.disabled = !state.gatewayRunning;
+
+  const copyPairBtn = button("Copy pairing link", "btn", () => {
+    const link = state.pairingLink;
+    if (!link) return;
+    void (async () => {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(link);
+        } else if (hasTauriIpc()) {
+          await invokeTauri<void>("copy_to_clipboard", { text: link });
+        } else {
+          throw new Error("Clipboard unavailable");
+        }
+        showCopyFeedback("Copied");
+      } catch {
+        showCopyFeedback("Copy failed");
+      }
+    })();
+  });
+  copyPairBtn.disabled = !state.pairingLink;
+
+  row.append(genBtn, copyPairBtn);
+  panel.append(row);
+  panel.append(
+    el("p", "helper-note", "Links are single-use and expire after the first connection. The QR code in Pair New Device lasts 10 minutes."),
+  );
+  if (state.pairingLink) panel.append(el("div", "pairing-box", state.pairingLink));
+  if (state.pairingError) panel.append(el("p", "startup-error", state.pairingError));
+  return panel;
+}
+
+function renderDevicesView(): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  out.push(pageHeader("Devices", [refreshButton(), pairButton("btn btn-accent")]));
+  const notice = buildNotice();
+  if (notice) out.push(notice);
+  out.push(buildToolbar("devices"));
+
+  const rows = filterDevices(state.devices, state.searchQuery);
+  if (rows.length === 0) {
+    out.push(
+      buildEmptyState(
+        state.searchQuery.trim()
+          ? "No devices match your search."
+          : filterState.devices === "revoked"
+            ? "No revoked devices."
+            : "No paired devices yet.",
+      ),
+    );
+  } else {
+    const { table, body } = buildTable(
+      [
+        { label: "Device" },
+        { label: "Status" },
+        { label: "Platform", className: "col-hide-sm" },
+        { label: "Last seen", className: "col-hide-sm" },
+        { label: "Actions", className: "col-actions" },
+      ],
+      "Devices",
+    );
+    for (const d of rows) {
+      const sev: CheckSeverity | "idle" = d.revoked ? "error" : d.connected ? "ok" : "idle";
+      const name = getDeviceDisplayName(d);
+      const tr = el("tr");
+      const buttons: HTMLButtonElement[] = [
+        rowAction("Rename", "btn btn-xs", "Rename failed", async () => {
+          const nextName = window.prompt("Rename paired device:", name);
+          if (nextName === null) return false;
+          const clean = nextName.trim().slice(0, 64);
+          if (!clean || clean === name) return false;
+          await apiFetchJson<void>(`/api/v1/devices/${encodeURIComponent(d.id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ label: clean }),
+          });
+          return true;
+        }),
+      ];
+      if (!d.revoked) {
+        buttons.push(
+          rowAction("Revoke", "btn btn-xs btn-danger", "Revoke failed", async () => {
+            if (!window.confirm(`Revoke device '${name}' (${d.id})?`)) return false;
+            await apiFetchJson<void>(`/api/v1/devices/${encodeURIComponent(d.id)}`, { method: "DELETE" });
+            return true;
+          }),
+        );
+      }
+      tr.append(
+        nameCell(sev, name, d.id),
+        chipCell(d.revoked ? chip("Revoked", "err") : d.connected ? chip("Connected", "ok") : chip("Offline", "idle")),
+        textCell(d.platform ?? "—", "col-hide-sm"),
+        textCell(formatRelativeTime(d.last_seen ?? d.created_at), "col-hide-sm"),
+        actionsCell(...buttons),
+      );
+      body.append(tr);
+    }
+    const wrap = el("div", "table-wrap");
+    wrap.append(table);
+    out.push(wrap);
+    const foot = buildPagination("devices", state.devices.length);
+    if (foot) out.push(foot);
+  }
+
+  out.push(buildPairingPanel());
+  return out;
+}
+
+function renderNodesView(): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  out.push(pageHeader("Cluster Nodes", [refreshButton()]));
+  const notice = buildNotice();
+  if (notice) out.push(notice);
+  out.push(buildToolbar("nodes"));
+
+  const rows = filterNodes(state.nodes, state.searchQuery);
+  if (rows.length === 0) {
+    out.push(buildEmptyState(state.searchQuery.trim() ? "No nodes match your search." : "No cluster nodes reported."));
+    return out;
+  }
+
+  const { table, body } = buildTable(
+    [{ label: "Node" }, { label: "Health" }, { label: "Role", className: "col-hide-sm" }, { label: "Peer URL" }],
+    "Cluster nodes",
+  );
+  for (const n of rows) {
+    const tr = el("tr");
+    tr.append(
+      nameCell(n.healthy ? "ok" : "error", n.is_self ? `${n.node_id} (local)` : n.node_id, n.is_self ? "This gateway" : "Cluster peer"),
+      chipCell(n.healthy ? chip("Healthy", "ok", true) : chip("Unreachable", "err")),
+      textCell(n.is_self ? "Self" : "Peer", "col-hide-sm"),
+      textCell(n.peer_url, "cell-mono"),
+    );
+    body.append(tr);
+  }
+  const wrap = el("div", "table-wrap");
+  wrap.append(table);
+  out.push(wrap);
+  const foot = buildPagination("nodes", state.nodes.length);
+  if (foot) out.push(foot);
+  return out;
+}
+
+function renderDiagnosticsView(): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  const report = state.diagnostics;
+  const issueCount = report?.checks.filter((c) => c.status !== "ok").length ?? 0;
+
+  const prereqBtn = button("Prerequisites", "btn", () => void openPrerequisitesModal(false));
+  prereqBtn.disabled = !hasTauriIpc();
+  const rerunBtn = button(
+    state.diagnosticsRunning ? "Checking..." : "Run diagnostics",
+    "btn btn-primary",
+    () => void runDiagnostics(),
+  );
+  rerunBtn.disabled = state.diagnosticsRunning;
+  out.push(pageHeader("Diagnostics", [prereqBtn, rerunBtn]));
+  const notice = buildNotice();
+  if (notice) out.push(notice);
+
+  const summary = el("div", "summary-row");
+  summary.append(
+    state.diagnosticsRunning
+      ? chip("Running checks...", "warn")
+      : report === null
+        ? chip("Not run yet", "idle")
+        : issueCount === 0
+          ? chip("All checks passing", "ok", true)
+          : chip(`${issueCount} issue${issueCount === 1 ? "" : "s"} detected`, "warn"),
+  );
+  out.push(summary, buildToolbar("diagnostics"));
+
+  out.push(el("h2", "section-title", "Detected endpoints"));
+  out.push(
+    buildKvCard([
+      ["Local gateway URL", sanitizeGatewayUrl(state.gatewayUrl)],
+      ["Tailscale Serve URL", state.remoteUrl ?? "Not configured"],
+    ]),
+  );
+
+  out.push(el("h2", "section-title", "System checks"));
+  const checks: readonly DiagnosticCheck[] = report?.checks ?? [];
+  if (checks.length === 0) {
+    const empty = el("div", "empty-state");
+    empty.append(el("div", "empty-title", state.diagnosticsRunning ? "Running checks..." : "No diagnostic results yet."));
+    out.push(empty);
+  } else {
+    const { table, body } = buildTable(
+      [{ label: "Check" }, { label: "Status" }, { label: "Actions", className: "col-actions" }],
+      "System checks",
+    );
+    for (const check of checks) {
+      const tr = el("tr");
+      tr.id = `diag-card-${check.id}`;
+      const checkCell = el("td", "cell-name");
+      const wrap = el("div", "name-wrap");
+      wrap.append(statusDot(check.status));
+      const text = el("div", "name-text");
+      text.append(el("div", "item-title", check.title), el("div", "item-sub is-wrap", check.summary));
+      if (check.detail) text.append(el("div", "diag-detail", check.detail));
+      wrap.append(text);
+      checkCell.append(wrap);
+
+      const acts: HTMLButtonElement[] = [];
+      if (check.fix_id && check.fix_label && hasTauriIpc()) {
+        const fixId = check.fix_id;
+        const fixBtn = button(
+          state.fixingIssueId === fixId ? "Fixing..." : "Fix",
+          "btn btn-xs btn-primary",
+          () => void runDiagnosticFix(fixId),
+        );
+        fixBtn.title = check.fix_label;
+        fixBtn.setAttribute("aria-label", check.fix_label);
+        fixBtn.disabled = state.fixingIssueId !== null;
+        acts.push(fixBtn);
+      }
+      const tone: Tone = check.status === "ok" ? "ok" : check.status === "warn" ? "warn" : "err";
+      tr.append(checkCell, chipCell(chip(check.status === "error" ? "Error" : check.status === "warn" ? "Warning" : "OK", tone)), actionsCell(...acts));
+      body.append(tr);
+    }
+    const wrapEl = el("div", "table-wrap");
+    wrapEl.append(table);
+    out.push(wrapEl);
+  }
+
+  if (state.lastFixLog) {
+    out.push(el("h2", "section-title", "Last action output"), el("pre", "diag-log", state.lastFixLog));
+  }
+  return out;
 }
 
 function buildKvCard(rows: ReadonlyArray<[string, string]>): HTMLDivElement {
-  const card = el("div", "card kv-card");
+  const card = el("div", "kv-card");
   for (const [label, value] of rows) {
     const row = el("div", "kv-row");
-    row.append(el("div", "kv-value", value), el("div", "kv-key", label));
+    row.append(el("div", "kv-key", label), el("div", "kv-value", value));
     card.append(row);
   }
   return card;
 }
 
-function buildLatencySection(): HTMLDivElement {
-  const sec = el("div", "section-block");
-  sec.append(el("h3", "section-label", "Latency"));
-  const card = el("div", "card");
-  const row = el("div", "btn-row");
-
-  const pingBtn = el("button", "btn-primary", state.latencyBusy ? "Pinging..." : "Ping");
-  pingBtn.type = "button";
-  pingBtn.disabled = state.latencyBusy;
-  pingBtn.addEventListener("click", () => {
-    void measureLatency();
-  });
-
-  const msg = el(
-    "span",
-    state.latency
-      ? state.latency.ok
-        ? "latency-msg is-ok"
-        : "latency-msg is-err"
-      : "latency-msg",
-    state.latency ? state.latency.message : "Ready to measure"
-  );
-
-  row.append(pingBtn, msg);
-
-  if (state.latency && !state.latency.ok) {
-    const fixBtn = el("button", "btn btn-xs", "Troubleshoot");
-    fixBtn.type = "button";
-    fixBtn.addEventListener("click", () => {
-      state.activeTab = "diagnostics";
-      void runDiagnostics();
-    });
-    row.append(fixBtn);
+function renderDetail(): void {
+  let children: HTMLElement[];
+  switch (state.activeTab) {
+    case "sessions":
+      children = renderSessionsView();
+      break;
+    case "devices":
+      children = renderDevicesView();
+      break;
+    case "nodes":
+      children = renderNodesView();
+      break;
+    case "diagnostics":
+      children = renderDiagnosticsView();
+      break;
+    default:
+      children = renderOverview();
   }
-
-  card.append(row);
-  sec.append(card);
-  return sec;
-}
-
-function renderSessionDetail(s: SessionRecord): void {
-  const running = isSessionRunning(s);
-  const children: Node[] = [];
-
-  children.push(
-    buildDetailHeader(
-      getSessionDisplayName(s),
-      running ? "Running" : s.suspended ? "Suspended" : (s.status ?? "Stopped"),
-      running ? "ok" : "idle",
-      s.id
-    )
-  );
-
-  const connSec = el("div", "section-block");
-  connSec.append(el("h3", "section-label", "Connection"));
-  const kvRows: Array<[string, string]> = [
-    ["Gateway URL", sanitizeGatewayUrl(state.gatewayUrl)],
-  ];
-  if (state.remoteUrl) {
-    kvRows.push(["Remote Tailscale URL", state.remoteUrl]);
-  }
-  kvRows.push(
-    ["Node ID (owner_node_id)", s.owner_node_id || state.gatewayTitle],
-    ["Session ID", s.id],
-    ["Active agent", s.agent_label || s.active_agent || "None"]
-  );
-  connSec.append(buildKvCard(kvRows));
-  children.push(connSec);
-
-  // Session Controls
-  const ctrlSec = el("div", "section-block");
-  ctrlSec.append(el("h3", "section-label", "Session controls"));
-  const ctrlCard = el("div", "card");
-  const btnRow = el("div", "btn-row");
-
-  const connectBtn = el("button", "btn-primary", "Connect");
-  connectBtn.type = "button";
-  connectBtn.addEventListener("click", () => {
-    void openRemoteInBrowser(s.id);
-  });
-
-  const suspendBtn = el("button", "btn", "Suspend");
-  suspendBtn.type = "button";
-  suspendBtn.addEventListener("click", async () => {
-    suspendBtn.disabled = true;
-    try {
-      await apiFetchJson<void>(`/api/v1/sessions/${encodeURIComponent(s.id)}/suspend`, {
-        method: "POST",
-      });
-      await refreshGatewayData();
-    } catch (err) {
-      state.lastFetchError = `Suspend failed: ${String(err)}`;
-      renderDetail();
-    }
-  });
-
-  const killBtn = el("button", "btn-danger", "Kill session");
-  killBtn.type = "button";
-  killBtn.addEventListener("click", async () => {
-    if (!window.confirm(`Kill session '${getSessionDisplayName(s)}' (${s.id})?`)) return;
-    killBtn.disabled = true;
-    try {
-      await apiFetchJson<void>(`/api/v1/sessions/${encodeURIComponent(s.id)}`, {
-        method: "DELETE",
-      });
-      await refreshGatewayData();
-    } catch (err) {
-      state.lastFetchError = `Kill failed: ${String(err)}`;
-      renderDetail();
-    }
-  });
-
-  btnRow.append(connectBtn, suspendBtn, killBtn);
-  ctrlCard.append(btnRow);
-  if (state.lastFetchError) {
-    ctrlCard.append(el("p", "startup-error", state.lastFetchError));
-  }
-  ctrlSec.append(ctrlCard);
-  children.push(ctrlSec);
-
-  children.push(buildLatencySection());
-  detailPaneEl.replaceChildren(...children);
-}
-
-function renderDeviceDetail(d: DeviceRecord): void {
-  const children: Node[] = [];
-  const sev: CheckSeverity | "idle" = d.revoked ? "error" : d.connected ? "ok" : "idle";
-  const statusLabel = d.revoked ? "Revoked" : d.connected ? "Connected" : "Offline";
-
-  children.push(buildDetailHeader(getDeviceDisplayName(d), statusLabel, sev, null));
-
-  const connSec = el("div", "section-block");
-  connSec.append(el("h3", "section-label", "Connection"));
-  const kvRows: Array<[string, string]> = [
-    ["Gateway URL", sanitizeGatewayUrl(state.gatewayUrl)],
-  ];
-  if (state.remoteUrl) {
-    kvRows.push(["Remote Tailscale URL", state.remoteUrl]);
-  }
-  kvRows.push(
-    ["Node ID (owner_node_id)", state.gatewayTitle],
-    ["Device ID", d.id],
-    ["Last seen", formatRelativeTime(d.last_seen ?? d.created_at)]
-  );
-  connSec.append(buildKvCard(kvRows));
-  children.push(connSec);
-
-  children.push(buildDeviceControlsSection(d));
-  children.push(buildLatencySection());
-  detailPaneEl.replaceChildren(...children);
-}
-
-function renderDeviceEmptyOrPairingDetail(): void {
-  const children: Node[] = [
-    buildDetailHeader(
-      "Devices",
-      state.gatewayRunning ? "Gateway running" : "Disconnected",
-      state.gatewayRunning ? "ok" : "error",
-      null
-    ),
-    buildDeviceControlsSection(null),
-    buildLatencySection(),
-  ];
-  detailPaneEl.replaceChildren(...children);
-}
-
-function buildDeviceControlsSection(device: DeviceRecord | null): HTMLDivElement {
-  const sec = el("div", "section-block");
-  sec.append(el("h3", "section-label", "Device controls"));
-  const card = el("div", "card");
-  const row = el("div", "btn-row");
-
-  const genBtn = el("button", "btn-primary", "Generate pairing link");
-  genBtn.type = "button";
-  genBtn.disabled = !state.gatewayRunning;
-  genBtn.addEventListener("click", async () => {
-    genBtn.disabled = true;
-    state.pairingError = null;
-    try {
-      const grant = await apiFetchJson<DeviceGrantResponse>("/api/v1/devices/grant", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ttl_secs: QR_GRANT_TTL_SECS }),
-      });
-      const base = resolvePreferredCopyUrl(state);
-      const rawGrant = grant.grant ?? grant.token ?? grant.code ?? null;
-      state.pairingLink =
-        grant.share_url ?? grant.url ?? (rawGrant ? `${base}/#pair=${encodeURIComponent(rawGrant)}` : null);
-    } catch (err) {
-      state.pairingError = `Failed to generate pairing link: ${String(err)}`;
-    } finally {
-      renderDetail();
-    }
-  });
-
-  const copyPairBtn = el("button", "btn", "Copy pairing link");
-  copyPairBtn.type = "button";
-  copyPairBtn.disabled = !state.pairingLink;
-  copyPairBtn.addEventListener("click", async () => {
-    if (!state.pairingLink) return;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(state.pairingLink);
-      } else if (hasTauriIpc()) {
-        await invokeTauri<void>("copy_to_clipboard", { text: state.pairingLink });
-      } else {
-        throw new Error("Clipboard unavailable");
-      }
-      showCopyFeedback("Copied");
-    } catch {
-      showCopyFeedback("Copy failed");
-    }
-  });
-
-  row.append(genBtn, copyPairBtn);
-
-  if (device) {
-    const renameBtn = el("button", "btn", "Rename");
-    renameBtn.type = "button";
-    renameBtn.addEventListener("click", async () => {
-      const nextName = window.prompt("Rename paired device:", getDeviceDisplayName(device));
-      if (nextName === null) return;
-      const clean = nextName.trim().slice(0, 64);
-      if (!clean || clean === getDeviceDisplayName(device)) return;
-      renameBtn.disabled = true;
-      try {
-        await apiFetchJson<void>(`/api/v1/devices/${encodeURIComponent(device.id)}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ label: clean }),
-        });
-        await refreshGatewayData();
-      } catch (err) {
-        state.pairingError = `Rename failed: ${String(err)}`;
-        renderDetail();
-      }
-    });
-
-    const revokeBtn = el("button", "btn-danger", "Revoke device");
-    revokeBtn.type = "button";
-    revokeBtn.addEventListener("click", async () => {
-      if (!window.confirm(`Revoke device '${getDeviceDisplayName(device)}' (${device.id})?`)) return;
-      revokeBtn.disabled = true;
-      try {
-        await apiFetchJson<void>(`/api/v1/devices/${encodeURIComponent(device.id)}`, {
-          method: "DELETE",
-        });
-        await refreshGatewayData();
-      } catch (err) {
-        state.pairingError = `Revoke failed: ${String(err)}`;
-        renderDetail();
-      }
-    });
-    row.append(renameBtn, revokeBtn);
-  }
-
-  card.append(row);
-  card.append(
-    el(
-      "p",
-      "helper-note",
-      "Links are single-use (300s TTL) and expire after the first connection."
-    )
-  );
-  if (state.pairingLink) {
-    card.append(el("div", "pairing-box", state.pairingLink));
-  }
-  if (state.pairingError) {
-    card.append(el("p", "startup-error", state.pairingError));
-  }
-  sec.append(card);
-  return sec;
-}
-
-function renderNodeDetail(n: NodeRecord): void {
-  const children: Node[] = [
-    buildDetailHeader(
-      n.is_self ? `${n.node_id} (local)` : n.node_id,
-      n.healthy ? "Healthy" : "Unreachable",
-      n.healthy ? "ok" : "error",
-      null
-    ),
-  ];
-
-  const sec = el("div", "section-block");
-  sec.append(el("h3", "section-label", "Cluster Node"));
-  sec.append(
-    buildKvCard([
-      ["Node ID", n.node_id],
-      ["Peer URL", n.peer_url],
-      ["Role", n.is_self ? "Self (local gateway)" : "Cluster peer"],
-      ["Health", n.healthy ? "Healthy" : "Unhealthy"],
-    ])
-  );
-  children.push(sec);
-  children.push(buildLatencySection());
-  detailPaneEl.replaceChildren(...children);
-}
-
-function renderNoSelectionDetail(title: string, subtitle: string): void {
-  const children: Node[] = [
-    buildDetailHeader(
-      title,
-      state.gatewayRunning ? "Gateway running" : "Disconnected",
-      state.gatewayRunning ? "ok" : "error",
-      null
-    ),
-  ];
-  const card = el("div", "card");
-  card.append(el("div", "diag-summary", subtitle));
-  if (state.lastFetchError) {
-    card.append(el("p", "startup-error", state.lastFetchError));
-  }
-  const btnRow = el("div", "btn-row mt-sm");
-
-  if (!state.gatewayRunning && hasTauriIpc()) {
-    const startBtn = el("button", "btn-primary", "Start Gateway");
-    startBtn.type = "button";
-    startBtn.addEventListener("click", () => {
-      void toggleGatewayPower();
-    });
-    btnRow.append(startBtn);
-  }
-  const diagOpenBtn = el("button", "btn", "Run Diagnostics");
-  diagOpenBtn.type = "button";
-  diagOpenBtn.addEventListener("click", () => {
-    state.activeTab = "diagnostics";
-    void runDiagnostics();
-  });
-  btnRow.append(diagOpenBtn);
-  card.append(btnRow);
-
-  children.push(card, buildLatencySection());
-  detailPaneEl.replaceChildren(...children);
-}
-
-function renderDiagnosticsDetail(): void {
-  const children: Node[] = [];
-  const report = state.diagnostics;
-  const issueCount = report?.checks.filter((c) => c.status !== "ok").length ?? 0;
-
-  const header = el("div", "detail-header");
-  const left = el("div");
-  left.append(el("h2", "detail-title", "Diagnostics & Troubleshooter"));
-
-  const statusLine = el("div", "detail-status-line");
-  const sev: CheckSeverity = state.diagnosticsRunning
-    ? "warn"
-    : issueCount === 0 && report !== null
-      ? "ok"
-      : "error";
-  const statusText = state.diagnosticsRunning
-    ? "Running checks..."
-    : report === null
-      ? "Not run yet"
-      : issueCount === 0
-        ? "All checks passing"
-        : `${issueCount} issue${issueCount === 1 ? "" : "s"} detected`;
-  statusLine.append(statusDot(sev), el("span", undefined, statusText));
-  left.append(statusLine);
-
-  const rightBtns = el("div", "btn-row");
-  const rerunBtn = el("button", "btn-primary", state.diagnosticsRunning ? "Checking..." : "Run Diagnostics");
-  rerunBtn.type = "button";
-  rerunBtn.disabled = state.diagnosticsRunning;
-  rerunBtn.addEventListener("click", () => {
-    void runDiagnostics();
-  });
-
-  const prereqBtn = el("button", "btn", "Prerequisites");
-  prereqBtn.type = "button";
-  prereqBtn.disabled = !hasTauriIpc();
-  prereqBtn.addEventListener("click", () => {
-    void openPrerequisitesModal(false);
-  });
-
-  rightBtns.append(prereqBtn, rerunBtn);
-  header.append(left, rightBtns);
-  children.push(header);
-
-  // Active endpoints summary card
-  const endSec = el("div", "section-block");
-  endSec.append(el("h3", "section-label", "Detected Endpoints"));
-  endSec.append(
-    buildKvCard([
-      ["Local Gateway URL", sanitizeGatewayUrl(state.gatewayUrl)],
-      ["Tailscale Serve Remote URL", state.remoteUrl ?? "Not configured"],
-    ])
-  );
-  children.push(endSec);
-
-  // Checks list with 1-click fixes
-  const checkSec = el("div", "section-block");
-  checkSec.append(el("h3", "section-label", "System Checks & 1-Click Fixes"));
-  const list = el("div", "diag-list");
-
-  const checks: readonly DiagnosticCheck[] = report?.checks ?? [];
-  if (checks.length === 0) {
-    const emptyCard = el("div", "card", state.diagnosticsRunning ? "Running checks..." : "No diagnostic results yet.");
-    list.append(emptyCard);
-  } else {
-    for (const check of checks) {
-      const card = el("div", "diag-card");
-      card.id = `diag-card-${check.id}`;
-
-      const main = el("div", "diag-main");
-      main.append(statusDot(check.status));
-      const content = el("div", "diag-content");
-      content.append(
-        el("div", "diag-title", check.title),
-        el("div", "diag-summary", check.summary)
-      );
-      if (check.detail) {
-        content.append(el("div", "diag-detail", check.detail));
-      }
-      main.append(content);
-
-      const actions = el("div", "diag-actions");
-      const badgeCls =
-        check.status === "ok"
-          ? "badge is-ok"
-          : check.status === "warn"
-            ? "badge is-warn"
-            : "badge is-err";
-      actions.append(el("span", badgeCls, check.status));
-
-      if (check.fix_id && check.fix_label && hasTauriIpc()) {
-        const fixId = check.fix_id;
-        const fixBtn = el(
-          "button",
-          "btn-primary btn-xs",
-          state.fixingIssueId === fixId ? "Fixing..." : check.fix_label
-        );
-        fixBtn.type = "button";
-        fixBtn.disabled = state.fixingIssueId !== null;
-        fixBtn.addEventListener("click", () => {
-          void runDiagnosticFix(fixId);
-        });
-        actions.append(fixBtn);
-      }
-
-      card.append(main, actions);
-      list.append(card);
-    }
-  }
-
-  checkSec.append(list);
-  children.push(checkSec);
-
-  if (state.lastFixLog) {
-    const logSec = el("div", "section-block");
-    logSec.append(el("h3", "section-label", "Last Action Output"));
-    logSec.append(el("pre", "diag-log", state.lastFixLog));
-    children.push(logSec);
-  }
-
-  children.push(buildLatencySection());
-  detailPaneEl.replaceChildren(...children);
+  const page = el("div", "page");
+  page.append(...children);
+  detailPaneEl.replaceChildren(page);
 }
 
 function renderAll(): void {
@@ -2387,29 +2441,79 @@ function renderAll(): void {
   renderHeader();
   renderSidebar();
   renderStartupCard();
-  renderList();
   renderDetail();
 }
+
+function setSidebarCollapsed(collapsed: boolean, persist: boolean): void {
+  appEl.classList.toggle("is-collapsed", collapsed);
+  collapseBtn.setAttribute("aria-pressed", String(collapsed));
+  collapseBtn.title = collapsed ? "Expand sidebar" : "Collapse sidebar";
+  const label = collapseBtn.querySelector(".nav-label");
+  if (label) label.textContent = collapsed ? "Expand" : "Collapse";
+  if (persist) {
+    try {
+      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, collapsed ? "1" : "0");
+    } catch {
+      // Storage may be unavailable; the preference is a convenience only.
+    }
+  }
+}
+
+function loadSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function applySearch(value: string): void {
+  state.searchQuery = value;
+  if (!isListTab(state.activeTab)) {
+    if (!value.trim()) return;
+    state.activeTab = "sessions";
+    renderAll();
+  }
+  if (isListTab(state.activeTab)) pageState[state.activeTab].offset = 0;
+  renderDetail();
+  if (searchDebounceTimer !== null) window.clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = window.setTimeout(() => {
+    searchDebounceTimer = null;
+    if (isListTab(state.activeTab)) void refreshGatewayData();
+  }, 200);
+}
+
 
 // ---------------------------------------------------------------------------
 // Static Icon Hydration & Event Wiring
 // ---------------------------------------------------------------------------
 function initIconsAndEvents(): void {
-  copyGwBtn.replaceChildren(ICONS.copy());
-  diagBtn.replaceChildren(ICONS.pulse());
-  qlIconEl.replaceChildren(ICONS.globe());
-  qlPlayBtn.replaceChildren(ICONS.play());
-  byId("nav-icon-devices").replaceChildren(ICONS.devices());
+  brandIconEl.replaceChildren(ICONS.terminal());
+  launchIconEl.replaceChildren(ICONS.plus());
+  phoneIconEl.replaceChildren(ICONS.phone());
+  byId("search-icon").replaceChildren(ICONS.search());
+  byId("nav-icon-overview").replaceChildren(ICONS.grid());
   byId("nav-icon-sessions").replaceChildren(ICONS.terminal());
+  byId("nav-icon-devices").replaceChildren(ICONS.devices());
+  byId("nav-icon-tailscale").replaceChildren(ICONS.globe());
   byId("nav-icon-nodes").replaceChildren(ICONS.nodes());
   byId("nav-icon-diagnostics").replaceChildren(ICONS.pulse());
-  byId("search-icon").replaceChildren(ICONS.search());
-  listRefreshBtn.replaceChildren(ICONS.refresh());
+  byId("nav-icon-prereqs").replaceChildren(ICONS.checklist());
+  byId("nav-icon-startup").replaceChildren(ICONS.power());
+  byId("nav-icon-unlock").replaceChildren(ICONS.lock());
+  byId("nav-icon-copy").replaceChildren(ICONS.copy());
+  byId("nav-icon-collapse").replaceChildren(ICONS.chevronsLeft());
   prereqCloseBtn.replaceChildren(ICONS.close());
   consoleAuthCloseBtn.replaceChildren(ICONS.close());
   pairCloseBtn.replaceChildren(ICONS.close());
   phoneModalCloseBtn.replaceChildren(ICONS.close());
   errorDismissBtn.replaceChildren(ICONS.close());
+
+  // Collapsed rail relies on native tooltips for the icon-only nav items.
+  for (const item of document.querySelectorAll<HTMLButtonElement>(".sidebar .nav-item")) {
+    if (!item.title) item.title = item.querySelector(".nav-label")?.textContent ?? "";
+  }
+  setSidebarCollapsed(loadSidebarCollapsed(), false);
 
   backTerminalBtn.addEventListener("click", () => {
     if (window.opener && !window.opener.closed) {
@@ -2420,6 +2524,8 @@ function initIconsAndEvents(): void {
   });
 
   document.addEventListener("keydown", (e) => {
+    const modalOpen = !prereqModal.hidden || !pairModal.hidden || !phoneModal.hidden || !consoleAuthModal.hidden;
+
     if (e.key === "Escape") {
       if (!prereqModal.hidden) closePrerequisitesModal();
       if (!pairModal.hidden) closePairModal();
@@ -2428,14 +2534,21 @@ function initIconsAndEvents(): void {
       return;
     }
 
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (!modalOpen) {
+        searchInput.focus();
+        searchInput.select();
+      }
+      return;
+    }
+
     const activeEl = document.activeElement;
     const isTyping =
       activeEl instanceof HTMLInputElement ||
       activeEl instanceof HTMLTextAreaElement ||
       activeEl instanceof HTMLSelectElement;
-    if (isTyping || !prereqModal.hidden || !pairModal.hidden || !phoneModal.hidden || !consoleAuthModal.hidden) {
-      return;
-    }
+    if (isTyping || modalOpen) return;
 
     if (e.key === "/" && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
@@ -2443,54 +2556,26 @@ function initIconsAndEvents(): void {
       return;
     }
     if (!e.ctrlKey && !e.metaKey && !e.altKey) {
-      const tabMap: Record<string, ConsoleTab> = {
-        "1": "devices",
-        "2": "sessions",
-        "3": "nodes",
-        "4": "diagnostics",
-      };
-      const targetTab = tabMap[e.key];
-      if (targetTab) {
-        state.activeTab = targetTab;
-        renderAll();
-        if (targetTab === "diagnostics" && state.diagnostics === null) void runDiagnostics();
-        return;
+      const targetTab = tabForShortcut(e.key);
+      if (targetTab) goToTab(targetTab);
+    }
+  });
+
+  searchInput.addEventListener("input", () => applySearch(searchInput.value));
+  searchInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !e.isComposing) {
+      if (searchInput.value) {
+        searchInput.value = "";
+        applySearch("");
       }
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-        const step = e.key === "ArrowDown" ? 1 : -1;
-        if (state.activeTab === "sessions" && state.sessions.length > 0) {
-          e.preventDefault();
-          const idx = Math.max(0, state.sessions.findIndex((s) => s.id === state.selectedSessionId));
-          const next = state.sessions[(idx + step + state.sessions.length) % state.sessions.length];
-          if (next) {
-            state.selectedSessionId = next.id;
-            renderList();
-            renderDetail();
-          }
-        } else if (state.activeTab === "devices" && state.devices.length > 0) {
-          e.preventDefault();
-          const idx = Math.max(0, state.devices.findIndex((d) => d.id === state.selectedDeviceId));
-          const next = state.devices[(idx + step + state.devices.length) % state.devices.length];
-          if (next) {
-            state.selectedDeviceId = next.id;
-            renderList();
-            renderDetail();
-          }
-        } else if (state.activeTab === "nodes" && state.nodes.length > 0) {
-          e.preventDefault();
-          const idx = Math.max(0, state.nodes.findIndex((n) => n.node_id === state.selectedNodeId));
-          const next = state.nodes[(idx + step + state.nodes.length) % state.nodes.length];
-          if (next) {
-            state.selectedNodeId = next.node_id;
-            renderList();
-            renderDetail();
-          }
-        }
-      }
+      searchInput.blur();
     }
   });
 
   phoneAccessBtn.addEventListener("click", () => {
+    void openPhoneAccessWizard(false);
+  });
+  tailscaleNavBtn.addEventListener("click", () => {
     void openPhoneAccessWizard(false);
   });
   phoneModalCloseBtn.addEventListener("click", closePhoneModal);
@@ -2508,21 +2593,6 @@ function initIconsAndEvents(): void {
     }
   });
 
-  pagePrevBtn.addEventListener("click", () => {
-    if (state.activeTab === "sessions" || state.activeTab === "devices" || state.activeTab === "nodes") {
-      pageState[state.activeTab].offset = Math.max(0, pageState[state.activeTab].offset - PAGE_LIMIT);
-      void refreshGatewayData();
-    }
-  });
-  pageNextBtn.addEventListener("click", () => {
-    if (state.activeTab === "sessions" || state.activeTab === "devices" || state.activeTab === "nodes") {
-      if (pageState[state.activeTab].hasMore) {
-        pageState[state.activeTab].offset += PAGE_LIMIT;
-        void refreshGatewayData();
-      }
-    }
-  });
-
   gwPowerBtn.addEventListener("click", () => {
     void toggleGatewayPower();
   });
@@ -2531,68 +2601,26 @@ function initIconsAndEvents(): void {
     void copyRemoteGatewayUrl();
   });
 
-  diagBtn.addEventListener("click", () => {
-    state.activeTab = "diagnostics";
-    renderAll();
-    void runDiagnostics();
-    detailPaneEl.scrollTo({ top: 0, behavior: "smooth" });
-  });
-
   themeBtn.addEventListener("click", () => {
     state.theme = nextTheme(state.theme);
     saveTheme(state.theme);
     applyTheme();
   });
 
-  const handleQuickLaunch = () => {
+  launchBtn.addEventListener("click", () => {
     void openRemoteInBrowser(null);
-  };
-  quickLaunchCard.addEventListener("click", handleQuickLaunch);
-  quickLaunchCard.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      handleQuickLaunch();
-    }
   });
-  qlPlayBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    handleQuickLaunch();
+
+  collapseBtn.addEventListener("click", () => {
+    setSidebarCollapsed(!appEl.classList.contains("is-collapsed"), true);
   });
 
   for (const btn of navButtons) {
     btn.addEventListener("click", () => {
       const tab = btn.dataset.tab as ConsoleTab | undefined;
-      if (!tab) return;
-      state.activeTab = tab;
-      state.searchQuery = "";
-      searchInput.value = "";
-      renderAll();
-      if (tab === "diagnostics" && state.diagnostics === null) {
-        void runDiagnostics();
-      }
+      if (tab) goToTab(tab);
     });
   }
-
-  listRefreshBtn.addEventListener("click", () => {
-    if (state.activeTab === "diagnostics") {
-      void runDiagnostics();
-    } else {
-      void refreshGatewayData();
-    }
-  });
-
-  searchInput.addEventListener("input", () => {
-    state.searchQuery = searchInput.value;
-    if (state.activeTab === "sessions" || state.activeTab === "devices" || state.activeTab === "nodes") {
-      pageState[state.activeTab].offset = 0;
-    }
-    renderList();
-    if (searchDebounceTimer !== null) window.clearTimeout(searchDebounceTimer);
-    searchDebounceTimer = window.setTimeout(() => {
-      searchDebounceTimer = null;
-      if (state.activeTab !== "diagnostics") void refreshGatewayData();
-    }, 200);
-  });
 
   startupToggleBtn.addEventListener("click", () => {
     void toggleStartupTask();
@@ -2611,14 +2639,10 @@ function initIconsAndEvents(): void {
     if (e.target === prereqModal) closePrerequisitesModal();
   });
 
-  pairDeviceBtn.addEventListener("click", () => {
-    void openPairNewDeviceModal();
-  });
   pairCloseBtn.addEventListener("click", closePairModal);
   pairModal.addEventListener("click", (e) => {
     if (e.target === pairModal) closePairModal();
   });
-
   consoleUnlockBtn.addEventListener("click", () => {
     void openConsoleAuthModal();
   });
@@ -2704,6 +2728,7 @@ async function bootstrap(): Promise<void> {
     startupCardEl.hidden = true;
     prereqsBtn.hidden = true;
     phoneAccessBtn.hidden = true;
+    tailscaleNavBtn.hidden = true;
   }
 
   await Promise.all([refreshGatewayData(), refreshStartupTaskState(), runDiagnostics()]);

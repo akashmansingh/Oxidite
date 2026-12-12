@@ -9,9 +9,13 @@
   </head>
   <body>
     <div id="app" class="console-app">
-      <!-- Top Header Bar -->
+      <!-- Top bar: 1px-divided cells, 48px tall -->
       <header class="topbar">
-        <div class="topbar-left">
+        <div class="tb-cell tb-logo" title="Oxidite Console" aria-hidden="true">
+          <span id="brand-icon" class="brand-icon"></span>
+        </div>
+
+        <div class="tb-cell tb-gateway">
           <button
             id="gw-power"
             class="power-switch"
@@ -25,43 +29,58 @@
           </button>
           <div class="gateway-ident">
             <div id="gw-title" class="gateway-title">oxidite-gateway</div>
-            <div id="gw-status" class="gateway-status is-disconnected">Disconnected</div>
+            <div id="gw-status" class="gateway-status is-disconnected">Offline</div>
           </div>
         </div>
 
-        <div class="topbar-actions">
-          <button
-            id="back-terminal"
-            class="btn btn-xs"
-            type="button"
-            title="Return to terminal workspace"
-            hidden
-          >
-            ← Terminal
-          </button>
-          <button
-            id="copy-gw"
-            class="icon-btn"
-            type="button"
-            title="Copy remote gateway URL"
-            aria-label="Copy remote gateway URL"
-          ></button>
-          <span id="copy-feedback" class="copy-feedback" role="status" aria-live="polite"></span>
-          <button
-            id="diag"
-            class="icon-btn"
-            type="button"
-            title="Run diagnostics and troubleshooter"
-            aria-label="Run diagnostics and troubleshooter"
-          ></button>
-          <button
-            id="theme"
-            class="icon-btn"
-            type="button"
-            title="Switch theme"
-            aria-label="Switch theme"
-          ></button>
-        </div>
+        <nav class="tb-cell tb-crumb" aria-label="Breadcrumb">
+          <span class="crumb-root">Console</span>
+          <span class="crumb-sep" aria-hidden="true">/</span>
+          <span id="crumb-current" class="crumb-current" aria-current="page">Overview</span>
+        </nav>
+
+        <div class="tb-fill"></div>
+
+        <button
+          id="back-terminal"
+          class="tb-cell tb-action"
+          type="button"
+          title="Return to terminal workspace"
+          hidden
+        >
+          <span class="tb-label">← Terminal</span>
+        </button>
+
+        <label class="tb-cell tb-search" for="search-input">
+          <span id="search-icon" class="search-icon" aria-hidden="true"></span>
+          <input
+            id="search-input"
+            class="search-input"
+            type="search"
+            placeholder="Search"
+            aria-label="Search sessions, devices and nodes"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <kbd class="kbd" aria-hidden="true">Ctrl K</kbd>
+        </label>
+
+        <button id="btn-launch" class="tb-cell tb-action" type="button" title="Open a new terminal in the browser">
+          <span id="launch-icon" class="tb-icon" aria-hidden="true"></span>
+          <span class="tb-label">Launch Terminal</span>
+        </button>
+
+        <button
+          id="btn-phone-access"
+          class="tb-cell tb-action is-primary"
+          type="button"
+          title="Enable private phone access and show a QR code"
+        >
+          <span id="phone-icon" class="tb-icon" aria-hidden="true"></span>
+          <span class="tb-label">Enable Phone (QR)</span>
+        </button>
+
+        <button id="theme" class="tb-cell tb-iconbtn" type="button" title="Switch theme" aria-label="Switch theme"></button>
       </header>
 
       <!-- Structured API Error Banner (hidden unless an actionable error occurs) -->
@@ -74,53 +93,60 @@
         </div>
       </div>
 
-      <!-- Main 3-Pane Body -->
       <div class="workspace">
-        <!-- Left Navigation Sidebar -->
-        <aside class="sidebar">
-          <div id="quick-launch" class="quick-launch-card" role="button" tabindex="0">
-            <div class="ql-icon" id="ql-icon" aria-hidden="true"></div>
-            <div class="ql-text">
-              <div class="ql-title">Launch Remote Instance</div>
-              <div class="ql-sub">Open in browser</div>
+        <!-- Grouped sidebar -->
+        <aside class="sidebar" aria-label="Console navigation">
+          <nav class="nav-scroll">
+            <div class="nav-group">
+              <button id="nav-overview" class="nav-item is-active" type="button" data-tab="overview">
+                <span class="nav-icon" id="nav-icon-overview" aria-hidden="true"></span>
+                <span class="nav-label">Overview</span>
+              </button>
+              <button id="nav-sessions" class="nav-item" type="button" data-tab="sessions">
+                <span class="nav-icon" id="nav-icon-sessions" aria-hidden="true"></span>
+                <span class="nav-label">Sessions</span>
+                <span class="nav-count" id="nav-count-sessions"></span>
+              </button>
+              <button id="nav-devices" class="nav-item" type="button" data-tab="devices">
+                <span class="nav-icon" id="nav-icon-devices" aria-hidden="true"></span>
+                <span class="nav-label">Devices</span>
+                <span class="nav-count" id="nav-count-devices"></span>
+              </button>
             </div>
-            <button
-              id="ql-play"
-              class="ql-play-btn"
-              type="button"
-              title="Open remote instance in browser"
-              aria-label="Open remote instance in browser"
-            ></button>
-          </div>
 
-          <nav class="nav-list" aria-label="Console sections">
-            <button id="nav-devices" class="nav-item" type="button" data-tab="devices">
-              <span class="nav-icon" id="nav-icon-devices" aria-hidden="true"></span>
-              <span class="nav-label">Devices</span>
-              <span class="nav-count" id="nav-count-devices"></span>
-            </button>
-            <button id="nav-sessions" class="nav-item is-active" type="button" data-tab="sessions">
-              <span class="nav-icon" id="nav-icon-sessions" aria-hidden="true"></span>
-              <span class="nav-label">Sessions</span>
-              <span class="nav-count" id="nav-count-sessions"></span>
-            </button>
-            <button id="nav-nodes" class="nav-item" type="button" data-tab="nodes">
-              <span class="nav-icon" id="nav-icon-nodes" aria-hidden="true"></span>
-              <span class="nav-label">Cluster Nodes</span>
-              <span class="nav-count" id="nav-count-nodes"></span>
-            </button>
-            <button id="nav-diagnostics" class="nav-item" type="button" data-tab="diagnostics">
-              <span class="nav-icon" id="nav-icon-diagnostics" aria-hidden="true"></span>
-              <span class="nav-label">Troubleshooter</span>
-              <span class="nav-count" id="nav-count-diagnostics"></span>
-            </button>
+            <div class="nav-group">
+              <div class="nav-heading">Networking</div>
+              <button id="nav-tailscale" class="nav-item" type="button" title="Private Tailscale Serve setup">
+                <span class="nav-icon" id="nav-icon-tailscale" aria-hidden="true"></span>
+                <span class="nav-label">Tailscale Serve</span>
+              </button>
+              <button id="nav-nodes" class="nav-item" type="button" data-tab="nodes">
+                <span class="nav-icon" id="nav-icon-nodes" aria-hidden="true"></span>
+                <span class="nav-label">Cluster Nodes</span>
+                <span class="nav-count" id="nav-count-nodes"></span>
+              </button>
+            </div>
+
+            <div class="nav-group">
+              <div class="nav-heading">System</div>
+              <button id="nav-diagnostics" class="nav-item" type="button" data-tab="diagnostics">
+                <span class="nav-icon" id="nav-icon-diagnostics" aria-hidden="true"></span>
+                <span class="nav-label">Diagnostics</span>
+                <span class="nav-count" id="nav-count-diagnostics"></span>
+              </button>
+              <button id="btn-prereqs" class="nav-item" type="button">
+                <span class="nav-icon" id="nav-icon-prereqs" aria-hidden="true"></span>
+                <span class="nav-label">Prerequisites</span>
+              </button>
+            </div>
           </nav>
 
-          <div class="sidebar-footer">
+          <div class="sidebar-bottom">
             <div id="startup-card" class="startup-card">
               <div class="startup-row">
+                <span class="nav-icon" id="nav-icon-startup" aria-hidden="true"></span>
                 <div class="startup-meta">
-                  <div class="startup-label">Windows logon startup</div>
+                  <div class="startup-label">Windows Startup</div>
                   <div id="startup-state-text" class="startup-sub">Checking...</div>
                 </div>
                 <button
@@ -128,6 +154,7 @@
                   class="startup-pill"
                   type="button"
                   aria-pressed="false"
+                  aria-label="Start gateway at Windows logon"
                   disabled
                 >
                   OFF
@@ -139,52 +166,26 @@
               </button>
             </div>
 
-            <button id="btn-phone-access" class="btn-primary btn-full" type="button">
-              Enable Phone Access (QR)
+            <button id="btn-console-unlock" class="nav-item" type="button" hidden>
+              <span class="nav-icon" id="nav-icon-unlock" aria-hidden="true"></span>
+              <span class="nav-label">Unlock with PIN</span>
             </button>
-            <button id="btn-pair-device" class="btn btn-full" type="button">
-              Pair New Device (QR)
+            <button id="copy-gw" class="nav-item" type="button" title="Copy remote gateway URL">
+              <span class="nav-icon" id="nav-icon-copy" aria-hidden="true"></span>
+              <span class="nav-label">Copy URL</span>
             </button>
-            <button id="btn-console-unlock" class="btn-subtle btn-full" type="button" hidden>
-              Unlock with Local PIN
-            </button>
-            <button id="btn-prereqs" class="btn-subtle btn-full" type="button">
-              Setup Prerequisites
+            <button id="btn-collapse" class="nav-item" type="button" aria-pressed="false" title="Collapse sidebar">
+              <span class="nav-icon" id="nav-icon-collapse" aria-hidden="true"></span>
+              <span class="nav-label">Collapse</span>
             </button>
           </div>
         </aside>
 
-        <!-- Middle Master List Column -->
-        <section class="list-pane" aria-label="Resource list">
-          <div class="list-header">
-            <h1 id="list-title" class="list-title">Sessions</h1>
-            <button id="list-refresh" class="icon-btn-sm" type="button" title="Refresh" aria-label="Refresh"></button>
-          </div>
-          <div class="search-wrap">
-            <span class="search-icon" id="search-icon" aria-hidden="true"></span>
-            <input
-              id="search-input"
-              class="search-input"
-              type="search"
-              placeholder="Search..."
-              autocomplete="off"
-              spellcheck="false"
-            />
-          </div>
-          <div id="filter-pills" class="filter-pills" role="group" aria-label="Filter items"></div>
-          <div id="item-list" class="item-list" role="listbox" aria-label="Items"></div>
-          <div id="list-pagination" class="list-pagination" hidden>
-            <span id="page-summary" class="page-summary">0 items</span>
-            <div class="page-controls">
-              <button id="page-prev" class="btn btn-xs" type="button" disabled>Prev</button>
-              <button id="page-next" class="btn btn-xs" type="button" disabled>Next</button>
-            </div>
-          </div>
-        </section>
-
-        <!-- Right Detail & Troubleshooter Pane -->
-        <main id="detail-pane" class="detail-pane" aria-live="polite"></main>
+        <!-- Main canvas: Overview or a table view, built with DOM APIs -->
+        <main id="detail-pane" class="canvas" aria-live="polite"></main>
       </div>
+
+      <span id="copy-feedback" class="copy-feedback" role="status" aria-live="polite"></span>
     </div>
 
     <!-- Prerequisites Confirmation Modal (Hidden by default, populated via pure DOM APIs) -->
