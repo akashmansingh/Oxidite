@@ -333,6 +333,8 @@ def main() -> int:
             console_page.on("response", lambda r: console_401_locked.append(r.url) if r.status == 401 else None)
 
             console_page.goto(f"{base}/console")
+            console_page.wait_for_selector("#btn-console-unlock:not([hidden])", timeout=10000)
+            console_page.click("#btn-console-unlock")
             console_page.wait_for_selector("#console-auth-modal:not([hidden])", timeout=10000)
             console_page.wait_for_timeout(1500)
             check("locked browser /console sends ZERO 401 polling requests", len(console_401_locked) == 0, console_401_locked)
@@ -344,7 +346,7 @@ def main() -> int:
             check("browser /console unlocked via shared Local Vault PIN", console_page.locator("#gw-status.is-connected").count() == 1)
             console_page.screenshot(path=str(out_dir / "03-console-dark.png"))
 
-            # Pitch-black dark vs pure-white light contrast toggle
+            # Dark vs light contrast toggle (Render-style console uses --canvas token)
             dark_bg = console_page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim()")
             console_page.click("#theme")
             console_page.wait_for_timeout(200)
@@ -354,7 +356,7 @@ def main() -> int:
 
             # Filter pills & tabs
             console_page.click("#nav-devices")
-            console_page.wait_for_timeout(400)
+            console_page.wait_for_timeout(600)
             check("Console Devices tab displays E2E-Desktop & filter pills", "E2E-Desktop" in console_page.locator("#detail-pane").inner_text() and console_page.locator(".filter-pills .filter-pill").count() >= 2)
 
             # Live QR pairing lifecycle: generate QR -> second context redeems -> QR auto-disables -> replay rejected!
@@ -419,7 +421,7 @@ def main() -> int:
             # Verify mobile /console hides desktop-only controls
             m_con = phone_ctx.new_page()
             m_con.goto(f"{base}/console")
-            m_con.wait_for_selector("#console-auth-modal:not([hidden])", timeout=8000)
+            m_con.wait_for_selector("#btn-console-unlock:not([hidden])", timeout=8000)
             check(
                 "mobile /console hides host-only desktop controls",
                 m_con.locator("#startup-card[hidden]").count() == 1
