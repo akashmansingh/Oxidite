@@ -2856,7 +2856,7 @@ function applyAuthenticatedToken(newToken: string, deviceIdHint: string | null =
   authPrompted = false;
   for (const t of tabs) {
     t.conn.setToken(newToken);
-    t.conn.reconnectNow();
+    if (t.a !== "ok") t.conn.reconnectNow();
   }
   void refresh();
   void loadChanges();
@@ -3267,25 +3267,38 @@ $("#console-btn").onclick = async () => {
   const isMobile =
     typeof matchMedia === "function" && matchMedia("(max-width: 900px), (pointer: coarse)").matches;
 
-  // On a local desktop/laptop, launch or focus the native Oxidite Desktop Console directly
+  // On a local desktop/laptop, always direct to the native Oxidite Desktop Console app
   // without navigating away from or detaching any active terminal session.
-  if (isLoopbackHost && !isMobile && token) {
+  if (isLoopbackHost && !isMobile) {
     try {
-      const res = await api<{ launched: boolean; reason?: string }>("/api/v1/runtime/open-console", {});
-      if (res.launched) {
-        $("#msg").textContent = "Opened Oxidite Desktop Console";
-        return;
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const resp = await fetch("/api/v1/runtime/open-console", {
+        method: "POST",
+        headers,
+        body: "{}",
+      });
+      if (resp.ok) {
+        const res = (await resp.json()) as { launched: boolean; reason?: string };
+        if (res.launched) {
+          $("#msg").textContent = "Opened Oxidite Desktop Console";
+          return;
+        }
       }
     } catch {
       // Fall through to opening Web Admin Console in a separate tab
     }
   }
 
-  // On mobile/remote (or when desktop binary is absent), open Web Admin Console in a new tab
-  // so active terminal WebSockets stay connected with zero detach.
+  // On mobile/remote (or if desktop binary is not installed), open responsive /console in a new tab
+  // so active terminal WebSockets NEVER detach.
   const win = window.open("/console", "_blank", "noopener");
   if (!win) {
-    location.assign("/console");
+    if (tabs.some((t) => t.b !== "down")) {
+      $("#msg").textContent = "Allow pop-ups to open Console in a new tab without detaching active sessions.";
+    } else {
+      location.assign("/console");
+    }
   }
 };
 

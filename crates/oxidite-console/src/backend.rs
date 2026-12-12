@@ -2465,6 +2465,7 @@ pub(crate) fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> 
             lp_window_name: *const u16,
         ) -> *mut std::ffi::c_void;
         fn ShowWindow(hwnd: *mut std::ffi::c_void, n_cmd_show: i32) -> i32;
+        fn BringWindowToTop(hwnd: *mut std::ffi::c_void) -> i32;
         fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
     }
 
@@ -2486,6 +2487,7 @@ pub(crate) fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> 
             let hwnd = FindWindowW(null(), title.as_ptr());
             if !hwnd.is_null() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = BringWindowToTop(hwnd);
                 let _ = SetForegroundWindow(hwnd);
             }
             let _ = CloseHandle(handle);
