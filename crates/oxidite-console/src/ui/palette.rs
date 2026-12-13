@@ -494,10 +494,17 @@ impl ConsoleApp {
         let mut hover: Option<usize> = None;
         egui::Area::new(egui::Id::new("palette_results"))
             .order(egui::Order::Foreground)
-            .fixed_pos(Pos2::new(screen.left(), top))
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, top))
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(p.bg_card)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 6,
+                        se: 6,
+                    })
                     .inner_margin(Margin::symmetric(24, 10))
                     .show(ui, |ui| {
                         let inner_w = (screen.width() - 48.0).clamp(300.0, 1040.0);

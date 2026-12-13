@@ -3609,9 +3609,13 @@ fn paint_button(
         (fill, fg, lerp_color(border, fg, hover_t * 0.25))
     } else {
         (
-            fill.gamma_multiply(0.55),
-            fg.gamma_multiply(0.5),
-            border.gamma_multiply(0.6),
+            fill.gamma_multiply(0.35),
+            if ui.visuals().dark_mode {
+                Color32::from_rgb(0x9E, 0xA4, 0xB0)
+            } else {
+                Color32::from_rgb(0x6B, 0x72, 0x80)
+            },
+            border.gamma_multiply(0.45),
         )
     };
     let dark_mode = ui.visuals().dark_mode;
