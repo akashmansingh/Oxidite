@@ -130,6 +130,7 @@ def main() -> int:
                     "OXIDITE_SETTINGS_PATH": str(tmp_dir / "settings.json"),
                     "OXIDITE_LOG_DIR": str(tmp_dir / "logs"),
                     "OXIDITE_ALLOW_LOCAL_PTY": "1",
+                    "OXIDITE_DISABLE_AUTO_TAILSCALE_ORIGIN": "1",
                 }
             )
             proc = subprocess.Popen(
