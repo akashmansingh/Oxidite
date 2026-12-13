@@ -95,8 +95,8 @@ Depends: libc6, libxkbcommon0, libgl1 | libegl1
 Recommends: tmux
 Description: Browser- and mobile-accessible terminal gateway and desktop console
  Oxidite runs persistent server-owned local PTY and native SSH terminal sessions
- behind a single-file Rust gateway (oxidited) with a low-RAM Tauri v2 control
- native Rust GPU control panel (oxidite-console).
+ behind a single-file Rust gateway (oxidited), plus a native Rust GPU control
+ panel (oxidite-console).
 CONTROL
 chmod 0644 "${PKG_ROOT}/DEBIAN/control"
 

@@ -259,7 +259,24 @@ if [ "$INSTALL_DEB" -eq 1 ]; then
     verify_sha256 "$DEB_PATH" "$ASSET_NAME" "$CHECKSUMS_URL" "$TMP_DIR"
     log "Installing ${ASSET_NAME} via apt/dpkg..."
     if command -v apt-get >/dev/null 2>&1; then
-        sudo apt-get install -y "$DEB_PATH"
+        # A stale package index makes apt 404 on dependencies such as tmux (it points at
+        # superseded .deb versions), so refresh it first. A failed refresh is not fatal: the
+        # install below still works from whatever the cache has.
+        log "Refreshing package index (apt-get update)..."
+        sudo apt-get update || log "Warning: 'apt-get update' failed; continuing with the cached index."
+        # Copy the package where the sandboxed '_apt' user can read it. Installing straight from
+        # a mktemp -d directory (mode 0700) logs "couldn't be accessed by user '_apt'" and
+        # silently falls back to running as root.
+        APT_DEB="/tmp/${ASSET_NAME}"
+        cp "$DEB_PATH" "$APT_DEB" && chmod 0644 "$APT_DEB" || APT_DEB="$DEB_PATH"
+        if ! sudo apt-get install -y "$APT_DEB"; then
+            log "Install with recommended packages failed; retrying without recommends (tmux is optional and only enables persistent SSH sessions)."
+            if ! sudo apt-get install -y --no-install-recommends "$APT_DEB"; then
+                [ "$APT_DEB" = "$DEB_PATH" ] || rm -f "$APT_DEB"
+                die "apt could not install ${ASSET_NAME}. Run 'sudo apt-get update && sudo apt-get install -f' and retry."
+            fi
+        fi
+        [ "$APT_DEB" = "$DEB_PATH" ] || rm -f "$APT_DEB"
     else
         sudo dpkg -i "$DEB_PATH"
     fi
