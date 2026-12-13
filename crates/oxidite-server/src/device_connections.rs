@@ -66,6 +66,16 @@ impl DeviceConnectionRegistry {
         true
     }
 
+    /// Whether `device_id` currently holds at least one live local connection.
+    pub fn is_connected(&self, device_id: Uuid) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .by_device
+            .get(&device_id)
+            .is_some_and(|ids| !ids.is_empty())
+    }
+
     /// Atomically unregisters a connection when it disconnects or terminates.
     pub fn unregister(&self, connection_id: u64) {
         let mut inner = self.inner.lock().unwrap();

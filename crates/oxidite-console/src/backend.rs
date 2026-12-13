@@ -794,6 +794,14 @@ pub(crate) fn stop_gateway_with_state(state: &ConsoleRuntimeState) -> FixActionR
 
 /// Parses `tailscale serve status --json` to extract the real `https://<machine>.ts.net` URL.
 pub(crate) fn detect_tailscale_serve_url() -> Option<String> {
+    let (st_ok, st_out, _) = run_capture("tailscale", &["status", "--json"]).ok()?;
+    if !st_ok || st_out.is_empty() {
+        return None;
+    }
+    let st_val: serde_json::Value = serde_json::from_str(&st_out).ok()?;
+    if st_val.get("BackendState").and_then(|v| v.as_str()) != Some("Running") {
+        return None;
+    }
     let (ok, stdout, _) = run_capture("tailscale", &["serve", "status", "--json"]).ok()?;
     if !ok || stdout.is_empty() {
         return None;
@@ -904,6 +912,221 @@ pub(crate) fn inspect_phone_access_status() -> PhoneAccessStatus {
     }
 }
 
+/// Masks a secret token for safe display while preserving its 4-character prefix (e.g. `oxg_`).
+pub(crate) fn mask_token(token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 4 {
+        return "•".repeat(chars.len());
+    }
+    let prefix: String = chars[..4].iter().collect();
+    let dots = "•".repeat((chars.len() - 4).clamp(8, 28));
+    format!("{prefix}{dots}")
+}
+
+fn extract_tailscale_login_url(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .find(|w| w.starts_with("https://login.tailscale.com/"))
+        .map(|u| {
+            u.trim_end_matches(['.', ',', ';', ')', '"', '\''])
+                .to_string()
+        })
+}
+
+fn inspect_tailscale_json_state() -> (Option<String>, Option<String>, Vec<String>) {
+    let Ok((true, json_out, _)) = run_capture("tailscale", &["status", "--json"]) else {
+        return (None, None, Vec::new());
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_out) else {
+        return (None, None, Vec::new());
+    };
+    let backend_state = val
+        .get("BackendState")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let auth_url = val
+        .get("AuthURL")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let health = val
+        .get("Health")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    (backend_state, auth_url, health)
+}
+
+#[cfg(windows)]
+fn find_tailscale_tray_exe() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from(r"C:\Program Files\Tailscale\tailscale-ipn.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\Tailscale\tailscale-ipn.exe"),
+    ];
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    if let Ok((true, out, _)) = run_capture("where.exe", &["tailscale"]) {
+        for line in out.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(tray) = PathBuf::from(trimmed)
+                .parent()
+                .map(|dir| dir.join("tailscale-ipn.exe"))
+                .filter(|p| p.is_file())
+            {
+                return Some(tray);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn is_tailscale_tray_running() -> bool {
+    run_capture(
+        "tasklist",
+        &["/FI", "IMAGENAME eq tailscale-ipn.exe", "/NH"],
+    )
+    .map(|(ok, out, _)| ok && out.to_ascii_lowercase().contains("tailscale-ipn.exe"))
+    .unwrap_or(false)
+}
+
+fn ensure_tailscale_tray_and_service_blocking(logs: &mut Vec<String>) {
+    #[cfg(windows)]
+    {
+        if !is_tailscale_tray_running() {
+            if let Some(ipn) = find_tailscale_tray_exe() {
+                match Command::new(&ipn).spawn() {
+                    Ok(_) => logs.push(format!("Launched Tailscale tray app ({}).", ipn.display())),
+                    Err(e) => logs.push(format!(
+                        "Could not launch Tailscale tray app ({}): {e}",
+                        ipn.display()
+                    )),
+                }
+            } else {
+                logs.push("Tailscale tray executable (tailscale-ipn.exe) was not found.".into());
+            }
+        }
+        if !inspect_phone_access_status().tailscale_logged_in
+            && let Ok((ok, out, err)) =
+                run_capture_timeout("sc.exe", &["start", "Tailscale"], Duration::from_secs(5))
+        {
+            let combined = combine_out_err(&out, &err);
+            if ok && !combined.trim().is_empty() {
+                logs.push(combined);
+            }
+        }
+        for _ in 0..10 {
+            if inspect_phone_access_status().tailscale_logged_in {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = logs;
+}
+
+/// Ensures the Tailscale tray/daemon is running and authenticated, then verifies `BackendState == "Running"`.
+pub(crate) fn ensure_tailscale_connected_blocking() -> (bool, String, String, PhoneAccessStatus) {
+    let mut logs = Vec::new();
+    let initial = inspect_phone_access_status();
+    if !initial.tailscale_installed {
+        return (
+            false,
+            "Tailscale is not installed yet. Install Tailscale from Prerequisites first.".into(),
+            String::new(),
+            initial,
+        );
+    }
+
+    ensure_tailscale_tray_and_service_blocking(&mut logs);
+    let after_tray = inspect_phone_access_status();
+    if after_tray.tailscale_logged_in {
+        return (
+            true,
+            "Tailscale connected.".into(),
+            logs.join("\n"),
+            after_tray,
+        );
+    }
+
+    match run_capture_timeout(
+        "tailscale",
+        &["up", "--timeout=8s"],
+        CMD_TAILSCALE_ACTION_TIMEOUT,
+    ) {
+        Ok((_ok, out, err)) => {
+            let combined = combine_out_err(&out, &err);
+            if !combined.trim().is_empty() {
+                logs.push(combined.clone());
+            }
+            if let Some(url) = extract_tailscale_login_url(&combined) {
+                let _ = open_url_in_default_browser(&url);
+                logs.push(format!("Opened Tailscale sign-in URL in browser: {url}"));
+            }
+        }
+        Err(e) => {
+            logs.push(format!("tailscale up failed: {e}"));
+        }
+    }
+
+    for _ in 0..4 {
+        if inspect_phone_access_status().tailscale_logged_in {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    let final_st = inspect_phone_access_status();
+    if final_st.tailscale_logged_in {
+        return (
+            true,
+            "Tailscale connected.".into(),
+            logs.join("\n"),
+            final_st,
+        );
+    }
+
+    let (backend_state, auth_url, health) = inspect_tailscale_json_state();
+    if let Some(url) = auth_url.as_deref() {
+        let _ = open_url_in_default_browser(url);
+        logs.push(format!("Tailscale login required — opened browser: {url}"));
+    }
+    let state_label = backend_state.as_deref().unwrap_or("Unknown");
+    if !health.is_empty() {
+        logs.push(format!(
+            "Tailscale health ({state_label}): {}",
+            health.join(" | ")
+        ));
+    }
+    let msg = match state_label {
+        "NeedsLogin" => {
+            "Tailscale needs sign-in. Complete login in the opened browser window or Tailscale tray icon, then re-run checks."
+                .into()
+        }
+        "NoState" => {
+            "Tailscale tray/service started, but state is still NoState. Sign in from the Tailscale system tray icon or check your network connection."
+                .into()
+        }
+        other => {
+            format!("Tailscale is still '{other}' (not Running). Check the Tailscale tray icon or output below.")
+        }
+    };
+    (false, msg, logs.join("\n"), final_st)
+}
+
 /// 1-click guided private Tailnet setup:
 /// 1. Ensures Tailscale is installed and signed in.
 /// 2. Enables `tailscale serve --bg <port>` (strictly private tailnet HTTPS).
@@ -930,39 +1153,23 @@ pub(crate) fn enable_phone_access_with_state(
     }
 
     if !initial.tailscale_logged_in {
-        match run_capture_timeout("tailscale", &["up"], CMD_TAILSCALE_ACTION_TIMEOUT) {
-            Ok((ok, out, err)) => {
-                let combined = combine_out_err(&out, &err);
-                if !combined.is_empty() {
-                    logs.push(combined);
-                }
-                if !ok {
-                    let st = inspect_phone_access_status();
-                    return EnablePhoneAccessResult {
-                        ok: false,
-                        message: "Complete Tailscale sign-in in your browser, then click Enable Phone Access again."
-                            .into(),
-                        remote_url: st.tailscale_serve_url.clone(),
-                        needs_https_certs: false,
-                        dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
-                        output: logs.join("\n"),
-                        status: st,
-                    };
-                }
-            }
-            Err(e) => {
-                let st = inspect_phone_access_status();
-                return EnablePhoneAccessResult {
-                    ok: false,
-                    message: format!("Could not sign in to Tailscale: {e}"),
-                    remote_url: st.tailscale_serve_url.clone(),
-                    needs_https_certs: false,
-                    dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
-                    output: logs.join("\n"),
-                    status: st,
-                };
-            }
+        let (ts_ok, ts_msg, ts_out, ts_st) = ensure_tailscale_connected_blocking();
+        if !ts_out.trim().is_empty() {
+            logs.push(ts_out);
         }
+        if !ts_ok {
+            return EnablePhoneAccessResult {
+                ok: false,
+                message: ts_msg,
+                remote_url: ts_st.tailscale_serve_url.clone(),
+                needs_https_certs: false,
+                dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
+                output: logs.join("\n"),
+                status: ts_st,
+            };
+        }
+    } else {
+        ensure_tailscale_tray_and_service_blocking(&mut logs);
     }
 
     // Enable private tailnet Serve HTTPS on the gateway loopback port
@@ -993,6 +1200,11 @@ pub(crate) fn enable_phone_access_with_state(
                     message: if needs_certs {
                         "Enable MagicDNS and HTTPS Certificates once in your Tailscale DNS Admin Console, then click Retry."
                             .into()
+                    } else if !combined.trim().is_empty() {
+                        format!(
+                            "Failed to enable Tailscale Serve HTTPS: {}",
+                            clean_cmd_error(&combined)
+                        )
                     } else {
                         "Failed to enable Tailscale Serve HTTPS.".into()
                     },
@@ -1349,45 +1561,19 @@ pub(crate) fn fix_diagnostic_issue_with_state(
             "Microsoft Edge WebView2 Runtime",
         ),
         "connect_tailscale" => {
-            match run_capture_timeout("tailscale", &["up"], CMD_TAILSCALE_ACTION_TIMEOUT) {
-                Ok((ok, out, err)) => FixActionResult {
-                    ok,
-                    message: if ok {
-                        "Tailscale connected.".into()
-                    } else {
-                        "Complete Tailscale sign-in in the browser window or check output.".into()
-                    },
-                    output: combine_out_err(&out, &err),
-                },
-                Err(e) => FixActionResult {
-                    ok: false,
-                    message: e,
-                    output: String::new(),
-                },
+            let (ok, message, output, _st) = ensure_tailscale_connected_blocking();
+            FixActionResult {
+                ok,
+                message,
+                output,
             }
         }
         "enable_tailscale_serve" => {
-            let (_, port) = gateway_host_port();
-            let port_str = port.to_string();
-            match run_capture_timeout(
-                "tailscale",
-                &["serve", "--bg", &port_str],
-                CMD_TAILSCALE_ACTION_TIMEOUT,
-            ) {
-                Ok((ok, out, err)) => FixActionResult {
-                    ok,
-                    message: if ok {
-                        format!("Enabled tailscale serve --bg {port}.")
-                    } else {
-                        "Failed to enable Tailscale Serve. Ensure HTTPS is enabled in Tailscale Admin Console.".into()
-                    },
-                    output: combine_out_err(&out, &err),
-                },
-                Err(e) => FixActionResult {
-                    ok: false,
-                    message: e,
-                    output: String::new(),
-                },
+            let res = enable_phone_access_with_state(state);
+            FixActionResult {
+                ok: res.ok,
+                message: res.message,
+                output: res.output,
             }
         }
         other => FixActionResult {
@@ -1457,7 +1643,6 @@ fn parse_schtasks_status(stdout: &str) -> String {
     "Ready".to_string()
 }
 
-#[cfg(windows)]
 fn clean_cmd_error(stderr: &str) -> String {
     let first = stderr
         .lines()
@@ -1536,10 +1721,19 @@ pub(crate) fn set_startup_task_enabled_blocking(enabled: bool) -> StartupTaskSta
     #[cfg(windows)]
     {
         let flag = if enabled { "/ENABLE" } else { "/DISABLE" };
-        let toggle_res = run_capture(
+        let mut toggle_res = run_capture(
             "schtasks.exe",
             &["/Change", "/TN", SCHEDULED_TASK_NAME, flag],
         );
+        if let Ok((false, _, ref stderr)) = toggle_res
+            && stderr.to_ascii_lowercase().contains("access is denied")
+        {
+            let ps_arg = format!(
+                "Start-Process schtasks.exe -ArgumentList '/Change','/TN','{SCHEDULED_TASK_NAME}','{flag}' -Verb RunAs -Wait -WindowStyle Hidden"
+            );
+            let _ = run_capture("powershell.exe", &["-NoProfile", "-Command", &ps_arg]);
+            toggle_res = Ok((true, String::new(), String::new()));
+        }
         let mut refreshed = query_startup_task_blocking();
 
         if let Ok((false, _, stderr)) = toggle_res {
@@ -1834,6 +2028,7 @@ pub(crate) fn open_url_in_default_browser(url: &str) -> Result<(), String> {
 // Native Host Controller Operations
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 fn write_clipboard_win32(text: &str) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -2090,5 +2285,21 @@ mod tests {
         assert!(a.starts_with("oxg_"));
         assert_eq!(a.len(), 68);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn masks_token_preserving_prefix_and_extracts_tailscale_login_url() {
+        let masked = mask_token("oxg_0123456789abcdef");
+        assert!(masked.starts_with("oxg_"));
+        assert!(!masked.contains("012345"));
+        assert_eq!(mask_token(""), "");
+
+        let url = extract_tailscale_login_url(
+            "To authenticate, visit:\n\n\thttps://login.tailscale.com/a/1234567890.\n",
+        );
+        assert_eq!(
+            url.as_deref(),
+            Some("https://login.tailscale.com/a/1234567890")
+        );
     }
 }

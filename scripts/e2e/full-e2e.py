@@ -130,6 +130,7 @@ def main() -> int:
                     "OXIDITE_SETTINGS_PATH": str(tmp_dir / "settings.json"),
                     "OXIDITE_LOG_DIR": str(tmp_dir / "logs"),
                     "OXIDITE_ALLOW_LOCAL_PTY": "1",
+                    "OXIDITE_DISABLE_AUTO_TAILSCALE_ORIGIN": "1",
                 }
             )
             proc = subprocess.Popen(
@@ -344,20 +345,20 @@ def main() -> int:
             console_page.screenshot(path=str(out_dir / "03-console-dark.png"))
 
             # Pitch-black dark vs pure-white light contrast toggle
-            dark_bg = console_page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--bg-detail').trim()")
+            dark_bg = console_page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim()")
             console_page.click("#theme")
             console_page.wait_for_timeout(200)
-            light_bg = console_page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--bg-detail').trim()")
-            check("Console dark (#000000) & light (#ffffff) palettes active", dark_bg == "#000000" and light_bg == "#ffffff", f"dark={dark_bg}, light={light_bg}")
+            light_bg = console_page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim()")
+            check("Console dark & light palettes active", dark_bg == "#0a0a0a" and light_bg == "#ffffff", f"dark={dark_bg}, light={light_bg}")
             console_page.click("#theme")  # back to dark
 
             # Filter pills & tabs
             console_page.click("#nav-devices")
             console_page.wait_for_timeout(400)
-            check("Console Devices tab displays E2E-Desktop & filter pills", "E2E-Desktop" in console_page.locator("#item-list").inner_text() and console_page.locator("#filter-pills .filter-pill").count() >= 2)
+            check("Console Devices tab displays E2E-Desktop & filter pills", "E2E-Desktop" in console_page.locator("#detail-pane").inner_text() and console_page.locator(".filter-pills .filter-pill").count() >= 2)
 
             # Live QR pairing lifecycle: generate QR -> second context redeems -> QR auto-disables -> replay rejected!
-            console_page.click("#btn-pair-device")
+            console_page.locator("#detail-pane button", has_text="Pair New Device").first.click()
             console_page.wait_for_selector("#pair-modal:not([hidden])", timeout=8000)
             console_page.wait_for_selector("#pair-modal .qr-frame svg", timeout=8000)
             pair_url = console_page.locator("#pair-modal .pairing-box").first.inner_text().strip()

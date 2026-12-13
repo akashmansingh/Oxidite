@@ -3,6 +3,7 @@
 mod api_client;
 mod backend;
 mod qr;
+mod theme;
 mod ui;
 
 use eframe::egui;

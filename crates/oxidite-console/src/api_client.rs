@@ -37,6 +37,48 @@ pub struct DeviceRecord {
     pub created_at_secs: u64,
     pub last_seen_at_secs: Option<u64>,
     pub revoked: bool,
+    /// Live-socket flag from `GET /api/v1/devices`; `None` when the gateway predates it.
+    #[serde(default)]
+    pub connected: Option<bool>,
+}
+
+/// Exact fleet counts from `GET /api/v1/overview` (absent on gateways that predate it).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OverviewRecord {
+    #[serde(default)]
+    pub sessions: OverviewSessions,
+    #[serde(default)]
+    pub devices: OverviewDevices,
+    #[serde(default)]
+    pub nodes: OverviewNodes,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OverviewSessions {
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub running: usize,
+    #[serde(default)]
+    pub detached: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OverviewDevices {
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub connected: usize,
+    #[serde(default)]
+    pub revoked: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OverviewNodes {
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub healthy: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -385,6 +427,13 @@ pub fn fetch_nodes(
         path.push_str(&url_encode_query(q));
     }
     http_json(gateway_url, "GET", &path, token, None)
+}
+
+pub fn fetch_overview(
+    gateway_url: &str,
+    token: Option<&str>,
+) -> Result<OverviewRecord, ApiClientError> {
+    http_json(gateway_url, "GET", "/api/v1/overview", token, None)
 }
 
 pub fn suspend_session(
