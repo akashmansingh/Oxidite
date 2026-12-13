@@ -714,13 +714,14 @@ impl ConsoleApp {
                 }
                 BgEvent::StartupStateReady(st) => {
                     self.startup_busy = false;
+                    if let Some(ref err) = st.error {
+                        self.error_banner = Some(("STARTUP".into(), err.clone()));
+                    }
                     self.startup_task = Some(st);
                 }
                 BgEvent::PhoneStatusReady(st) => {
                     self.phone_busy = false;
-                    if st.tailscale_serve_url.is_some() {
-                        self.remote_url = st.tailscale_serve_url.clone();
-                    }
+                    self.remote_url = st.tailscale_serve_url.clone();
                     let ready = st.ready;
                     self.phone_status = Some(st);
                     if ready {
@@ -1409,11 +1410,13 @@ impl ConsoleApp {
         let startup_view: (String, Tone, Option<NavAction>) = match &self.startup_task {
             None => ("…".into(), Tone::Idle, None),
             Some(_) if self.startup_busy => ("…".into(), Tone::Idle, None),
-            Some(st) if st.exists && st.enabled => {
-                ("ON".into(), Tone::Ok, Some(NavAction::StartupToggle(false)))
-            }
+            Some(st) if st.exists && st.enabled => (
+                "Enabled".into(),
+                Tone::Ok,
+                Some(NavAction::StartupToggle(false)),
+            ),
             Some(st) if st.exists => (
-                "OFF".into(),
+                "Disabled".into(),
                 Tone::Idle,
                 Some(NavAction::StartupToggle(true)),
             ),
@@ -3588,15 +3591,7 @@ fn startup_item(
     tone: Tone,
     collapsed: bool,
 ) -> egui::Response {
-    let resp = nav_item(
-        ui,
-        p,
-        Icon::Power,
-        "Windows Startup",
-        None,
-        false,
-        collapsed,
-    );
+    let resp = nav_item(ui, p, Icon::Power, "Startup", None, false, collapsed);
     if !collapsed {
         let rect = resp.rect.shrink2(Vec2::new(8.0, 0.0));
         let font = theme::font_bold(10.5);

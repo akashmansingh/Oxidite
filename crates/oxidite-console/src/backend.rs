@@ -794,6 +794,14 @@ pub(crate) fn stop_gateway_with_state(state: &ConsoleRuntimeState) -> FixActionR
 
 /// Parses `tailscale serve status --json` to extract the real `https://<machine>.ts.net` URL.
 pub(crate) fn detect_tailscale_serve_url() -> Option<String> {
+    let (st_ok, st_out, _) = run_capture("tailscale", &["status", "--json"]).ok()?;
+    if !st_ok || st_out.is_empty() {
+        return None;
+    }
+    let st_val: serde_json::Value = serde_json::from_str(&st_out).ok()?;
+    if st_val.get("BackendState").and_then(|v| v.as_str()) != Some("Running") {
+        return None;
+    }
     let (ok, stdout, _) = run_capture("tailscale", &["serve", "status", "--json"]).ok()?;
     if !ok || stdout.is_empty() {
         return None;
@@ -930,18 +938,51 @@ pub(crate) fn enable_phone_access_with_state(
     }
 
     if !initial.tailscale_logged_in {
-        match run_capture_timeout("tailscale", &["up"], CMD_TAILSCALE_ACTION_TIMEOUT) {
-            Ok((ok, out, err)) => {
-                let combined = combine_out_err(&out, &err);
-                if !combined.is_empty() {
-                    logs.push(combined);
+        #[cfg(windows)]
+        {
+            let ipn = PathBuf::from(r"C:\Program Files\Tailscale\tailscale-ipn.exe");
+            if ipn.is_file() {
+                let _ = std::process::Command::new(&ipn).spawn();
+                for _ in 0..4 {
+                    std::thread::sleep(Duration::from_millis(750));
+                    if inspect_phone_access_status().tailscale_logged_in {
+                        break;
+                    }
                 }
-                if !ok {
+            }
+        }
+        if !inspect_phone_access_status().tailscale_logged_in {
+            match run_capture_timeout("tailscale", &["up"], CMD_TAILSCALE_ACTION_TIMEOUT) {
+                Ok((ok, out, err)) => {
+                    let combined = combine_out_err(&out, &err);
+                    if !combined.is_empty() {
+                        logs.push(combined.clone());
+                    }
+                    if let Some(url) = combined
+                        .split_whitespace()
+                        .find(|w| w.starts_with("https://login.tailscale.com/"))
+                    {
+                        let _ = open_url_in_default_browser(url.trim_end_matches('.'));
+                    }
+                    if !ok {
+                        let st = inspect_phone_access_status();
+                        return EnablePhoneAccessResult {
+                            ok: false,
+                            message: "Complete Tailscale sign-in in your browser, then click Enable Phone Access again."
+                                .into(),
+                            remote_url: st.tailscale_serve_url.clone(),
+                            needs_https_certs: false,
+                            dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
+                            output: logs.join("\n"),
+                            status: st,
+                        };
+                    }
+                }
+                Err(e) => {
                     let st = inspect_phone_access_status();
                     return EnablePhoneAccessResult {
                         ok: false,
-                        message: "Complete Tailscale sign-in in your browser, then click Enable Phone Access again."
-                            .into(),
+                        message: format!("Could not start/sign in to Tailscale: {e}"),
                         remote_url: st.tailscale_serve_url.clone(),
                         needs_https_certs: false,
                         dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
@@ -949,18 +990,6 @@ pub(crate) fn enable_phone_access_with_state(
                         status: st,
                     };
                 }
-            }
-            Err(e) => {
-                let st = inspect_phone_access_status();
-                return EnablePhoneAccessResult {
-                    ok: false,
-                    message: format!("Could not sign in to Tailscale: {e}"),
-                    remote_url: st.tailscale_serve_url.clone(),
-                    needs_https_certs: false,
-                    dns_admin_url: TAILSCALE_DNS_ADMIN_URL.into(),
-                    output: logs.join("\n"),
-                    status: st,
-                };
             }
         }
     }
@@ -993,6 +1022,11 @@ pub(crate) fn enable_phone_access_with_state(
                     message: if needs_certs {
                         "Enable MagicDNS and HTTPS Certificates once in your Tailscale DNS Admin Console, then click Retry."
                             .into()
+                    } else if !combined.trim().is_empty() {
+                        format!(
+                            "Failed to enable Tailscale Serve HTTPS: {}",
+                            clean_cmd_error(&combined)
+                        )
                     } else {
                         "Failed to enable Tailscale Serve HTTPS.".into()
                     },
@@ -1536,10 +1570,19 @@ pub(crate) fn set_startup_task_enabled_blocking(enabled: bool) -> StartupTaskSta
     #[cfg(windows)]
     {
         let flag = if enabled { "/ENABLE" } else { "/DISABLE" };
-        let toggle_res = run_capture(
+        let mut toggle_res = run_capture(
             "schtasks.exe",
             &["/Change", "/TN", SCHEDULED_TASK_NAME, flag],
         );
+        if let Ok((false, _, ref stderr)) = toggle_res
+            && stderr.to_ascii_lowercase().contains("access is denied")
+        {
+            let ps_arg = format!(
+                "Start-Process schtasks.exe -ArgumentList '/Change','/TN','{SCHEDULED_TASK_NAME}','{flag}' -Verb RunAs -Wait -WindowStyle Hidden"
+            );
+            let _ = run_capture("powershell.exe", &["-NoProfile", "-Command", &ps_arg]);
+            toggle_res = Ok((true, String::new(), String::new()));
+        }
         let mut refreshed = query_startup_task_blocking();
 
         if let Ok((false, _, stderr)) = toggle_res {
