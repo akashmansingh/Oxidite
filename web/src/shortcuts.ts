@@ -29,6 +29,9 @@ export type ShortcutAction =
   | { type: "clear_buffer" }
   | { type: "toggle_raw" }
   | { type: "toggle_focus_mode" }
+  | { type: "search_scrollback" }
+  | { type: "command_palette" }
+  | { type: "open_help" }
   | { type: "font_zoom"; delta: -1 | 0 | 1 }
   | { type: "scroll_lines"; delta: number }
   | { type: "scroll_pages"; delta: number }
@@ -80,6 +83,8 @@ export function resolveTerminalShortcut(
       if (k === "z") return { type: "toggle_focus_mode" };
       if (k === "r") return { type: "toggle_raw" };
       if (k === "k") return { type: "clear_buffer" };
+      if (k === "f" || e.key === "/") return { type: "search_scrollback" };
+      if (e.key === "?") return { type: "open_help" };
       if (e.key === ",") return { type: "open_settings" };
       if (e.key >= "1" && e.key <= "9") return { type: "tab_index", index: Number(e.key) - 1 };
     }
@@ -110,6 +115,7 @@ export function resolveTerminalShortcut(
     if (k === "k" || e.code === "KeyK") return { type: "clear_buffer" };
     if (k === "l" || e.code === "KeyL") return { type: "toggle_raw" };
     if (k === "z" || e.code === "KeyZ") return { type: "toggle_focus_mode" };
+    if (k === "p" || e.code === "KeyP") return { type: "command_palette" };
     if (e.key === "," || e.key === "<" || e.code === "Comma") return { type: "open_settings" };
     if (e.key === "ArrowRight" || e.key === "ArrowDown") return { type: "focus_pane_next" };
     if (e.key === "ArrowLeft" || e.key === "ArrowUp") return { type: "focus_pane_prev" };
@@ -127,6 +133,8 @@ export function resolveTerminalShortcut(
   // 5. Safe Ctrl+Shift+<key> secondary bindings (scrollback + raw mode; avoids browser-reserved W/T/N/D)
   if (hasActiveTab && e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
     if (k === "l") return { type: "toggle_raw" };
+    if (k === "f") return { type: "search_scrollback" };
+    if (k === "p") return { type: "command_palette" };
     if (e.key === "ArrowUp") return { type: "scroll_lines", delta: -1 };
     if (e.key === "ArrowDown") return { type: "scroll_lines", delta: 1 };
     if (e.key === "PageUp") return { type: "scroll_pages", delta: -1 };
