@@ -153,6 +153,7 @@ pub struct ConsoleApp {
 
     error_banner: Option<(String, String)>,
     toast_msg: Option<(String, Instant)>,
+    token_revealed: bool,
 
     rename_device_id: Option<String>,
     rename_draft: String,
@@ -228,6 +229,7 @@ impl ConsoleApp {
             latency_text: None,
             error_banner: None,
             toast_msg: None,
+            token_revealed: false,
             rename_device_id: None,
             rename_draft: String::new(),
             confirm_kill_session_id: None,
@@ -890,7 +892,19 @@ impl ConsoleApp {
             self.trigger_poll_qr(gid);
         }
 
-        let repaint_after = if self.show_pair_modal || self.show_phone_modal {
+        let any_busy = self.gateway_busy
+            || self.refresh_in_flight
+            || self.diagnostics_busy
+            || self.fixing_issue_id.is_some()
+            || self.startup_busy
+            || self.latency_busy
+            || self.pair_qr_busy
+            || self.phone_busy
+            || self.prereq_busy;
+
+        let repaint_after = if any_busy {
+            Duration::from_millis(16)
+        } else if self.show_pair_modal || self.show_phone_modal {
             Duration::from_secs(1)
         } else {
             Duration::from_secs(5)
@@ -944,6 +958,9 @@ impl ConsoleApp {
         self.confirm_kill_session_id = None;
         self.confirm_revoke_device_id = None;
         self.rename_device_id = None;
+        if tab != ActiveTab::Overview {
+            self.token_revealed = false;
+        }
         if tab == ActiveTab::Diagnostics && self.diagnostics.is_none() {
             self.trigger_diagnostics();
         }
@@ -992,6 +1009,15 @@ impl ConsoleApp {
                 let logo =
                     Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new(48.0, bar.height()));
                 let logo_resp = ui.interact(logo, ui.id().with("tb_logo"), Sense::click());
+                let logo_h =
+                    ctx.animate_bool_responsive(logo_resp.id.with("h"), logo_resp.hovered());
+                if logo_h > 0.01 {
+                    painter.rect_filled(
+                        logo,
+                        CornerRadius::ZERO,
+                        lerp_color(Color32::TRANSPARENT, p.row_hover, logo_h),
+                    );
+                }
                 let mark = Rect::from_center_size(logo.center(), Vec2::splat(26.0));
                 painter.rect_filled(mark, CornerRadius::same(theme::RADIUS), p.accent);
                 theme::paint_icon(
@@ -1025,9 +1051,10 @@ impl ConsoleApp {
                 let title_font = theme::font_bold(13.0);
                 let status_font = theme::font(11.5);
                 let title_fit = theme::fit_text(ui, &title, &title_font, 190.0);
-                let text_w = theme::text_size(ui, &title_fit, &title_font)
-                    .x
-                    .max(theme::text_size(ui, status_txt, &status_font).x);
+                let text_w = theme::text_size(ui, &title_fit, &title_font).x.max(
+                    theme::text_size(ui, status_txt, &status_font).x
+                        + if self.gateway_busy { 16.0 } else { 0.0 },
+                );
                 let gw_w = 14.0 + 34.0 + 10.0 + text_w + 18.0;
                 let gw =
                     Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new(gw_w, bar.height()));
@@ -1040,28 +1067,33 @@ impl ConsoleApp {
                     ui.id().with("tb_switch"),
                     Sense::click(),
                 );
-                painter.rect_filled(
-                    switch,
-                    CornerRadius::same(9),
-                    if running { p.accent } else { p.switch_track },
-                );
-                if !running {
+                let knob_t = ctx.animate_bool_responsive(switch_resp.id.with("gw_knob"), running);
+                let sw_hover = ctx
+                    .animate_bool_responsive(switch_resp.id.with("gw_hov"), switch_resp.hovered());
+                let track_col = lerp_color(p.switch_track, p.accent, knob_t);
+                painter.rect_filled(switch, CornerRadius::same(9), track_col);
+                if !running || sw_hover > 0.01 {
+                    let stroke_col = lerp_color(
+                        if running {
+                            Color32::TRANSPARENT
+                        } else {
+                            p.border
+                        },
+                        p.text_muted,
+                        sw_hover * 0.7,
+                    );
                     painter.rect_stroke(
                         switch,
                         CornerRadius::same(9),
-                        Stroke::new(1.0_f32, p.border),
+                        Stroke::new(1.0_f32, stroke_col),
                         StrokeKind::Inside,
                     );
                 }
-                let knob_x = if running {
-                    switch.right() - 9.0
-                } else {
-                    switch.left() + 9.0
-                };
+                let knob_x = egui::lerp((switch.left() + 9.0)..=(switch.right() - 9.0), knob_t);
                 painter.circle_filled(
                     Pos2::new(knob_x, mid_y),
                     6.0,
-                    if running { p.accent_text } else { p.text_muted },
+                    lerp_color(p.text_muted, p.accent_text, knob_t),
                 );
                 let text_x = switch.right() + 10.0;
                 painter.text(
@@ -1071,13 +1103,31 @@ impl ConsoleApp {
                     title_font,
                     p.text,
                 );
-                painter.text(
-                    Pos2::new(text_x, mid_y + 8.0),
-                    Align2::LEFT_CENTER,
-                    status_txt,
-                    status_font,
-                    status_col,
-                );
+                if self.gateway_busy {
+                    let t_now = ctx.input(|i| i.time);
+                    paint_spinner(
+                        &painter,
+                        Pos2::new(text_x + 6.0, mid_y + 8.0),
+                        4.5,
+                        status_col,
+                        t_now,
+                    );
+                    painter.text(
+                        Pos2::new(text_x + 15.0, mid_y + 8.0),
+                        Align2::LEFT_CENTER,
+                        status_txt,
+                        status_font,
+                        status_col,
+                    );
+                } else {
+                    painter.text(
+                        Pos2::new(text_x, mid_y + 8.0),
+                        Align2::LEFT_CENTER,
+                        status_txt,
+                        status_font,
+                        status_col,
+                    );
+                }
                 vdiv(gw.right() - 0.5);
                 if switch_resp
                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -1122,8 +1172,14 @@ impl ConsoleApp {
                     Pos2::new(rx, bar.bottom()),
                 );
                 let theme_resp = ui.interact(theme_cell, ui.id().with("tb_theme"), Sense::click());
-                if theme_resp.hovered() {
-                    painter.rect_filled(theme_cell, CornerRadius::ZERO, p.row_hover);
+                let theme_h =
+                    ctx.animate_bool_responsive(theme_resp.id.with("h"), theme_resp.hovered());
+                if theme_h > 0.01 {
+                    painter.rect_filled(
+                        theme_cell,
+                        CornerRadius::ZERO,
+                        lerp_color(Color32::TRANSPARENT, p.row_hover, theme_h),
+                    );
                 }
                 theme::paint_icon(
                     &painter,
@@ -1134,7 +1190,7 @@ impl ConsoleApp {
                     },
                     theme_cell.center(),
                     17.0,
-                    p.text_secondary,
+                    lerp_color(p.text_secondary, p.text, theme_h),
                     1.8,
                 );
                 vdiv(theme_cell.left() + 0.5);
@@ -1190,8 +1246,14 @@ impl ConsoleApp {
                 );
                 let launch_resp =
                     ui.interact(launch_cell, ui.id().with("tb_launch"), Sense::click());
-                if launch_resp.hovered() {
-                    painter.rect_filled(launch_cell, CornerRadius::ZERO, p.row_hover);
+                let launch_h =
+                    ctx.animate_bool_responsive(launch_resp.id.with("h"), launch_resp.hovered());
+                if launch_h > 0.01 {
+                    painter.rect_filled(
+                        launch_cell,
+                        CornerRadius::ZERO,
+                        lerp_color(Color32::TRANSPARENT, p.row_hover, launch_h),
+                    );
                 }
                 theme::paint_icon(
                     &painter,
@@ -1206,7 +1268,7 @@ impl ConsoleApp {
                     Align2::LEFT_CENTER,
                     launch_label,
                     theme::font_bold(13.0),
-                    p.text,
+                    lerp_color(p.text, p.accent_fg, launch_h * 0.45),
                 );
                 vdiv(launch_cell.left() + 0.5);
                 if launch_resp
@@ -1911,12 +1973,15 @@ impl ConsoleApp {
                 },
             );
             let hovered = clickable && resp.hovered();
+            let hover_t = ui
+                .ctx()
+                .animate_bool_responsive(resp.id.with("tile_h"), hovered);
             theme::rect_border(
                 ui.painter(),
                 rect,
                 theme::RADIUS,
-                p.bg_card,
-                if hovered { p.text_muted } else { p.border },
+                lerp_color(p.bg_card, p.bg_card_hover, hover_t * 0.45),
+                lerp_color(p.border, p.text_muted, hover_t),
             );
             let inner_w = rect.width() - 32.0;
             let title_font = theme::font_bold(15.0);
@@ -1961,12 +2026,19 @@ impl ConsoleApp {
             let rect = tile_rect(tiles.len() + j);
             let resp = ui.interact(rect, ui.id().with(("dashed", which)), Sense::click());
             let hovered = resp.hovered();
+            let hover_t = ui
+                .ctx()
+                .animate_bool_responsive(resp.id.with("dashed_h"), hovered);
             let painter = ui.painter().clone();
-            if hovered {
-                painter.rect_filled(rect, CornerRadius::same(theme::RADIUS), p.accent_tint);
+            if hover_t > 0.01 {
+                painter.rect_filled(
+                    rect,
+                    CornerRadius::same(theme::RADIUS),
+                    lerp_color(Color32::TRANSPARENT, p.accent_tint, hover_t),
+                );
             }
-            theme::dashed_rect(&painter, rect, if hovered { p.accent_fg } else { p.border });
-            let fg = if hovered { p.accent_fg } else { p.text_muted };
+            theme::dashed_rect(&painter, rect, lerp_color(p.border, p.accent_fg, hover_t));
+            let fg = lerp_color(p.text_muted, p.accent_fg, hover_t);
             let font = theme::font_bold(14.0);
             let tw = theme::text_size(ui, label, &font).x;
             let start = rect.center().x - (tw + 14.0 + 8.0) / 2.0;
@@ -2005,6 +2077,107 @@ impl ConsoleApp {
         if pair {
             self.trigger_issue_qr(false);
         }
+
+        ui.add_space(16.0);
+        self.gateway_token_card(ui, p);
+    }
+
+    fn gateway_token_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let token = self.state.current_token();
+        Frame::new()
+            .fill(p.bg_card)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(CornerRadius::same(theme::RADIUS))
+            .inner_margin(Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Gateway Access Token")
+                                    .font(theme::font_bold(14.5))
+                                    .color(p.text),
+                            );
+                            pill_badge(
+                                ui,
+                                if self.token_revealed {
+                                    "Visible"
+                                } else {
+                                    "Masked"
+                                },
+                                p.idle_bg,
+                                p.idle_fg,
+                            );
+                        });
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(
+                                "Paste this token if the browser terminal asks to unlock or pair. Never sent in URLs.",
+                            )
+                            .font(theme::font(12.0))
+                            .color(p.text_muted),
+                        );
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(ref tok) = token {
+                            if flow_button(
+                                ui,
+                                p,
+                                "Copy Token",
+                                Some(Icon::Copy),
+                                BtnKind::Primary,
+                            )
+                            .clicked()
+                            {
+                                self.copy_text(ui.ctx(), tok, "Copied gateway token");
+                            }
+                            let toggle_label = if self.token_revealed { "Hide" } else { "Show" };
+                            if flow_button(ui, p, toggle_label, None, BtnKind::Secondary).clicked() {
+                                self.token_revealed = !self.token_revealed;
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                Frame::new()
+                    .fill(p.bg_input)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(theme::RADIUS))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if let Some(ref tok) = token {
+                            let shown = if self.token_revealed {
+                                tok.clone()
+                            } else {
+                                backend::mask_token(tok)
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(shown)
+                                        .font(theme::font_mono(13.0))
+                                        .color(if self.token_revealed {
+                                            p.accent_fg
+                                        } else {
+                                            p.text_secondary
+                                        }),
+                                )
+                                .selectable(self.token_revealed),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "Not generated yet — turn the Gateway switch ON in the top bar to generate gateway.token.",
+                                )
+                                .font(theme::font(12.5))
+                                .color(p.text_muted),
+                            );
+                        }
+                    });
+            });
     }
 
     fn search_chip(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2705,8 +2878,32 @@ impl ConsoleApp {
         if page_header(ui, p, "Diagnostics", Some((busy_label, Icon::Refresh))) {
             self.trigger_diagnostics();
         }
+        if self.diagnostics_busy || self.fixing_issue_id.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                let status_line = if let Some(ref fid) = self.fixing_issue_id {
+                    match fid.as_str() {
+                        "connect_tailscale" => "Launching Tailscale tray and verifying connection…",
+                        "enable_tailscale_serve" => "Configuring private Tailscale Serve HTTPS…",
+                        "start_gateway" => "Starting Oxidite gateway…",
+                        _ => "Applying diagnostic fix…",
+                    }
+                } else {
+                    "Running diagnostics checks…"
+                };
+                ui.label(
+                    RichText::new(status_line)
+                        .font(theme::font(12.5))
+                        .color(p.text_secondary),
+                );
+            });
+            ui.add_space(8.0);
+        }
         let Some(rep) = self.diagnostics.clone() else {
-            ui.label(RichText::new("Running checks…").color(p.text_muted));
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Running checks…").color(p.text_muted));
+            });
             return;
         };
         let avail = ui.available_width();
@@ -2881,10 +3078,13 @@ impl ConsoleApp {
                             .color(p.red),
                         );
                     } else if self.pair_qr_busy {
-                        ui.label(
-                            RichText::new("Generating 10-minute single-use pairing QR code...")
-                                .color(p.text_secondary),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Generating 10-minute single-use pairing QR code...")
+                                    .color(p.text_secondary),
+                            );
+                        });
                     } else if let Some(ref err) = self.pair_qr_err {
                         ui.label(RichText::new(err).color(p.red));
                     } else if let Some(ref live) = self.pair_qr {
@@ -2962,10 +3162,13 @@ impl ConsoleApp {
                     ui.add_space(10.0);
 
                     if self.phone_busy && self.phone_status.is_none() {
-                        ui.label(
-                            RichText::new("Inspecting Tailscale private tailnet & gateway...")
-                                .color(p.text_muted),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Inspecting Tailscale private tailnet & gateway...")
+                                    .color(p.text_muted),
+                            );
+                        });
                     } else if let Some(ref st) = self.phone_status {
                         phone_step_row(
                             ui,
@@ -3345,6 +3548,30 @@ fn btn_w(ui: &egui::Ui, label: &str) -> f32 {
     theme::text_size(ui, label, &theme::font_bold(12.5)).x + 22.0
 }
 
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Color32::from_rgba_unmultiplied(
+        (a.r() as f32 * inv + b.r() as f32 * t).round() as u8,
+        (a.g() as f32 * inv + b.g() as f32 * t).round() as u8,
+        (a.b() as f32 * inv + b.b() as f32 * t).round() as u8,
+        (a.a() as f32 * inv + b.a() as f32 * t).round() as u8,
+    )
+}
+
+fn paint_spinner(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32, time: f64) {
+    let start_angle = (time * 5.2) as f32;
+    let sweep = std::f32::consts::PI * 1.35;
+    let steps = 16;
+    let pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let a = start_angle + sweep * (i as f32 / steps as f32);
+            Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, color)));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_button(
     ui: &egui::Ui,
@@ -3358,8 +3585,13 @@ fn paint_button(
 ) {
     let enabled = ui.is_enabled();
     let hover = enabled && resp.hovered();
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    let hover_t = ui.ctx().animate_bool_responsive(resp.id.with("bh"), hover);
+    let press_t = ui
+        .ctx()
+        .animate_bool_responsive(resp.id.with("bp"), pressed);
     let (fill, fg, border) = if enabled {
-        (fill, fg, border)
+        (fill, fg, lerp_color(border, fg, hover_t * 0.25))
     } else {
         (
             fill.gamma_multiply(0.55),
@@ -3367,16 +3599,23 @@ fn paint_button(
             border.gamma_multiply(0.6),
         )
     };
+    let dark_mode = ui.visuals().dark_mode;
     let painter = ui.painter();
     let radius = CornerRadius::same(theme::RADIUS);
     painter.rect_filled(rect, radius, fill);
-    if hover {
-        let overlay = if ui.visuals().dark_mode {
-            Color32::from_white_alpha(16)
+    if hover_t > 0.01 {
+        let max_alpha = if dark_mode { 18.0 } else { 14.0 };
+        let alpha = (max_alpha * hover_t).round() as u8;
+        let overlay = if dark_mode {
+            Color32::from_white_alpha(alpha)
         } else {
-            Color32::from_black_alpha(12)
+            Color32::from_black_alpha(alpha)
         };
         painter.rect_filled(rect, radius, overlay);
+    }
+    if press_t > 0.01 {
+        let alpha = (20.0 * press_t).round() as u8;
+        painter.rect_filled(rect, radius, Color32::from_black_alpha(alpha));
     }
     painter.rect_stroke(
         rect,
@@ -3460,13 +3699,16 @@ fn filter_pill(ui: &mut egui::Ui, label: &str, active: bool, p: &Palette) -> egu
     let w = theme::text_size(ui, label, &font).x + 24.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
     let hover = resp.hovered();
-    let (fill, fg, border) = if active {
-        (p.accent_tint, p.accent_fg, p.accent_fg)
-    } else if hover {
-        (p.row_hover, p.text, p.text_muted)
-    } else {
-        (Color32::TRANSPARENT, p.text_secondary, p.border)
-    };
+    let hover_t = ui.ctx().animate_bool_responsive(resp.id.with("fph"), hover);
+    let active_t = ui
+        .ctx()
+        .animate_bool_responsive(resp.id.with("fpa"), active);
+    let base_fill = lerp_color(Color32::TRANSPARENT, p.row_hover, hover_t);
+    let fill = lerp_color(base_fill, p.accent_tint, active_t);
+    let base_fg = lerp_color(p.text_secondary, p.text, hover_t);
+    let fg = lerp_color(base_fg, p.accent_fg, active_t);
+    let base_border = lerp_color(p.border, p.text_muted, hover_t);
+    let border = lerp_color(base_border, p.accent_fg, active_t);
     theme::rect_border(ui.painter(), rect, theme::RADIUS, fill, border);
     ui.painter()
         .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
@@ -3503,19 +3745,28 @@ fn nav_item(
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
     let rect = outer.shrink2(Vec2::new(8.0, 0.0));
     let hovered = resp.hovered();
+    let hover_t = ui
+        .ctx()
+        .animate_bool_responsive(resp.id.with("nh"), hovered);
+    let active_t = ui.ctx().animate_bool_responsive(resp.id.with("na"), active);
     let painter = ui.painter();
-    if active {
-        painter.rect_filled(rect, CornerRadius::same(theme::RADIUS), p.accent_tint);
-    } else if hovered {
-        painter.rect_filled(rect, CornerRadius::same(theme::RADIUS), p.row_hover);
+    let bg_hover = lerp_color(Color32::TRANSPARENT, p.row_hover, hover_t);
+    let bg = lerp_color(bg_hover, p.accent_tint, active_t);
+    if bg.a() > 0 {
+        painter.rect_filled(rect, CornerRadius::same(theme::RADIUS), bg);
     }
-    let (fg, icon_col) = if active {
-        (p.accent_fg, p.accent_fg)
-    } else if hovered {
-        (p.text, p.text_secondary)
-    } else {
-        (p.text_secondary, p.text_muted)
-    };
+    if active_t > 0.05 {
+        let ind_h = (rect.height() - 12.0) * active_t;
+        let ind = Rect::from_center_size(
+            Pos2::new(rect.left() + 1.5, rect.center().y),
+            Vec2::new(3.0, ind_h),
+        );
+        painter.rect_filled(ind, CornerRadius::same(2), p.accent_fg);
+    }
+    let fg_hover = lerp_color(p.text_secondary, p.text, hover_t);
+    let fg = lerp_color(fg_hover, p.accent_fg, active_t);
+    let icon_hover = lerp_color(p.text_muted, p.text_secondary, hover_t);
+    let icon_col = lerp_color(icon_hover, p.accent_fg, active_t);
     if collapsed {
         theme::paint_icon(painter, icon, rect.center(), 17.0, icon_col, 1.7);
     } else {
