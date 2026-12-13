@@ -1058,3 +1058,95 @@ async fn test_secret_dirs_and_ntfs_ads_blocked_and_ssh_key_canonicalized() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn test_session_attachment_upload_sanitizes_filename_and_enforces_auth() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let manager = SessionManager::new();
+    let sid = manager
+        .create(
+            oxidite_proto::BackendSpec::LocalPty {
+                shell: None,
+                cwd: None,
+            },
+            oxidite_proto::TermSize { cols: 80, rows: 24 },
+        )
+        .await
+        .expect("spawn local pty for attachment test");
+
+    let token = "attach-test-secret".to_string();
+    let state = AppState {
+        manager: manager.clone(),
+        token: token.clone(),
+        static_dir: "web/dist".into(),
+        known_hosts: oxidite_ssh::KnownHostsStore::new(),
+        security: SecurityConfig::default(),
+        auth: UserStore::new(),
+        shares: oxidite_server::share::ShareStore::new(),
+        rate_limiter: RateLimiter::new(),
+        metrics: oxidite_server::metrics::MetricsCollector::new(),
+        node_id: "node-attach-test".into(),
+        directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
+        devices: oxidite_server::devices::DeviceStore::default(),
+        device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            create_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    // 1. Unauthenticated upload must return 401
+    let mut s_unauth = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req_unauth = format!(
+        "POST /api/v1/sessions/{sid}/attachments HTTP/1.1\r\nHost: {addr}\r\nX-Filename: note.txt\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+    );
+    s_unauth.write_all(req_unauth.as_bytes()).await.unwrap();
+    let mut raw_unauth = String::new();
+    s_unauth.read_to_string(&mut raw_unauth).await.unwrap();
+    assert!(
+        raw_unauth.starts_with("HTTP/1.1 401"),
+        "expected 401 on unauthenticated upload: {raw_unauth}"
+    );
+
+    // 2. Authenticated upload with traversal + NTFS ADS filename is sanitized and written safely
+    let payload = b"oxidite-attachment-bytes";
+    let mut s_ok = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req_ok = format!(
+        "POST /api/v1/sessions/{sid}/attachments HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: image/png\r\nX-Filename: ../../..%2Fscreen shot:ads.png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    s_ok.write_all(req_ok.as_bytes()).await.unwrap();
+    s_ok.write_all(payload).await.unwrap();
+    let mut raw_ok = String::new();
+    s_ok.read_to_string(&mut raw_ok).await.unwrap();
+    assert!(
+        raw_ok.starts_with("HTTP/1.1 200"),
+        "expected 200 on authenticated upload: {raw_ok}"
+    );
+    let (_, body_ok) = raw_ok.split_once("\r\n\r\n").unwrap();
+    let json: serde_json::Value = serde_json::from_str(body_ok).unwrap();
+    let saved_path = json["path"].as_str().expect("path string");
+    let filename = json["filename"].as_str().expect("filename string");
+    assert!(!filename.contains(".."), "traversal leaked: {filename}");
+    assert!(!filename.contains(':'), "NTFS ADS leaked: {filename}");
+    assert!(filename.ends_with(".png"), "extension lost: {filename}");
+    assert!(
+        !saved_path.contains(".oxidite"),
+        "must never store inside ~/.oxidite: {saved_path}"
+    );
+    assert_eq!(std::fs::read(saved_path).unwrap(), payload);
+
+    let _ = std::fs::remove_file(saved_path);
+    if let Some(handle) = manager.get(sid) {
+        let _ = handle.tx.send(oxidite_session::actor::ActorCmd::Kill).await;
+    }
+}
