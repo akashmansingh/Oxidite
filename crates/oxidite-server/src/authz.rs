@@ -47,6 +47,7 @@ pub enum Action {
     IssueDeviceGrant,
     ManageDevice { owner_matches: bool },
     ViewClusterNodes,
+    ViewOverview,
     AdminShutdown,
     ManageSettings,
     AccessWorkspace,
@@ -142,6 +143,7 @@ pub fn authorize(principal: &AuthPrincipal, action: Action) -> Result<(), ApiErr
         | Action::ListDevices
         | Action::IssueDeviceGrant
         | Action::ViewClusterNodes
+        | Action::ViewOverview
         | Action::ManageSettings
         | Action::AccessWorkspace
         | Action::ViewMetrics => Ok(()),
