@@ -25,6 +25,14 @@ import { icon, type IconName } from "./icons";
 import { installVisualViewportSync } from "./mobile-kbd-bar";
 import { createAgentLogoElement, formatTabLabel } from "./tab-label";
 import {
+  formatTerminalPath,
+  OXIDITE_PATH_MIME,
+  uploadSessionAttachment,
+} from "./attachments";
+import { collectBufferLines, findMatchesInLines, type SearchMatch } from "./term-search";
+import { decodeOsc52Write, detectLinksInLine } from "./term-links";
+import { loadSshPresets, removeSshPreset, saveSshPreset } from "./ssh-presets";
+import {
   buildPairShareUrl,
   buildSshAuthSpec,
   classifyGatewayStatus,
@@ -90,8 +98,12 @@ interface Tab {
   agentLabel: string | null;
   shellKind: string | null;
   hasWriterControl: boolean;
+  viewersCount: number;
+  needsAttention: boolean;
   /** Server-assigned id of this tab's current connection; null until `Attached` (or on older servers). */
   myClientId: string | null;
+  openFindBar: () => void;
+  insertPathToken: (rawPath: string) => void;
   /** Cleans up ResizeObserver and pending animation frames / timers on tab close. */
   cleanup: () => void;
   /** Forces a deferred blocks sync when returning to a visible blocks-mode tab. */
@@ -262,12 +274,34 @@ const stateText = (s: SessionState): string => {
   return stateName(s) === "Detached" ? "Running with no viewers" : stateName(s);
 };
 
+let toastTimer: number | undefined;
+function showToast(text: string, durationMs = 3400): void {
+  const elToast = document.getElementById("ox-toast");
+  if (!elToast) return;
+  elToast.textContent = text;
+  elToast.hidden = false;
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    elToast.hidden = true;
+  }, durationMs);
+}
+
 function paint(): void {
   const c = $("#chain");
   c.dataset.a = cur?.a ?? "retry";
   c.dataset.b = cur?.b ?? "ok";
   $("#node-t").textContent = cur ? tabCaption(cur, false).text : "host";
   $("#msg").textContent = cur?.msg ?? "No session open";
+  const presenceEl = document.getElementById("presence-pill");
+  if (presenceEl) {
+    if (cur && cur.b !== "down" && (cur.viewersCount > 1 || !cur.hasWriterControl)) {
+      const countTxt = cur.viewersCount > 1 ? `${cur.viewersCount} connected` : "Shared";
+      presenceEl.textContent = cur.hasWriterControl ? `${countTxt} · Writer` : `${countTxt} · Viewing`;
+      presenceEl.hidden = false;
+    } else {
+      presenceEl.hidden = true;
+    }
+  }
   $<HTMLButtonElement>("#reclaim").hidden = !(cur && !cur.hasWriterControl && cur.b !== "down");
   $("#off").textContent = cur ? `${(cur.conn.offset / 1024).toFixed(0)} KiB` : "";
   for (const t of tabs) if (!t.el.hidden) syncComposer(t);
@@ -324,6 +358,7 @@ function renderTabs(): void {
       b.setAttribute("role", "tab");
       b.setAttribute("aria-selected", String(t === cur || t === cur?.pair));
       b.dataset.b = t.b;
+      if (t.needsAttention) b.dataset.attn = "1";
       if (cur?.pair && (t === cur || t === cur.pair)) b.dataset.pair = "1";
       b.addEventListener("auxclick", (e) => {
         if (e.button === 1) requestCloseTab(t);
@@ -355,6 +390,8 @@ function select(t: Tab | null): void {
     const owner = tabs.find((x) => x.pair === t);
     if (owner) anchor = owner;
   }
+  if (t) t.needsAttention = false;
+  if (anchor) anchor.needsAttention = false;
   cur = anchor;
   focusedTab = t ?? anchor;
   $("#app").classList.remove("show-side");
@@ -498,9 +535,36 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       blocks.el.scrollTo({ top: blocks.el.scrollHeight, behavior: "smooth" });
     }
   };
+  // Scrollback search bar (Ctrl+Shift+F)
+  const findBar = el("div", "find-bar");
+  findBar.hidden = true;
+  const findInput = document.createElement("input");
+  findInput.type = "search";
+  findInput.placeholder = "Find in scrollback…";
+  findInput.setAttribute("aria-label", "Find in terminal scrollback");
+  const findCount = el("span", "find-count", "0/0");
+  const findCaseBtn = el("button", "find-btn", "Aa");
+  findCaseBtn.type = "button";
+  findCaseBtn.title = "Match case";
+  findCaseBtn.setAttribute("aria-pressed", "false");
+  const findRegexBtn = el("button", "find-btn", ".*");
+  findRegexBtn.type = "button";
+  findRegexBtn.title = "Regular expression";
+  findRegexBtn.setAttribute("aria-pressed", "false");
+  const findPrevBtn = el("button", "find-btn", "↑");
+  findPrevBtn.type = "button";
+  findPrevBtn.title = "Previous match";
+  const findNextBtn = el("button", "find-btn", "↓");
+  findNextBtn.type = "button";
+  findNextBtn.title = "Next match";
+  const findCloseBtn = el("button", "find-btn", "×");
+  findCloseBtn.type = "button";
+  findCloseBtn.title = "Close search (Esc)";
+  findBar.append(findInput, findCount, findCaseBtn, findRegexBtn, findPrevBtn, findNextBtn, findCloseBtn);
+
   pane.dataset.mode = "blocks";
   blocks.el.prepend(banner.element);
-  stage.append(blocks.el, screen, jumpTop, jumpBottom);
+  stage.append(findBar, blocks.el, screen, jumpTop, jumpBottom);
   pane.append(stage);
   $("#panes").append(pane);
   const { term, fit } = makeTerminal(screen, theme, {
@@ -600,7 +664,11 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     agentLabel: null,
     shellKind: initialShellKind,
     hasWriterControl: true,
+    viewersCount: 1,
+    needsAttention: false,
     myClientId: null,
+    openFindBar: () => {},
+    insertPathToken: () => {},
     pair: null,
     blocks,
     banner,
@@ -642,6 +710,10 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       updateLiveCwd(data.slice(2));
       return true;
     }
+    if (data.trim() && !data.startsWith("4;")) {
+      triggerTabAttention(tabCaption(tab, false).text, data.trim());
+      return true;
+    }
     return false;
   });
   term.parser.registerOscHandler(7, (data) => {
@@ -659,6 +731,195 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     }
     return false;
   });
+
+  // --- Scrollback Search (Ctrl+Shift+F) ---
+  let findMatches: SearchMatch[] = [];
+  let findIndex = -1;
+  let findCase = false;
+  let findRegex = false;
+  const selectFindMatch = (idx: number): void => {
+    if (findMatches.length === 0) {
+      findIndex = -1;
+      findCount.textContent = "0/0";
+      return;
+    }
+    findIndex = ((idx % findMatches.length) + findMatches.length) % findMatches.length;
+    const hit = findMatches[findIndex];
+    findCount.textContent = `${findIndex + 1}/${findMatches.length}`;
+    if (hit) {
+      if (pane.dataset.mode !== "raw") {
+        pane.dataset.mode = "raw";
+        fit.fit();
+      }
+      term.scrollToLine(Math.max(0, hit.row - 3));
+      term.select(hit.col, hit.row, hit.length);
+    }
+  };
+  const runFind = (jumpToLatest = true): void => {
+    const q = findInput.value;
+    if (!q) {
+      findMatches = [];
+      findIndex = -1;
+      findCount.textContent = "0/0";
+      term.clearSelection();
+      return;
+    }
+    const lines = collectBufferLines(term.buffer.active);
+    findMatches = findMatchesInLines(lines, q, { caseSensitive: findCase, regex: findRegex });
+    if (findMatches.length === 0) {
+      findIndex = -1;
+      findCount.textContent = "0/0";
+      term.clearSelection();
+      return;
+    }
+    selectFindMatch(jumpToLatest ? findMatches.length - 1 : 0);
+  };
+  findInput.addEventListener("input", () => runFind(true));
+  findInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (findMatches.length === 0) runFind(true);
+      else selectFindMatch(findIndex + (e.shiftKey ? -1 : 1));
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      findBar.hidden = true;
+      term.clearSelection();
+      focusTabPane(tab);
+    }
+  });
+  findCaseBtn.onclick = () => {
+    findCase = !findCase;
+    findCaseBtn.setAttribute("aria-pressed", String(findCase));
+    runFind(true);
+  };
+  findRegexBtn.onclick = () => {
+    findRegex = !findRegex;
+    findRegexBtn.setAttribute("aria-pressed", String(findRegex));
+    runFind(true);
+  };
+  findPrevBtn.onclick = () => selectFindMatch(findIndex - 1);
+  findNextBtn.onclick = () => selectFindMatch(findIndex + 1);
+  findCloseBtn.onclick = () => {
+    findBar.hidden = true;
+    term.clearSelection();
+    focusTabPane(tab);
+  };
+  tab.openFindBar = () => {
+    findBar.hidden = false;
+    findInput.focus();
+    findInput.select();
+    if (findInput.value) runFind(true);
+  };
+
+  // --- Clickable URLs & file:line stack-trace links (native xterm link provider) ---
+  term.registerLinkProvider({
+    provideLinks: (y, callback) => {
+      const lineText = term.buffer.active.getLine(y - 1)?.translateToString(true) ?? "";
+      const detected = detectLinksInLine(lineText, userSettings.detect_urls);
+      if (detected.length === 0) {
+        callback(undefined);
+        return;
+      }
+      callback(
+        detected.map((lnk) => ({
+          range: {
+            start: { x: lnk.start + 1, y },
+            end: { x: lnk.end, y },
+          },
+          text: lnk.text,
+          activate: () => {
+            if (lnk.kind === "url") {
+              window.open(lnk.target, "_blank", "noopener,noreferrer");
+            } else if (tab.id) {
+              const name = lnk.target.split(/[\\/]/).pop() ?? lnk.target;
+              void loadFilePreview(tab.id, lnk.target, name, lnk.line);
+            }
+          },
+        })),
+      );
+    },
+  });
+
+  // --- Write-only OSC 52 Clipboard (security: never allows remote clipboard reads) ---
+  term.parser.registerOscHandler(52, (data) => {
+    const decoded = decodeOsc52Write(data);
+    if (decoded !== null && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(decoded).then(
+        () => showToast("Copied to clipboard via OSC 52"),
+        () => {},
+      );
+      return true;
+    }
+    return false;
+  });
+
+  // --- Agent Attention Inbox: OSC 9/777 notifications & Bell ---
+  const triggerTabAttention = (title: string, body?: string): void => {
+    const inactive = tab !== cur && tab !== cur?.pair;
+    if (inactive || document.visibilityState === "hidden") {
+      tab.needsAttention = true;
+      renderTabs();
+    }
+    if (body) showToast(`${title}: ${body}`);
+    else if (title) showToast(title);
+    if (
+      document.visibilityState === "hidden" &&
+      typeof Notification !== "undefined" &&
+      Notification.permission === "granted"
+    ) {
+      try {
+        new Notification(title || "Oxidite", { body: body || `${tabCaption(tab, false).text} needs attention` });
+      } catch {
+        // Ignore browser notification restrictions
+      }
+    }
+  };
+  term.parser.registerOscHandler(777, (data) => {
+    if (!data.startsWith("notify;")) return false;
+    const parts = data.slice(7).split(";");
+    triggerTabAttention(parts[0] || "Notification", parts.slice(1).join(";"));
+    return true;
+  });
+  term.onBell(() => {
+    if (tab !== cur && tab !== cur?.pair) {
+      tab.needsAttention = true;
+      renderTabs();
+    }
+  });
+
+  // --- Mobile touch swipe-to-scroll in Raw / TUI mode ---
+  let touchStartY: number | null = null;
+  screen.addEventListener(
+    "touchstart",
+    (e) => {
+      if (pane.dataset.mode === "raw" && e.touches.length === 1) {
+        touchStartY = e.touches[0]?.clientY ?? null;
+      }
+    },
+    { passive: true },
+  );
+  screen.addEventListener(
+    "touchmove",
+    (e) => {
+      if (pane.dataset.mode !== "raw" || touchStartY === null || e.touches.length !== 1) return;
+      const y = e.touches[0]?.clientY ?? touchStartY;
+      const dy = touchStartY - y;
+      if (Math.abs(dy) >= 18) {
+        const linesDelta = Math.round(dy / 18);
+        term.scrollLines(linesDelta);
+        touchStartY = y;
+      }
+    },
+    { passive: true },
+  );
+  screen.addEventListener(
+    "touchend",
+    () => {
+      touchStartY = null;
+    },
+    { passive: true },
+  );
+
   const h: Handlers = {
     output: (b, done) => {
       if (pane.hidden) {
@@ -684,7 +945,10 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     },
     link: (l) => {
       if (l === "retry" && tab.a === "ok") logEvent(tab, "Lost the gateway");
-      if (l === "ok" && tab.a === "retry" && tab.msg !== "Connecting") logEvent(tab, "Back on the gateway");
+      if (l === "ok" && tab.a === "retry" && tab.msg !== "Connecting") {
+        logEvent(tab, "Back on the gateway");
+        showToast(`Reconnected · resumed cleanly at ${(tab.conn.offset / 1024).toFixed(0)} KiB`);
+      }
       tab.a = l;
       paint();
     },
@@ -739,7 +1003,8 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
         tab.banner.showRemote(tab.host);
       }
     },
-    presence: (writerId) => {
+    presence: (writerId, viewersCount) => {
+      tab.viewersCount = Math.max(1, viewersCount);
       // Older servers never report our id; fall back to "someone holds control" as before.
       const mine = writerId !== null && (tab.myClientId === null || writerId === tab.myClientId);
       if (writerId === null && tab.b !== "down") {
@@ -820,8 +1085,124 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       pane.dataset.scrollLocked = locked ? "1" : "0";
       term.options.disableStdin = locked;
     },
+    onAttach: () => triggerFileAttachForTab(tab),
     shouldTrimPaste: () => userSettings.trim_paste_whitespace,
   });
+
+  // Insert formatted path (or @relative/path for Claude Code / Codex) into active composer or raw PTY
+  const sendTextToTab = (text: string): void => {
+    if (!text) return;
+    if (pane.dataset.mode === "raw" || tab.composer.isRaw()) {
+      const hasNewline = text.includes("\n");
+      const payload =
+        hasNewline && term.modes.bracketedPasteMode ? `\x1b[200~${text}\x1b[201~` : text;
+      sendInput(payload);
+      term.focus();
+    } else {
+      tab.composer.insertText(text);
+      tab.composer.focus();
+    }
+  };
+  tab.insertPathToken = (rawPath: string) => {
+    const formatted = formatTerminalPath(rawPath, {
+      cwd: tab.cwd,
+      activeAgent: tab.activeAgent,
+      shellKind: tab.shellKind,
+    });
+    if (!formatted) return;
+    sendTextToTab(`${formatted} `);
+    showToast(`Inserted path: ${formatted}`);
+  };
+
+  // Drag-and-drop: accepts Worktree sidebar items (exact path) AND OS Explorer/Finder files (uploads -> host path)
+  const uploadAndInsertFiles = async (files: File[]): Promise<void> => {
+    if (!files.length) return;
+    if (!tab.id || !token) {
+      showToast("Open and connect a session before dropping files.");
+      return;
+    }
+    const inserted: string[] = [];
+    for (const file of files) {
+      try {
+        showToast(`Uploading ${file.name || "attachment"}…`, 6000);
+        const res = await uploadSessionAttachment(tab.id, token, file);
+        inserted.push(
+          formatTerminalPath(res.path, {
+            cwd: tab.cwd,
+            activeAgent: tab.activeAgent,
+            shellKind: tab.shellKind,
+          }),
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "File attachment failed");
+      }
+    }
+    if (inserted.length > 0) {
+      sendTextToTab(`${inserted.join(" ")} `);
+      showToast(`Attached ${inserted.length} file${inserted.length === 1 ? "" : "s"} to terminal`);
+    }
+  };
+
+  let dragDepth = 0;
+  pane.addEventListener("dragenter", (e) => {
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    if (dt.types.includes(OXIDITE_PATH_MIME) || dt.types.includes("Files")) {
+      e.preventDefault();
+      dragDepth += 1;
+      pane.classList.add("drop-active");
+    }
+  });
+  pane.addEventListener("dragover", (e) => {
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    if (dt.types.includes(OXIDITE_PATH_MIME) || dt.types.includes("Files")) {
+      e.preventDefault();
+      dt.dropEffect = "copy";
+    }
+  });
+  pane.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) pane.classList.remove("drop-active");
+  });
+  pane.addEventListener("drop", (e) => {
+    dragDepth = 0;
+    pane.classList.remove("drop-active");
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    const worktreePath = dt.getData(OXIDITE_PATH_MIME);
+    if (worktreePath) {
+      e.preventDefault();
+      tab.insertPathToken(worktreePath);
+      return;
+    }
+    if (dt.files && dt.files.length > 0) {
+      e.preventDefault();
+      void uploadAndInsertFiles(Array.from(dt.files));
+    }
+  });
+
+  // Clipboard image paste (Ctrl+V with copied screenshot -> upload PNG -> insert host path)
+  pane.addEventListener(
+    "paste",
+    (e) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const imageFiles: File[] = [];
+      for (const item of Array.from(items)) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) imageFiles.push(f);
+        }
+      }
+      if (imageFiles.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        void uploadAndInsertFiles(imageFiles);
+      }
+    },
+    { capture: true },
+  );
   pane.append(tab.composer.el);
   screen.addEventListener("click", () => {
     if (!tab.composer.isScrollLocked() && tab.composer.isRaw() && matchMedia("(max-width: 900px), (pointer: coarse)").matches) {
@@ -1746,6 +2127,15 @@ function executeShortcutAction(action: ShortcutAction): void {
     case "toggle_focus_mode":
       $("#app").classList.toggle("focus");
       return;
+    case "search_scrollback":
+      target?.openFindBar();
+      return;
+    case "command_palette":
+      openCommandPalette();
+      return;
+    case "open_help":
+      openShortcutsHelp();
+      return;
     case "font_zoom": {
       const nextSize =
         action.delta === 0 ? 14 : Math.min(28, Math.max(10, userSettings.font_size + action.delta));
@@ -1771,7 +2161,7 @@ function executeShortcutAction(action: ShortcutAction): void {
 window.addEventListener(
   "keydown",
   (e) => {
-    const anyDialogOpen = gate.open || vaultDlg.open || devicesDlg.open || settingsDlg.open || $<HTMLDialogElement>("#newdlg").open;
+    const anyDialogOpen = gate.open || vaultDlg.open || devicesDlg.open || settingsDlg.open || $<HTMLDialogElement>("#newdlg").open || $<HTMLDialogElement>("#sharedlg").open || $<HTMLDialogElement>("#cmd-dlg").open || $<HTMLDialogElement>("#help-dlg").open;
     if (anyDialogOpen) {
       if (leaderArmed) setLeaderArmed(false);
       return;
@@ -2123,7 +2513,7 @@ $("#fp-raw").onclick = () => {
   renderActiveFileView();
 };
 
-async function loadFilePreview(sessionId: string, filePath: string, name: string): Promise<void> {
+async function loadFilePreview(sessionId: string, filePath: string, name: string, highlightLine?: number): Promise<void> {
   const seq = ++fileLoadSeq;
   $("#fptitle").textContent = name;
   $("#fppath").textContent = filePath;
@@ -2144,11 +2534,18 @@ async function loadFilePreview(sessionId: string, filePath: string, name: string
       content: res.content,
       truncated: res.truncated,
       isMarkdown,
-      mode: isMarkdown ? "rendered" : "raw",
+      mode: isMarkdown && !highlightLine ? "rendered" : "raw",
     };
     $("#fptitle").textContent = res.name;
     $("#fppath").textContent = res.path;
     renderActiveFileView();
+    if (highlightLine && highlightLine > 0) {
+      const row = $("#filebody").querySelectorAll<HTMLElement>(".drow.preview")[highlightLine - 1];
+      if (row) {
+        row.classList.add("is-highlight");
+        row.scrollIntoView({ block: "center" });
+      }
+    }
   } catch (err) {
     if (seq !== fileLoadSeq) return;
     fileViewState = null;
@@ -2176,8 +2573,14 @@ async function renderFsDir(container: HTMLElement, sessionId: string, dirPath?: 
   for (const item of res.entries) {
     if (item.is_dir) {
       const wrap = el("div");
+      const rowWrap = el("div", "fs-item-wrap");
       const btn = el("button", "fs-row fs-dir");
       btn.type = "button";
+      btn.draggable = true;
+      btn.addEventListener("dragstart", (ev) => {
+        ev.dataTransfer?.setData(OXIDITE_PATH_MIME, item.path);
+        ev.dataTransfer?.setData("text/plain", item.path);
+      });
       let chev = icon("chevronRight");
       const folderIcon = icon("folder");
       const nameSpan = el("span", "fs-name", item.name);
@@ -2200,11 +2603,25 @@ async function renderFsDir(container: HTMLElement, sessionId: string, dirPath?: 
           }
         }
       };
-      wrap.append(btn, children);
+      const dirIns = el("button", "fs-insert-btn", "↵");
+      dirIns.type = "button";
+      dirIns.title = `Insert folder path (${item.name})`;
+      dirIns.onclick = (ev) => {
+        ev.stopPropagation();
+        activeFocusTab()?.insertPathToken(item.path);
+      };
+      rowWrap.append(btn, dirIns);
+      wrap.append(rowWrap, children);
       list.append(wrap);
     } else {
+      const rowWrap = el("div", "fs-item-wrap");
       const row = el("button", "fs-row fs-file");
       row.type = "button";
+      row.draggable = true;
+      row.addEventListener("dragstart", (ev) => {
+        ev.dataTransfer?.setData(OXIDITE_PATH_MIME, item.path);
+        ev.dataTransfer?.setData("text/plain", item.path);
+      });
       row.append(icon("file"), el("span", "fs-name", item.name));
       row.onclick = () => {
         for (const prev of $("#fstree").querySelectorAll(".fs-row.is-active")) {
@@ -2213,7 +2630,15 @@ async function renderFsDir(container: HTMLElement, sessionId: string, dirPath?: 
         row.classList.add("is-active");
         void loadFilePreview(sessionId, item.path, item.name);
       };
-      list.append(row);
+      const ins = el("button", "fs-insert-btn", "↵");
+      ins.type = "button";
+      ins.title = `Insert path into terminal / agent (${item.name})`;
+      ins.onclick = (ev) => {
+        ev.stopPropagation();
+        activeFocusTab()?.insertPathToken(item.path);
+      };
+      rowWrap.append(row, ins);
+      list.append(rowWrap);
     }
   }
 }
@@ -2268,9 +2693,48 @@ for (const [sel, v, dir] of [
   };
 }
 
+function renderSshPresets(): void {
+  const wrap = $("#ssh-presets-wrap");
+  const listEl = $("#ssh-presets-list");
+  const presets = loadSshPresets();
+  wrap.hidden = presets.length === 0;
+  listEl.replaceChildren(
+    ...presets.map((p) => {
+      const chip = el("span", "ssh-preset-chip");
+      const labelBtn = el("button", "", `${p.user}@${p.host}${p.port !== 22 ? `:${p.port}` : ""}`);
+      labelBtn.type = "button";
+      labelBtn.style.border = "0";
+      labelBtn.style.background = "transparent";
+      labelBtn.style.color = "inherit";
+      labelBtn.style.cursor = "pointer";
+      labelBtn.onclick = () => {
+        const form = $<HTMLFormElement>("#newdlg form");
+        $<HTMLInputElement>("#k-ssh").checked = true;
+        (form.elements.namedItem("host") as HTMLInputElement).value = p.host;
+        (form.elements.namedItem("port") as HTMLInputElement).value = String(p.port);
+        (form.elements.namedItem("user") as HTMLInputElement).value = p.user;
+        sshAuthSel.value = p.auth_kind;
+        syncSshAuthFields();
+        if (p.key_path) (form.elements.namedItem("key_path") as HTMLInputElement).value = p.key_path;
+        (form.elements.namedItem("tmux") as HTMLInputElement).checked = p.tmux;
+      };
+      const del = el("button", "ssh-preset-del", "×");
+      del.type = "button";
+      del.setAttribute("aria-label", `Remove ${p.id}`);
+      del.onclick = () => {
+        removeSshPreset(p.id);
+        renderSshPresets();
+      };
+      chip.append(labelBtn, del);
+      return chip;
+    }),
+  );
+}
+
 $("#new").onclick = () => {
   if (!shellsProbed && token) void probeShellCapabilities();
   applyShellAvailabilityUi();
+  renderSshPresets();
   $<HTMLDialogElement>("#newdlg").showModal();
 };
 
@@ -2284,6 +2748,10 @@ function syncSshAuthFields(): void {
 sshAuthSel.onchange = syncSshAuthFields;
 syncSshAuthFields();
 
+function sshAuthKind(v: string): "password" | "publickey" | "interactive" {
+  return v === "publickey" || v === "interactive" ? v : "password";
+}
+
 $<HTMLDialogElement>("#newdlg").onclose = () => {
   const dlg = $<HTMLDialogElement>("#newdlg");
   if (dlg.returnValue !== "go") {
@@ -2294,6 +2762,14 @@ $<HTMLDialogElement>("#newdlg").onclose = () => {
     s = (k: string): string => String(f.get(k) ?? "");
   const cwd = s("cwd").trim() || null;
   if (s("kind") === "ssh") {
+    saveSshPreset({
+      host: s("host").trim(),
+      port: Number(s("port")) || 22,
+      user: s("user").trim(),
+      auth_kind: sshAuthKind(s("auth_kind")),
+      key_path: s("key_path").trim() || undefined,
+      tmux: Boolean(f.get("tmux")),
+    });
     const auth = buildSshAuthSpec(s("auth_kind"), s("pw"), s("key_path"), s("passphrase"));
     openTab(
       {
@@ -3028,6 +3504,209 @@ const reclaimControl = (): void => {
 };
 $("#msg").onclick = reclaimControl;
 $("#reclaim").onclick = reclaimControl;
+
+
+// --- Milestone 2 & 3 Interactive Controllers: Attach, Share, Command Palette & Help ---
+let attachTargetTab: Tab | null = null;
+const attachInput = $<HTMLInputElement>("#attach-file-input");
+
+function triggerFileAttachForTab(target: Tab | null): void {
+  if (!target?.id || !token) {
+    showToast("Open a session first to attach files.");
+    return;
+  }
+  attachTargetTab = target;
+  attachInput.value = "";
+  attachInput.click();
+}
+
+attachInput.onchange = async () => {
+  const files = attachInput.files ? Array.from(attachInput.files) : [];
+  const target = attachTargetTab ?? activeFocusTab();
+  attachTargetTab = null;
+  if (!files.length || !target?.id || !token) return;
+  for (const file of files) {
+    try {
+      showToast(`Uploading ${file.name || "attachment"}…`, 6000);
+      const res = await uploadSessionAttachment(target.id, token, file);
+      target.insertPathToken(res.path);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Upload failed");
+    }
+  }
+};
+
+$("#attach-btn").onclick = () => triggerFileAttachForTab(activeFocusTab());
+$("#term-find-btn").onclick = () => activeFocusTab()?.openFindBar();
+$("#file-insert-path").onclick = () => {
+  if (!fileViewState?.path) return;
+  const target = activeFocusTab();
+  if (!target) {
+    showToast("Open a terminal session first.");
+    return;
+  }
+  target.insertPathToken(fileViewState.path);
+};
+
+// Live Session Share dialog (POST /api/v1/sessions/:id/share & DELETE /api/v1/shares/:token)
+interface ActiveShareEntry {
+  token: string;
+  url: string;
+  mode: string;
+  expiresInSecs: number;
+}
+const activeShares = new Map<string, ActiveShareEntry[]>();
+const shareDlg = $<HTMLDialogElement>("#sharedlg");
+
+function renderShareList(sessionId: string): void {
+  const listEl = $("#share-active-list");
+  const items = activeShares.get(sessionId) ?? [];
+  if (items.length === 0) {
+    listEl.replaceChildren(el("p", "note", "No active share links created from this browser yet."));
+    return;
+  }
+  listEl.replaceChildren(
+    ...items.map((item) => {
+      const card = el("div", "share-item");
+      const meta = el("div", "share-item-meta");
+      meta.append(el("span", "", `${item.mode === "writer" ? "Interactive" : "Read-Only"} · ${Math.round(item.expiresInSecs / 60)}m TTL`));
+      const acts = el("div", "row");
+      const copyBtn = el("button", "btn alt", "Copy Link");
+      copyBtn.type = "button";
+      copyBtn.onclick = () => {
+        void navigator.clipboard?.writeText(item.url).then(
+          () => showToast("Copied live share link"),
+          () => showToast("Copy failed"),
+        );
+      };
+      const revBtn = el("button", "btn alt", "Revoke");
+      revBtn.type = "button";
+      revBtn.onclick = async () => {
+        try {
+          await api(`/api/v1/shares/${encodeURIComponent(item.token)}`, undefined, "DELETE");
+          activeShares.set(
+            sessionId,
+            (activeShares.get(sessionId) ?? []).filter((x) => x.token !== item.token),
+          );
+          renderShareList(sessionId);
+          showToast("Share link revoked — guests disconnect within 5s");
+        } catch {
+          showToast("Could not revoke share link");
+        }
+      };
+      acts.append(copyBtn, revBtn);
+      card.append(meta, el("div", "share-item-url", item.url), acts);
+      return card;
+    }),
+  );
+}
+
+$("#share-btn").onclick = () => {
+  const target = activeFocusTab();
+  if (!target?.id || !token) {
+    showToast("Open an active session first to share it.");
+    return;
+  }
+  $("#share-err").hidden = true;
+  renderShareList(target.id);
+  shareDlg.showModal();
+};
+
+$("#share-create-btn").onclick = async () => {
+  const target = activeFocusTab();
+  if (!target?.id || !token) return;
+  const errEl = $("#share-err");
+  errEl.hidden = true;
+  const mode = $<HTMLSelectElement>("#share-mode").value;
+  const ttl_secs = Number($<HTMLSelectElement>("#share-ttl").value) || 3600;
+  try {
+    const res = await api<{ token: string; mode: string; expires_in_secs: number }>(
+      `/api/v1/sessions/${encodeURIComponent(target.id)}/share`,
+      { mode, ttl_secs },
+    );
+    const shareUrl = `${location.origin}/#token=${encodeURIComponent(res.token)}&session=${encodeURIComponent(target.id)}`;
+    const prev = activeShares.get(target.id) ?? [];
+    activeShares.set(target.id, [{ token: res.token, url: shareUrl, mode: res.mode, expiresInSecs: res.expires_in_secs }, ...prev]);
+    renderShareList(target.id);
+    void navigator.clipboard?.writeText(shareUrl).catch(() => {});
+    showToast("Share link generated & copied to clipboard");
+  } catch (err) {
+    errEl.textContent = err instanceof Error ? err.message : "Could not create share link.";
+    errEl.hidden = false;
+  }
+};
+
+// Terminal Command Palette (Ctrl+Shift+P)
+const cmdDlg = $<HTMLDialogElement>("#cmd-dlg");
+const cmdInput = $<HTMLInputElement>("#cmd-input");
+const cmdList = $("#cmd-list");
+
+function renderCommandPalette(query: string): void {
+  const q = query.trim().toLowerCase();
+  const entries: Array<{ label: string; hint: string; run: () => void }> = [
+    { label: "New Session (Local / SSH)", hint: "Alt+Shift+N", run: () => $("#new").click() },
+    { label: "Split Terminal Right", hint: "Alt+Shift+D", run: () => splitActiveTerminal("h") },
+    { label: "Split Terminal Down", hint: "Alt+Shift+S", run: () => splitActiveTerminal("v") },
+    { label: "Unsplit Panes (Keep Both Running)", hint: "Alt+Shift+U", run: () => unsplitActiveTerminal() },
+    { label: "Search Scrollback", hint: "Ctrl+Shift+F", run: () => activeFocusTab()?.openFindBar() },
+    { label: "Attach File / Screenshot to Terminal", hint: "Drop / Ctrl+V", run: () => triggerFileAttachForTab(activeFocusTab()) },
+    { label: "Share Live Session Link", hint: "Viewer / Writer", run: () => $("#share-btn").click() },
+    { label: "Toggle Raw / Command Blocks Mode", hint: "Alt+Shift+L", run: () => executeShortcutAction({ type: "toggle_raw" }) },
+    { label: "Toggle Focus Mode", hint: "Alt+Shift+Z", run: () => $("#fs").click() },
+    { label: "Browse Worktree Files", hint: "Sidebar", run: () => switchSidebar("files") },
+    { label: "Open Admin Console", hint: "Desktop / Web", run: () => $("#console-btn").click() },
+    { label: "Open Settings", hint: "Ctrl+,", run: () => openSettings() },
+    { label: "Keyboard Shortcuts Cheat Sheet", hint: "Ctrl+B ?", run: () => openShortcutsHelp() },
+  ];
+  for (const t of tabs) {
+    const cap = tabCaption(t, false).text;
+    entries.push({ label: `Switch Tab: ${cap}`, hint: t.cwd ?? t.host, run: () => select(t) });
+  }
+  const filtered = entries.filter((e) => !q || e.label.toLowerCase().includes(q) || e.hint.toLowerCase().includes(q));
+  cmdList.replaceChildren(
+    ...(filtered.length
+      ? filtered.map((entry) => {
+          const btn = el("button", "cmd-row");
+          btn.type = "button";
+          btn.append(el("span", "", entry.label), el("small", "", entry.hint));
+          btn.onclick = () => {
+            cmdDlg.close();
+            entry.run();
+          };
+          return btn;
+        })
+      : [el("p", "note", "No matching commands or tabs.")]),
+  );
+}
+
+function openCommandPalette(): void {
+  cmdInput.value = "";
+  renderCommandPalette("");
+  if (!cmdDlg.open) cmdDlg.showModal();
+  cmdInput.focus();
+}
+cmdInput.addEventListener("input", () => renderCommandPalette(cmdInput.value));
+cmdInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    const first = cmdList.querySelector<HTMLButtonElement>(".cmd-row");
+    if (first) {
+      e.preventDefault();
+      first.click();
+    }
+  }
+});
+cmdDlg.addEventListener("click", (e) => {
+  if (e.target === cmdDlg) cmdDlg.close();
+});
+$("#cmd-btn").onclick = openCommandPalette;
+
+// Shortcuts Cheat Sheet (?)
+const helpDlg = $<HTMLDialogElement>("#help-dlg");
+function openShortcutsHelp(): void {
+  renderShortcutsList($("#help-sc-list"), "");
+  if (!helpDlg.open) helpDlg.showModal();
+}
+$("#help-btn").onclick = openShortcutsHelp;
 
 renderActivity();
 $("#ws-fallback").hidden = true;

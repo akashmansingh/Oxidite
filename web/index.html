@@ -51,10 +51,16 @@
       <button id="sb" class="ib" type="button" data-icon="sidebarLeft" title="Toggle sidebar" aria-label="Toggle sidebar" aria-pressed="true"></button>
       <div id="tabs" role="tablist" aria-label="Open sessions"></div>
       <div class="rib" role="toolbar" aria-label="Terminal layout">
-        <button id="sp" class="ib" type="button" data-icon="split" title="Split terminal" aria-label="Split the terminal" aria-pressed="false"></button>
+        <button id="term-find-btn" class="ib txt" type="button" title="Search scrollback (Ctrl+Shift+F)" aria-label="Search scrollback">Find</button>
+        <button id="attach-btn" class="ib txt" type="button" title="Attach file or screenshot into terminal/agent" aria-label="Attach file">Attach</button>
+        <button id="share-btn" class="ib txt" type="button" title="Share live session link" aria-label="Share session">Share</button>
+        <i class="rib-sep" aria-hidden="true"></i>
+        <button id="sp" class="ib" type="button" data-icon="split" title="Split terminal (Alt+Shift+D)" aria-label="Split the terminal" aria-pressed="false"></button>
         <button id="dt" class="ib" type="button" data-icon="diff" title="Toggle diff pane" aria-label="Toggle diff pane" aria-pressed="true"></button>
         <button id="cg" class="ib" type="button" data-icon="sidebarRight" title="Toggle changes pane" aria-label="Toggle changes pane" aria-pressed="true"></button>
         <i class="rib-sep" aria-hidden="true"></i>
+        <button id="cmd-btn" class="ib txt" type="button" title="Command palette (Ctrl+Shift+P)" aria-label="Open command palette">Cmd</button>
+        <button id="help-btn" class="ib txt" type="button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
         <button id="fs" class="ib" type="button" data-icon="expand" title="Focus mode" aria-label="Toggle focus mode" aria-pressed="false"></button>
       </div>
     </div>
@@ -77,6 +83,7 @@
         <button id="fp-rendered" type="button" role="tab" aria-selected="true">Rendered</button>
         <button id="fp-raw" type="button" role="tab" aria-selected="false">Raw</button>
       </div>
+      <button id="file-insert-path" class="ib txt" type="button" title="Insert this file path into active terminal / agent">Insert path</button>
       <button id="file-close" class="ib" type="button" data-icon="close" title="Close file viewer" aria-label="Close file viewer"></button>
     </header>
     <div id="filebody"></div>
@@ -135,10 +142,13 @@
       <span class="node">you</span><i class="link a"></i><span class="node">gateway</span><i class="link b"></i><span class="node" id="node-t">host</span>
     </div>
     <span id="msg">No session open</span>
+    <span id="presence-pill" class="presence-pill" hidden></span>
     <button id="reclaim" class="btn alt reclaim-btn" type="button" hidden>Reclaim control</button>
-    <span id="leader-pill" class="leader-pill" hidden>PREFIX (Ctrl+B)</span>
+    <span id="leader-pill" class="leader-pill" hidden>PREFIX: % split-right · &quot; split-down · u unsplit · f search · z focus</span>
     <span id="off"></span>
   </footer>
+  <input id="attach-file-input" type="file" multiple hidden aria-hidden="true">
+  <div id="ox-toast" class="ox-toast" role="status" aria-live="polite" hidden></div>
 </div>
 
 <dialog id="gate">
@@ -216,6 +226,10 @@
     <label id="local-cwd-wrap">Working directory (optional) <input name="cwd" id="local-cwd" placeholder="Default server directory" autocomplete="off"></label>
     <label class="pick"><input type="radio" name="kind" value="ssh" id="k-ssh"> Remote host over SSH</label>
     <fieldset id="ssh">
+      <div id="ssh-presets-wrap" class="ssh-presets-wrap" hidden>
+        <div class="ssh-presets-label">Saved hosts (non-secret)</div>
+        <div id="ssh-presets-list" class="ssh-presets-list"></div>
+      </div>
       <label>Host <input name="host" placeholder="192.168.1.50 or host.example.com" autocomplete="off"></label>
       <label>Port <input name="port" type="number" value="22" min="1" max="65535"></label>
       <label>User <input name="user" autocomplete="username"></label>
@@ -557,6 +571,52 @@
     </div>
   </form>
 </dialog>
+
+<dialog id="sharedlg" aria-labelledby="share-dlg-title">
+  <form method="dialog">
+    <h2 id="share-dlg-title">Share live session</h2>
+    <p class="note">Create a time-limited link for another browser to view or collaborate on this session. Revoking disconnects guests within 5 seconds.</p>
+    <div class="field-row">
+      <label class="flex1">Access mode
+        <select id="share-mode">
+          <option value="viewer" selected>Read-Only (Viewer)</option>
+          <option value="writer">Interactive (Writer)</option>
+        </select>
+      </label>
+      <label class="flex1">Expires in
+        <select id="share-ttl">
+          <option value="900">15 minutes</option>
+          <option value="3600" selected>1 hour</option>
+          <option value="14400">4 hours</option>
+          <option value="86400">24 hours</option>
+        </select>
+      </label>
+    </div>
+    <div class="row"><button id="share-create-btn" class="btn" type="button">Generate Share Link</button></div>
+    <div id="share-active-list" class="share-list"></div>
+    <p id="share-err" class="dlg-err" role="alert" hidden></p>
+    <div class="row"><button class="btn alt" value="close">Done</button></div>
+  </form>
+</dialog>
+
+<dialog id="cmd-dlg" aria-labelledby="cmd-dlg-title">
+  <div class="cmd-shell">
+    <h2 id="cmd-dlg-title" class="sr-only">Command palette</h2>
+    <input id="cmd-input" type="search" placeholder="Type a command or jump to a session…" autocomplete="off" spellcheck="false">
+    <div id="cmd-list" class="cmd-list"></div>
+  </div>
+</dialog>
+
+<dialog id="help-dlg" aria-labelledby="help-dlg-title">
+  <form method="dialog">
+    <h2 id="help-dlg-title">Keyboard shortcuts &amp; tips</h2>
+    <p class="note">Browser-safe <code>Alt+Shift+*</code> bindings and tmux-style <code>Ctrl+B</code> chords never conflict with Chrome/Edge/Firefox tabs.</p>
+    <div id="help-sc-list" class="help-sc-list"></div>
+    <p class="note">Tip: Drag any file from the Worktree sidebar or your PC directly onto a terminal pane—or press <code>Ctrl+V</code> with a copied screenshot—to insert its path into shells and coding agents.</p>
+    <div class="row"><button class="btn" value="close">Close</button></div>
+  </form>
+</dialog>
+
 <script type="module" src="/src/main.ts"></script>
 </body>
 </html>
