@@ -14,11 +14,14 @@ use crate::backend::{
     PhoneAccessStatus, PrerequisitesReport, StartupTaskState,
 };
 use crate::qr::{self, QrMatrix};
+mod palette;
+
 use crate::theme::{self, Icon, Palette, Tone};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Modifiers,
     Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
 };
+use palette::PaletteResults;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -73,6 +76,12 @@ enum BgEvent {
         sessions: Result<PaginatedEnvelope<SessionRecord>, ApiClientError>,
         nodes: Result<PaginatedEnvelope<NodeRecord>, ApiClientError>,
         overview: Option<OverviewRecord>,
+    },
+    PaletteResults {
+        query: String,
+        sessions: Vec<SessionRecord>,
+        devices: Vec<DeviceRecord>,
+        nodes: Vec<NodeRecord>,
     },
     GatewayToggled(FixActionResult),
     DiagnosticsReady(DiagnosticsReport),
@@ -130,7 +139,14 @@ pub struct ConsoleApp {
 
     overview: Option<OverviewRecord>,
     sidebar_collapsed: bool,
-    focus_search: bool,
+    palette_open: bool,
+    palette_focus: bool,
+    palette_query: String,
+    palette_sel: usize,
+    palette_last_n: usize,
+    palette_results: PaletteResults,
+    palette_results_for: Option<String>,
+    palette_dirty_at: Option<Instant>,
     refresh_queued: bool,
     rename_focus: bool,
 
@@ -212,7 +228,14 @@ impl ConsoleApp {
             nodes_has_more: false,
             overview: None,
             sidebar_collapsed: false,
-            focus_search: false,
+            palette_open: false,
+            palette_focus: false,
+            palette_query: String::new(),
+            palette_sel: 0,
+            palette_last_n: 0,
+            palette_results: PaletteResults::default(),
+            palette_results_for: None,
+            palette_dirty_at: None,
             refresh_queued: false,
             rename_focus: false,
             search_query: String::new(),
@@ -680,6 +703,21 @@ impl ConsoleApp {
                         self.error_banner = None;
                     }
                 }
+                BgEvent::PaletteResults {
+                    query,
+                    sessions,
+                    devices,
+                    nodes,
+                } => {
+                    if query == self.palette_query.trim() {
+                        self.palette_results = PaletteResults {
+                            sessions,
+                            devices,
+                            nodes,
+                        };
+                        self.palette_results_for = Some(query);
+                    }
+                }
                 BgEvent::GatewayToggled(res) => {
                     self.gateway_busy = false;
                     if res.ok {
@@ -844,6 +882,7 @@ impl ConsoleApp {
     }
 
     fn tick_timers(&mut self, ctx: &egui::Context) {
+        self.tick_palette();
         if let Some((_, exp)) = &self.toast_msg
             && Instant::now() >= *exp
         {
@@ -914,7 +953,14 @@ impl ConsoleApp {
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
-            self.focus_search = true;
+            if self.palette_open {
+                self.close_palette();
+            } else {
+                self.open_palette();
+            }
+        }
+        if self.palette_open {
+            return;
         }
         if ctx.wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -1003,6 +1049,10 @@ impl ConsoleApp {
                 painter.hline(full.x_range(), bar.bottom() + 0.5, line);
                 let vdiv = |x: f32| painter.vline(x, bar.y_range(), line);
                 let mid_y = bar.center().y;
+                if self.palette_open {
+                    self.render_palette_bar(ctx, ui, bar, p);
+                    return;
+                }
 
                 // Logo cell.
                 let mut x = bar.left();
@@ -1304,48 +1354,21 @@ impl ConsoleApp {
                         p.text_muted,
                     );
 
-                    let edit_rect = Rect::from_min_max(
-                        Pos2::new(cell.left() + 34.0, bar.top() + 9.0),
-                        Pos2::new(kbd.left() - 8.0, bar.bottom() - 9.0),
-                    );
-                    let mut child = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(edit_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    let edit = egui::TextEdit::singleline(&mut self.search_query)
-                        .id(egui::Id::new("global_search"))
-                        .frame(false)
-                        .margin(Margin::ZERO)
-                        .font(theme::font(13.0))
-                        .hint_text(RichText::new("Search").color(p.text_muted))
-                        .desired_width(edit_rect.width());
-                    let resp = child.add(edit);
-                    if self.focus_search {
-                        resp.request_focus();
-                        self.focus_search = false;
+                    let resp = ui.interact(cell, ui.id().with("tb_search"), Sense::click());
+                    if resp.hovered() {
+                        painter.rect_filled(cell, CornerRadius::ZERO, p.row_hover);
                     }
-                    if resp.changed() {
-                        if !matches!(
-                            self.active_tab,
-                            ActiveTab::Sessions | ActiveTab::Devices | ActiveTab::Nodes
-                        ) {
-                            self.set_tab(ActiveTab::Sessions);
-                        }
-                        self.reset_offsets();
-                        self.request_refresh();
-                    }
-                    if resp.has_focus() && ctx.input(|i| i.key_pressed(Key::Escape)) {
-                        if !self.search_query.is_empty() {
-                            self.search_query.clear();
-                            self.reset_offsets();
-                            self.request_refresh();
-                        }
-                        resp.surrender_focus();
+                    painter.text(
+                        Pos2::new(cell.left() + 34.0, mid_y),
+                        Align2::LEFT_CENTER,
+                        "Search",
+                        theme::font(13.0),
+                        p.text_muted,
+                    );
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        self.open_palette();
                     }
                     vdiv(cell.left() + 0.5);
-                } else {
-                    self.focus_search = false;
                 }
             });
     }
@@ -3431,6 +3454,7 @@ impl eframe::App for ConsoleApp {
 
         let p = self.palette();
         self.render_top_bar(ctx, &p);
+        self.render_palette_results(ctx, &p);
         self.render_error_banner(ctx, &p);
         self.render_sidebar(ctx, &p);
         self.render_canvas(ctx, &p);
