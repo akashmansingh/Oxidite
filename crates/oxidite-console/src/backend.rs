@@ -1834,6 +1834,7 @@ pub(crate) fn open_url_in_default_browser(url: &str) -> Result<(), String> {
 // Native Host Controller Operations
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 fn write_clipboard_win32(text: &str) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
