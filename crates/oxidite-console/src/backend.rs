@@ -23,6 +23,7 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 const DEFAULT_GATEWAY_HOST: &str = "127.0.0.1";
 const DEFAULT_GATEWAY_PORT: u16 = 3030;
+#[cfg_attr(not(windows), allow(dead_code))]
 const SCHEDULED_TASK_NAME: &str = "OxiditeGateway";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1653,14 +1654,106 @@ fn clean_cmd_error(stderr: &str) -> String {
 }
 
 pub(crate) fn query_startup_task_blocking() -> StartupTaskState {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        const UNIT_NAME: &str = "oxidited.service";
+        let unit_exists = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .is_some_and(|h| h.join(".config/systemd/user").join(UNIT_NAME).is_file())
+            || std::path::Path::new("/usr/lib/systemd/user")
+                .join(UNIT_NAME)
+                .is_file();
+        match run_capture("systemctl", &["--user", "is-enabled", UNIT_NAME]) {
+            Ok((true, stdout, _)) => {
+                let st = stdout.trim().to_string();
+                StartupTaskState {
+                    task_name: UNIT_NAME.into(),
+                    exists: true,
+                    enabled: st == "enabled" || st == "static",
+                    raw_state: if st.is_empty() { "enabled".into() } else { st },
+                    error: None,
+                }
+            }
+            Ok((false, stdout, stderr)) => {
+                let out_s = stdout.trim().to_string();
+                let exists = unit_exists || out_s == "disabled" || out_s == "masked";
+                StartupTaskState {
+                    task_name: UNIT_NAME.into(),
+                    exists,
+                    enabled: false,
+                    raw_state: if exists {
+                        if out_s.is_empty() {
+                            "disabled".into()
+                        } else {
+                            out_s
+                        }
+                    } else {
+                        "Not registered".into()
+                    },
+                    error: if exists || stderr.to_ascii_lowercase().contains("not-found") {
+                        None
+                    } else {
+                        Some(clean_cmd_error(&stderr))
+                    },
+                }
+            }
+            Err(e) => StartupTaskState {
+                task_name: UNIT_NAME.into(),
+                exists: unit_exists,
+                enabled: false,
+                raw_state: "Unavailable".into(),
+                error: Some(e),
+            },
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        const LABEL: &str = "dev.akashmansingh.oxidited";
+        let plist = std::env::var_os("HOME").map(PathBuf::from).map(|h| {
+            h.join("Library/LaunchAgents")
+                .join(format!("{LABEL}.plist"))
+        });
+        let exists = plist.as_ref().is_some_and(|p| p.is_file());
+        if !exists {
+            return StartupTaskState {
+                task_name: LABEL.into(),
+                exists: false,
+                enabled: false,
+                raw_state: "Not registered".into(),
+                error: None,
+            };
+        }
+        let loaded = run_capture("launchctl", &["list", LABEL])
+            .map(|(ok, _, _)| ok)
+            .unwrap_or(false);
+        let run_at_load = plist
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .is_some_and(|txt| txt.contains("<key>RunAtLoad</key>") && txt.contains("<true/>"));
+        StartupTaskState {
+            task_name: LABEL.into(),
+            exists: true,
+            enabled: loaded || run_at_load,
+            raw_state: if loaded {
+                "Loaded".into()
+            } else if run_at_load {
+                "Enabled".into()
+            } else {
+                "Disabled".into()
+            },
+            error: None,
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         StartupTaskState {
             task_name: SCHEDULED_TASK_NAME.into(),
             exists: false,
             enabled: false,
             raw_state: "Unsupported OS".into(),
-            error: Some("Windows Scheduled Tasks are only available on Windows.".into()),
+            error: Some("Automatic logon startup is not supported on this OS.".into()),
         }
     }
 
@@ -1712,7 +1805,49 @@ pub(crate) fn query_startup_task_blocking() -> StartupTaskState {
 }
 
 pub(crate) fn set_startup_task_enabled_blocking(enabled: bool) -> StartupTaskState {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        const UNIT_NAME: &str = "oxidited.service";
+        let args: &[&str] = if enabled {
+            &["--user", "enable", "--now", UNIT_NAME]
+        } else {
+            &["--user", "disable", "--now", UNIT_NAME]
+        };
+        let res = run_capture("systemctl", args);
+        let mut refreshed = query_startup_task_blocking();
+        if let Ok((false, _, stderr)) = res {
+            refreshed.error = Some(clean_cmd_error(&stderr));
+        } else if let Err(e) = res {
+            refreshed.error = Some(e);
+        }
+        refreshed
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        const LABEL: &str = "dev.akashmansingh.oxidited";
+        let Some(plist) = std::env::var_os("HOME").map(PathBuf::from).map(|h| {
+            h.join("Library/LaunchAgents")
+                .join(format!("{LABEL}.plist"))
+        }) else {
+            return query_startup_task_blocking();
+        };
+        let plist_str = plist.to_string_lossy().into_owned();
+        let res = if enabled {
+            run_capture("launchctl", &["load", "-w", &plist_str])
+        } else {
+            run_capture("launchctl", &["unload", "-w", &plist_str])
+        };
+        let mut refreshed = query_startup_task_blocking();
+        if let Ok((false, _, stderr)) = res {
+            refreshed.error = Some(clean_cmd_error(&stderr));
+        } else if let Err(e) = res {
+            refreshed.error = Some(e);
+        }
+        refreshed
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = enabled;
         query_startup_task_blocking()
@@ -1746,7 +1881,7 @@ pub(crate) fn set_startup_task_enabled_blocking(enabled: bool) -> StartupTaskSta
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1756,7 +1891,70 @@ fn xml_escape(s: &str) -> String {
 }
 
 pub(crate) fn register_startup_task_blocking() -> StartupTaskState {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        const UNIT_NAME: &str = "oxidited.service";
+        let Some(bin) = find_oxidited_binary() else {
+            let mut st = query_startup_task_blocking();
+            st.error = Some("Cannot register systemd user unit: oxidited binary not found.".into());
+            return st;
+        };
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return query_startup_task_blocking();
+        };
+        let unit_dir = home.join(".config/systemd/user");
+        if let Err(e) = std::fs::create_dir_all(&unit_dir) {
+            let mut st = query_startup_task_blocking();
+            st.error = Some(format!("Failed to create systemd user dir: {e}"));
+            return st;
+        }
+        let (host, port) = gateway_host_port();
+        let unit = format!(
+            "[Unit]\nDescription=Oxidite Persistent Terminal Gateway\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironment=OXIDITE_HOST={host}\nEnvironment=OXIDITE_PORT={port}\nEnvironment=OXIDITE_IDLE_SUSPEND_SECS=21600\nExecStart={}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
+            bin.display()
+        );
+        if let Err(e) = std::fs::write(unit_dir.join(UNIT_NAME), unit) {
+            let mut st = query_startup_task_blocking();
+            st.error = Some(format!("Failed to write systemd unit: {e}"));
+            return st;
+        }
+        let _ = run_capture("systemctl", &["--user", "daemon-reload"]);
+        set_startup_task_enabled_blocking(true)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        const LABEL: &str = "dev.akashmansingh.oxidited";
+        let Some(bin) = find_oxidited_binary() else {
+            let mut st = query_startup_task_blocking();
+            st.error = Some("Cannot register LaunchAgent: oxidited binary not found.".into());
+            return st;
+        };
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return query_startup_task_blocking();
+        };
+        let agents_dir = home.join("Library/LaunchAgents");
+        if let Err(e) = std::fs::create_dir_all(&agents_dir) {
+            let mut st = query_startup_task_blocking();
+            st.error = Some(format!("Failed to create LaunchAgents directory: {e}"));
+            return st;
+        }
+        let (host, port) = gateway_host_port();
+        let plist_path = agents_dir.join(format!("{LABEL}.plist"));
+        let bin_xml = xml_escape(&bin.to_string_lossy());
+        let host_xml = xml_escape(&host);
+        let plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>{LABEL}</string>\n  <key>ProgramArguments</key><array><string>{bin_xml}</string></array>\n  <key>EnvironmentVariables</key><dict>\n    <key>OXIDITE_HOST</key><string>{host_xml}</string>\n    <key>OXIDITE_PORT</key><string>{port}</string>\n    <key>OXIDITE_IDLE_SUSPEND_SECS</key><string>21600</string>\n  </dict>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n</dict>\n</plist>\n"
+        );
+        if let Err(e) = std::fs::write(&plist_path, plist) {
+            let mut st = query_startup_task_blocking();
+            st.error = Some(format!("Failed to write LaunchAgent plist: {e}"));
+            return st;
+        }
+        set_startup_task_enabled_blocking(true)
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         query_startup_task_blocking()
     }
@@ -2108,6 +2306,34 @@ fn write_clipboard_macos(text: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn write_clipboard_linux(text: &str) -> Result<(), String> {
+    let candidates: [(&str, &[&str]); 3] = [
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    for (bin, args) in candidates {
+        if let Ok(mut child) = hidden_command(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if let Ok(status) = child.wait()
+                && status.success()
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err("Clipboard utility not found (install wl-copy, xclip, or xsel).".into())
+}
+
 pub(crate) fn copy_to_clipboard_blocking(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -2119,8 +2345,7 @@ pub(crate) fn copy_to_clipboard_blocking(text: &str) -> Result<(), String> {
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
-        let _ = text;
-        Ok(())
+        write_clipboard_linux(text)
     }
 }
 
