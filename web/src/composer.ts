@@ -37,6 +37,8 @@ export interface ComposerOptions {
   openChanges(): void;
   /** Called when the mobile Scroll-Lock / Read-Only mode toggles. */
   onScrollLockChange?(locked: boolean): void;
+  /** Called when the mobile Attach button is tapped. */
+  onAttach?(): void;
   /** Returns whether pasted text should strip trailing whitespace per line. */
   shouldTrimPaste?(): boolean;
 }
@@ -57,6 +59,8 @@ export interface Composer {
   clearStickyModifiers(): void;
   isScrollLocked(): boolean;
   destroy(): void;
+  /** Inserts text (such as a dropped/uploaded file path) at cursor without submitting. */
+  insertText(text: string): void;
   hasFocus(): boolean;
   isRaw(): boolean;
 }
@@ -523,22 +527,26 @@ export function createComposer(opts: ComposerOptions): Composer {
     }
   });
 
+  const insertComposerText = (text: string): void => {
+    if (root.dataset.raw === "1") {
+      opts.send(text);
+      return;
+    }
+    const start = ta.selectionStart ?? ta.value.length;
+    const end = ta.selectionEnd ?? start;
+    const prefix = start > 0 && !/\s$/.test(ta.value.slice(0, start)) && !/^\s/.test(text) ? " " : "";
+    const inserted = `${prefix}${text}`;
+    const next = ta.value.slice(0, start) + inserted + ta.value.slice(end);
+    setText(next, start + inserted.length);
+    closeAc();
+    scheduleLiveComplete(20);
+  };
+
   let last = "";
   const kbd: MobileKbdBarHandle = createMobileKbdBar({
     textarea: ta,
     sendRaw: opts.send,
-    insertText: (text: string) => {
-      if (root.dataset.raw === "1") {
-        opts.send(text);
-        return;
-      }
-      const start = ta.selectionStart ?? ta.value.length;
-      const end = ta.selectionEnd ?? start;
-      const next = ta.value.slice(0, start) + text + ta.value.slice(end);
-      setText(next, start + text.length);
-      closeAc();
-      scheduleLiveComplete(20);
-    },
+    insertText: (text: string) => insertComposerText(text),
     onTab: () => {
       void runTabComplete(false);
     },
@@ -560,6 +568,7 @@ export function createComposer(opts: ComposerOptions): Composer {
       root.dataset.locked = locked ? "1" : "0";
       opts.onScrollLockChange?.(locked);
     },
+    onAttach: opts.onAttach,
     isRawMode: () => root.dataset.raw === "1",
   });
   hint.before(kbd.element);
@@ -612,6 +621,9 @@ export function createComposer(opts: ComposerOptions): Composer {
     },
     destroy() {
       kbd.destroy();
+    },
+    insertText(text: string) {
+      insertComposerText(text);
     },
     hasFocus() {
       return root.contains(document.activeElement) || document.activeElement === kbd.rawProxy;
