@@ -574,3 +574,22 @@ pub fn paint_icon(
         }
     }
 }
+
+/// Cell Crisp brand mark (a stepped chevron on a 24-unit grid), flat teal that reads on light and
+/// dark chrome. Drawn as five rectangles because the outline is concave.
+pub fn paint_brand_mark(painter: &Painter, center: Pos2, size: f32) {
+    let s = size / 24.0;
+    let color = Color32::from_rgb(0x0E, 0x9C, 0x72);
+    let map = |x: f32, y: f32| Pos2::new(center.x + (x - 12.0) * s, center.y + (y - 12.0) * s);
+    for (x0, y0, x1, y1) in [
+        (6.0, 3.0, 12.0, 6.0),
+        (9.0, 6.0, 15.0, 9.0),
+        (12.0, 9.0, 18.0, 15.0),
+        (9.0, 15.0, 15.0, 18.0),
+        (6.0, 18.0, 12.0, 21.0),
+    ] {
+        // A hair of overlap hides anti-aliasing seams between the steps.
+        let r = Rect::from_two_pos(map(x0, y0 - 0.05), map(x1, y1 + 0.05));
+        painter.rect_filled(r, CornerRadius::ZERO, color);
+    }
+}

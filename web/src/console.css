@@ -222,17 +222,13 @@ svg {
 .brand-icon {
   display: grid;
   place-items: center;
-  width: 26px;
-  height: 26px;
-  border-radius: var(--radius);
-  background: var(--accent);
-  color: var(--accent-ink);
+  width: 24px;
+  height: 24px;
 }
 
 .brand-icon svg {
-  width: 15px;
-  height: 15px;
-  stroke-width: 2.4;
+  width: 24px;
+  height: 24px;
 }
 
 .tb-icon {

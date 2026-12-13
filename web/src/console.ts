@@ -137,6 +137,23 @@ function makeSvg(size: number, shapes: readonly SvgSpec[]): SVGSVGElement {
   return svg;
 }
 
+/** Cell Crisp brand mark (flat teal works on light and dark). */
+function brandMark(): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("width", "24");
+  svg.setAttribute("height", "24");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("fill", "#0E9C72");
+  path.setAttribute(
+    "d",
+    "M6 3H12V6H15V9H18V15H15V18H12V21H6V18H9V15H12V9H9V6H6Z",
+  );
+  svg.append(path);
+  return svg;
+}
+
 const ICONS = {
   copy: () =>
     makeSvg(16, [
@@ -2505,7 +2522,7 @@ function applySearch(value: string): void {
 // Static Icon Hydration & Event Wiring
 // ---------------------------------------------------------------------------
 function initIconsAndEvents(): void {
-  brandIconEl.replaceChildren(ICONS.terminal());
+  brandIconEl.replaceChildren(brandMark());
   launchIconEl.replaceChildren(ICONS.plus());
   phoneIconEl.replaceChildren(ICONS.phone());
   byId("search-icon").replaceChildren(ICONS.search());

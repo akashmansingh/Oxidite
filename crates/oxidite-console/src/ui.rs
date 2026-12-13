@@ -1018,16 +1018,7 @@ impl ConsoleApp {
                         lerp_color(Color32::TRANSPARENT, p.row_hover, logo_h),
                     );
                 }
-                let mark = Rect::from_center_size(logo.center(), Vec2::splat(26.0));
-                painter.rect_filled(mark, CornerRadius::same(theme::RADIUS), p.accent);
-                theme::paint_icon(
-                    &painter,
-                    Icon::Terminal,
-                    mark.center(),
-                    16.0,
-                    p.accent_text,
-                    2.0,
-                );
+                theme::paint_brand_mark(&painter, logo.center(), 24.0);
                 vdiv(logo.right() - 0.5);
                 if logo_resp
                     .on_hover_cursor(CursorIcon::PointingHand)

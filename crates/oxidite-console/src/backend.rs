@@ -1643,7 +1643,6 @@ fn parse_schtasks_status(stdout: &str) -> String {
     "Ready".to_string()
 }
 
-#[cfg(windows)]
 fn clean_cmd_error(stderr: &str) -> String {
     let first = stderr
         .lines()
