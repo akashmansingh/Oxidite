@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report a crash, terminal glitch, pairing issue, or installer error in Oxidite.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "Thanks for testing Oxidite! Please include your OS and reproduction steps so we can fix this quickly."
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 / 10 (x64)
+        - macOS (Apple Silicon)
+        - Linux (Ubuntu / Debian x64)
+        - Linux (ARM64)
+        - Mobile PWA (Android / iOS)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Oxidite Version / Release Tag
+      placeholder: "e.g., v0.2.0-beta.1 or commit hash"
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Browser / Mobile Terminal UI
+        - Native Desktop Console (oxidite-console)
+        - Gateway Server (oxidited)
+        - SSH / tmux / Agent Detection
+        - Tailscale Serve / QR Pairing
+        - Installer (.msi / .deb / .dmg / script)
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Start oxidite-console and flip gateway ON
+        2. Open ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Screenshots
+      description: "Never paste gateway.token, od1. tokens, or private SSH keys."
+      render: shell
