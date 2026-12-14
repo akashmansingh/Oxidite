@@ -304,22 +304,30 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
         Some(explicit) => (explicit, false),
         None => {
             let token_path = default_token_file_path();
-            match load_or_create_persisted_token(&token_path) {
-                Ok((tok, true)) => {
+            let loaded_res = tokio::task::spawn_blocking(move || {
+                (
+                    token_path.clone(),
+                    load_or_create_persisted_token(&token_path),
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("token persistence worker panicked: {e}"))?;
+            match loaded_res {
+                (token_path, Ok((tok, true))) => {
                     println!(
                         "Generated persistent gateway access token (saved to {}): {tok}",
                         token_path.display()
                     );
                     (tok, false)
                 }
-                Ok((tok, false)) => {
+                (token_path, Ok((tok, false))) => {
                     println!(
                         "Loaded persistent gateway access token from {} (paired devices stay valid across restarts)",
                         token_path.display()
                     );
                     (tok, true)
                 }
-                Err(err) => {
+                (token_path, Err(err)) => {
                     tracing::warn!(
                         error = %err,
                         path = %token_path.display(),
@@ -451,7 +459,10 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
     let detected_tailscale_url = if disable_auto_ts {
         None
     } else {
-        detect_tailscale_remote_url()
+        tokio::task::spawn_blocking(detect_tailscale_remote_url)
+            .await
+            .ok()
+            .flatten()
     };
     if let Some(ref ts_url) = detected_tailscale_url {
         let already_present = security
@@ -515,12 +526,17 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
         _ => None,
     };
 
+    let auth = UserStore::new();
     let idle_suspend_secs = std::env::var("OXIDITE_IDLE_SUSPEND_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(6 * 3600);
-    let manager =
-        SessionManager::new().with_idle_timeout(std::time::Duration::from_secs(idle_suspend_secs));
+    let manager = SessionManager::new()
+        .with_idle_timeout(std::time::Duration::from_secs(idle_suspend_secs))
+        .with_on_session_exit({
+            let auth = auth.clone();
+            Arc::new(move |sid| auth.remove_session_owner(sid))
+        });
 
     let cluster = crate::cluster::ClusterConfig::from_env(&node_id)?.map(Arc::new);
     if let Some(cluster) = &cluster {
@@ -533,7 +549,7 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
         static_dir,
         known_hosts,
         security,
-        auth: UserStore::new(),
+        auth,
         shares: ShareStore::new(),
         rate_limiter: RateLimiter::new(),
         metrics: crate::metrics::MetricsCollector::new(),

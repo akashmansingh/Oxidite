@@ -72,8 +72,12 @@ fn is_ws_origin_allowed(
     peer: Option<std::net::SocketAddr>,
     headers: &HeaderMap,
 ) -> bool {
-    let Some(origin_str) = headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) else {
-        return true;
+    let origin_str = match headers.get(header::ORIGIN) {
+        None => return true,
+        Some(val) => match val.to_str() {
+            Ok(s) => s,
+            Err(_) => return false,
+        },
     };
     let policy = origin_policy_for(state);
     if policy.is_origin_str_allowed(origin_str) {
@@ -1324,7 +1328,13 @@ async fn runtime_shells_handler(
     authz::authorize(&principal, authz::Action::AccessWorkspace)?;
 
     let allow_local = state.security.is_local_pty_allowed();
-    let pwsh_available = allow_local && oxidite_pty::is_powershell_available();
+    let pwsh_available = if allow_local {
+        tokio::task::spawn_blocking(oxidite_pty::is_powershell_available)
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
     let capabilities = vec![
         oxidite_proto::ShellCapability {
             id: "default".to_string(),
@@ -1776,24 +1786,33 @@ async fn upload_session_attachment_handler(
     let data = body.to_vec();
 
     let saved_path = tokio::task::spawn_blocking(move || -> std::io::Result<std::path::PathBuf> {
+        use std::io::Write;
         let root = attachments_root_dir();
         std::fs::create_dir_all(&root)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
         }
         prune_stale_attachments(&root);
 
         let session_dir = root.join(&short_sid);
         std::fs::create_dir_all(&session_dir)?;
-        let target = session_dir.join(&stored_name);
-        std::fs::write(&target, &data)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o700))?;
         }
+        let target = session_dir.join(&stored_name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&target)?;
+        file.write_all(&data)?;
         Ok(security::canonical_clean_path(&target).unwrap_or(target))
     })
     .await
@@ -2136,6 +2155,8 @@ async fn handle_ws(
     };
     // Release pre-auth handshake slot immediately after authentication succeeds.
     drop(handshake_permit);
+    let is_admin =
+        shared_access.is_none() && state.auth.role_for_user_id(&user_id) == auth::UserRole::Admin;
 
     // Send Welcome
     let welcome = pack_server_msg(&ServerMsg::Welcome {
@@ -2476,7 +2497,7 @@ async fn handle_ws(
             }
             if matches!(client_msg, ClientMsg::Kill) {
                 let sid = link.session();
-                if user_id != "admin" && !state.auth.is_session_owner(sid, &user_id) {
+                if !is_admin && !state.auth.is_session_owner(sid, &user_id) {
                     let _ = server_tx
                         .send(ServerMsg::Error {
                             code: ErrorCode::Unauthorized,
@@ -2515,9 +2536,17 @@ async fn handle_ws(
                 }
 
                 let current_user_sessions = state.auth.user_sessions(&user_id);
-                if user_id != "admin"
-                    && current_user_sessions.len() >= state.security.max_sessions_per_user
-                {
+                let mut active_user_sessions = 0usize;
+                for sid in current_user_sessions {
+                    if state.manager.get(sid).is_none()
+                        && state.manager.get_exit_state(sid).is_some()
+                    {
+                        state.auth.remove_session_owner(sid);
+                    } else {
+                        active_user_sessions += 1;
+                    }
+                }
+                if !is_admin && active_user_sessions >= state.security.max_sessions_per_user {
                     let _ = server_tx
                         .send(ServerMsg::Error {
                             code: ErrorCode::BackendError,
@@ -2808,10 +2837,7 @@ async fn handle_ws(
                     }
                     share_mode
                 } else {
-                    if user_id != "admin"
-                        && !is_cluster
-                        && !state.auth.is_session_owner(session, &user_id)
-                    {
+                    if !is_admin && !is_cluster && !state.auth.is_session_owner(session, &user_id) {
                         let _ = server_tx
                             .send(ServerMsg::Error {
                                 code: ErrorCode::Unauthorized,
@@ -2979,7 +3005,6 @@ async fn handle_ws(
                             let lag_sid = session;
                             let lag_handle = handle.tx.clone();
                             let lag_cid = client_id;
-                            let lag_mode = actual_mode;
                             session_forward_task = Some(tokio::spawn(async move {
                                 loop {
                                     match attach_res.rx.recv().await {
@@ -2996,14 +3021,12 @@ async fn handle_ws(
                                                 skipped,
                                                 "client broadcast receiver lagged; sending resync snapshot"
                                             );
-                                            // Re-attach with last_offset=None to pull a fresh ANSI repaint snapshot
-                                            // instead of silently stopping the output stream forever.
+                                            // Re-attach preserving existing writer/viewer privilege
+                                            // instead of stealing active_writer or dropping output.
                                             let (r_tx, r_rx) = oneshot::channel();
                                             if lag_handle
-                                                .send(ActorCmd::Attach {
-                                                    mode: lag_mode,
-                                                    last_offset: None,
-                                                    client_id: Some(lag_cid),
+                                                .send(ActorCmd::ResyncAttach {
+                                                    client_id: lag_cid,
                                                     resp: r_tx,
                                                 })
                                                 .await
@@ -3153,6 +3176,15 @@ async fn handle_ws(
                 }
             }
             ClientMsg::TakeoverWriter => {
+                if matches!(shared_access, Some((_, oxidite_proto::AttachMode::Viewer))) {
+                    let _ = server_tx
+                        .send(ServerMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "Read-only share links cannot take writer control".into(),
+                        })
+                        .await;
+                    continue;
+                }
                 if let Some(tx) = &current_tx {
                     let (resp_tx, resp_rx) = oneshot::channel();
                     let _ = tx
@@ -3175,6 +3207,15 @@ async fn handle_ws(
                 }
             }
             ClientMsg::Resize(size) => {
+                if matches!(shared_access, Some((_, oxidite_proto::AttachMode::Viewer))) {
+                    let _ = server_tx
+                        .send(ServerMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "Read-only share links cannot resize the terminal".into(),
+                        })
+                        .await;
+                    continue;
+                }
                 let size = oxidite_proto::TermSize {
                     cols: size.cols.clamp(1, 500),
                     rows: size.rows.clamp(1, 200),
@@ -3208,10 +3249,7 @@ async fn handle_ws(
             }
             ClientMsg::Kill => {
                 if let Some(sid) = current_session {
-                    if user_id != "admin"
-                        && !is_cluster
-                        && !state.auth.is_session_owner(sid, &user_id)
-                    {
+                    if !is_admin && !is_cluster && !state.auth.is_session_owner(sid, &user_id) {
                         let _ = server_tx
                             .send(ServerMsg::Error {
                                 code: ErrorCode::Unauthorized,

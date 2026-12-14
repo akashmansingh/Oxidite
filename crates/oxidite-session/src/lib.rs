@@ -37,6 +37,11 @@ pub trait Backend: Send {
     fn current_cwd(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// Returns a blocking probe closure that queries the live OS working directory off the async
+    /// runtime (via `spawn_blocking`).
+    fn current_cwd_probe(&self) -> Option<Box<dyn FnOnce() -> Option<std::path::PathBuf> + Send>> {
+        None
+    }
     /// Returns the OS child shell process ID, if local PTY.
     fn shell_pid(&self) -> Option<u32> {
         None
