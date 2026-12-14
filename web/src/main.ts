@@ -2760,6 +2760,11 @@ $<HTMLDialogElement>("#newdlg").onclose = () => {
   }
   const f = new FormData($<HTMLFormElement>("#newdlg form")),
     s = (k: string): string => String(f.get(k) ?? "");
+  // The values are captured in `f`; don't leave SSH secrets sitting in the reopened dialog.
+  for (const n of ["pw", "passphrase"]) {
+    const el = $<HTMLFormElement>("#newdlg form").elements.namedItem(n);
+    if (el instanceof HTMLInputElement) el.value = "";
+  }
   const cwd = s("cwd").trim() || null;
   if (s("kind") === "ssh") {
     saveSshPreset({
