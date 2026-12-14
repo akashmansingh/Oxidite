@@ -2335,12 +2335,15 @@ async fn handle_ws(
                             let _ = server_tx.send(ServerMsg::Created { session: sid }).await;
                         }
                         Err(message) => {
-                            let code = if message.contains("not accepted") {
-                                ErrorCode::Unauthorized
-                            } else {
-                                ErrorCode::BackendError
-                            };
-                            let _ = server_tx.send(ServerMsg::Error { code, message }).await;
+                            // A rejected SSH host key or credential is a backend failure, not a
+                            // gateway auth failure: `Unauthorized` makes the web client discard the
+                            // user's gateway device token and re-prompt for unlock.
+                            let _ = server_tx
+                                .send(ServerMsg::Error {
+                                    code: ErrorCode::BackendError,
+                                    message,
+                                })
+                                .await;
                         }
                     }
                 } else if let Ok(mut superseded) = res {
@@ -2711,9 +2714,11 @@ async fn handle_ws(
                                     *key_path = canon_key.to_string_lossy().into_owned();
                                 }
                                 Ok(Err(msg)) => {
+                                    // Not `Unauthorized`: that code makes the web client drop the
+                                    // user's gateway token, but only the SSH key path was rejected.
                                     let _ = server_tx
                                         .send(ServerMsg::Error {
-                                            code: ErrorCode::Unauthorized,
+                                            code: ErrorCode::BackendError,
                                             message: msg.to_string(),
                                         })
                                         .await;
