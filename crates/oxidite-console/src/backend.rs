@@ -320,9 +320,30 @@ fn gateway_host_port() -> (String, u16) {
     (host, port)
 }
 
+fn connect_host_for_gateway(host: &str) -> String {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "0.0.0.0" {
+        "127.0.0.1".to_string()
+    } else if trimmed == "::" {
+        "::1".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let clean = host.trim().trim_matches(['[', ']']);
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
 pub(crate) fn gateway_base_url() -> String {
     let (host, port) = gateway_host_port();
-    format!("http://{host}:{port}")
+    let connect = connect_host_for_gateway(&host);
+    format!("http://{}", format_host_port(&connect, port))
 }
 
 const CMD_FAST_TIMEOUT: Duration = Duration::from_secs(12);
@@ -418,14 +439,11 @@ fn run_capture_timeout(
 /// Minimal zero-dependency HTTP/1.1 GET probe against loopback gateway endpoints.
 pub(crate) fn probe_gateway_http(path: &str) -> Result<(u16, String), String> {
     let (host, port) = gateway_host_port();
-    let connect_host = if host == "localhost" {
-        "127.0.0.1"
-    } else {
-        &host
-    };
-    let addr: SocketAddr = format!("{connect_host}:{port}")
+    let connect_host = connect_host_for_gateway(&host);
+    let addr_text = format_host_port(&connect_host, port);
+    let addr: SocketAddr = addr_text
         .parse()
-        .map_err(|e| format!("Invalid gateway address {connect_host}:{port}: {e}"))?;
+        .map_err(|e| format!("Invalid gateway address {addr_text}: {e}"))?;
 
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(900))
         .map_err(|e| format!("TCP connect failed ({addr}): {e}"))?;
@@ -455,12 +473,9 @@ pub(crate) fn probe_gateway_http(path: &str) -> Result<(u16, String), String> {
 /// Checks `/ws` endpoint reachability via raw HTTP upgrade handshake probe.
 fn probe_gateway_ws_endpoint() -> Result<u16, String> {
     let (host, port) = gateway_host_port();
-    let connect_host = if host == "localhost" {
-        "127.0.0.1"
-    } else {
-        &host
-    };
-    let addr: SocketAddr = format!("{connect_host}:{port}")
+    let connect_host = connect_host_for_gateway(&host);
+    let addr_text = format_host_port(&connect_host, port);
+    let addr: SocketAddr = addr_text
         .parse()
         .map_err(|e| format!("Invalid address: {e}"))?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(900))
@@ -669,12 +684,8 @@ pub(crate) fn start_gateway_with_state(state: &ConsoleRuntimeState) -> FixAction
 /// cleanup (SQLite WAL checkpoint + Postgres lease release) before exiting.
 fn request_graceful_gateway_shutdown(token: &str) -> bool {
     let (host, port) = gateway_host_port();
-    let connect_host = if host == "localhost" {
-        "127.0.0.1"
-    } else {
-        &host
-    };
-    let Ok(addr) = format!("{connect_host}:{port}").parse::<SocketAddr>() else {
+    let connect_host = connect_host_for_gateway(&host);
+    let Ok(addr) = format_host_port(&connect_host, port).parse::<SocketAddr>() else {
         return false;
     };
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(600)) else {
@@ -775,15 +786,20 @@ pub(crate) fn stop_gateway_with_state(state: &ConsoleRuntimeState) -> FixActionR
     #[cfg(not(windows))]
     {
         match run_capture("pkill", &["-TERM", "oxidited"]) {
-            Ok((ok, out, err)) => FixActionResult {
-                ok,
-                message: if ok {
-                    "Stopped oxidited gateway process.".to_string()
-                } else {
-                    "No running oxidited process stopped.".to_string()
-                },
-                output: if err.is_empty() { out } else { err },
-            },
+            Ok((ok, out, err)) => {
+                if ok {
+                    let _ = wait_for_gateway_down(8, 200);
+                }
+                FixActionResult {
+                    ok,
+                    message: if ok {
+                        "Stopped oxidited gateway process.".to_string()
+                    } else {
+                        "No running oxidited process stopped.".to_string()
+                    },
+                    output: if err.is_empty() { out } else { err },
+                }
+            }
             Err(e) => FixActionResult {
                 ok: false,
                 message: e,
@@ -1755,18 +1771,12 @@ pub(crate) fn query_startup_task_blocking() -> StartupTaskState {
         let loaded = run_capture("launchctl", &["list", LABEL])
             .map(|(ok, _, _)| ok)
             .unwrap_or(false);
-        let run_at_load = plist
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .is_some_and(|txt| txt.contains("<key>RunAtLoad</key>") && txt.contains("<true/>"));
         StartupTaskState {
             task_name: LABEL.into(),
             exists: true,
-            enabled: loaded || run_at_load,
+            enabled: loaded,
             raw_state: if loaded {
                 "Loaded".into()
-            } else if run_at_load {
-                "Enabled".into()
             } else {
                 "Disabled".into()
             },
