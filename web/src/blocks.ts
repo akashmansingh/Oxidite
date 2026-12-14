@@ -396,7 +396,7 @@ export function createCommandBlocks(): CommandBlockView {
       if (active.frozen) return;
       // Handle terminal clear/reset where cursor jumped above startRow
       if (endRow < active.startRow) {
-        active.startRow = 0;
+        active.startRow = buf.baseY;
       }
 
       // Bound the xterm scan window so a 5,000-line scrollback buffer is never fully re-scanned on every frame.

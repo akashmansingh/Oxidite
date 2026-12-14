@@ -326,7 +326,15 @@ export function createComposer(opts: ComposerOptions): Composer {
     const snapText = ta.value;
     const snapCursor = ta.selectionStart ?? snapText.length;
     const res = await opts.complete(snapText, snapCursor).catch(() => null);
-    if (seq !== acSeq || ta.value !== snapText || !res || res.candidates.length === 0) {
+    if (
+      seq !== acSeq ||
+      ta.disabled ||
+      root.dataset.raw === "1" ||
+      document.activeElement !== ta ||
+      ta.value !== snapText ||
+      !res ||
+      res.candidates.length === 0
+    ) {
       closeAc();
       return;
     }
@@ -380,6 +388,15 @@ export function createComposer(opts: ComposerOptions): Composer {
       e.preventDefault();
       window.clearTimeout(liveTimer);
       acSeq += 1;
+      if (acState && acState.menuBrowse && acState.index >= 0) {
+        const chosen = acState.items[acState.index];
+        if (chosen) {
+          applyCandidate(acState.start, acState.end, chosen.value);
+          closeAc();
+          if (chosen.value.endsWith("\\") || chosen.value.endsWith("/")) scheduleLiveComplete(20);
+          return;
+        }
+      }
       closeAc();
       lastLiveKey = "";
       const text = ta.value;
@@ -551,6 +568,7 @@ export function createComposer(opts: ComposerOptions): Composer {
       void runTabComplete(false);
     },
     onArrow: (dir) => {
+      closeAc();
       const v = dir === "up" ? history.prev(ta.value) : history.next();
       if (v !== null) setText(v);
     },
@@ -620,6 +638,9 @@ export function createComposer(opts: ComposerOptions): Composer {
       return kbd.isScrollLocked();
     },
     destroy() {
+      window.clearTimeout(liveTimer);
+      acSeq += 1;
+      closeAc();
       kbd.destroy();
     },
     insertText(text: string) {

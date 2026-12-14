@@ -588,8 +588,9 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       return false;
     },
   });
+  let suppressAutoCopy = false;
   term.onSelectionChange(() => {
-    if (!userSettings.auto_copy_selection) return;
+    if (!userSettings.auto_copy_selection || suppressAutoCopy) return;
     const sel = term.getSelection();
     if (sel && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(sel).catch(() => {});
@@ -702,7 +703,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     paint();
     clearTimeout(cwdRefreshTimer);
     cwdRefreshTimer = window.setTimeout(() => {
-      if (token && !gate.open && !vaultDlg.open && cur?.id === tab.id) void refresh();
+      if (token && !gate.open && !vaultDlg.open && (cur?.id === tab.id || cur?.pair?.id === tab.id)) void refresh();
     }, 90);
   };
   term.parser.registerOscHandler(9, (data) => {
@@ -747,12 +748,13 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     const hit = findMatches[findIndex];
     findCount.textContent = `${findIndex + 1}/${findMatches.length}`;
     if (hit) {
-      if (pane.dataset.mode !== "raw") {
-        pane.dataset.mode = "raw";
-        fit.fit();
+      suppressAutoCopy = true;
+      try {
+        term.scrollToLine(Math.max(0, hit.row - 3));
+        term.select(hit.col, hit.row, hit.length);
+      } finally {
+        suppressAutoCopy = false;
       }
-      term.scrollToLine(Math.max(0, hit.row - 3));
-      term.select(hit.col, hit.row, hit.length);
     }
   };
   const runFind = (jumpToLatest = true): void => {
@@ -763,6 +765,10 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       findCount.textContent = "0/0";
       term.clearSelection();
       return;
+    }
+    if (pane.dataset.mode !== "raw") {
+      pane.dataset.mode = "raw";
+      if (!pane.hidden) fit.fit();
     }
     const lines = collectBufferLines(term.buffer.active);
     findMatches = findMatchesInLines(lines, q, { caseSensitive: findCase, regex: findRegex });
@@ -782,6 +788,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       else selectFindMatch(findIndex + (e.shiftKey ? -1 : 1));
     } else if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       findBar.hidden = true;
       term.clearSelection();
       focusTabPane(tab);
@@ -1041,10 +1048,10 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       clearTimeout(cwdRefreshTimer);
       clearTimeout(cwdFollowupTimer);
       cwdRefreshTimer = window.setTimeout(() => {
-        if (token && !gate.open && !vaultDlg.open && cur?.id === tab.id) void refresh();
+        if (token && !gate.open && !vaultDlg.open && (cur?.id === tab.id || cur?.pair?.id === tab.id)) void refresh();
       }, 90);
       cwdFollowupTimer = window.setTimeout(() => {
-        if (token && !gate.open && !vaultDlg.open && cur?.id === tab.id) void refresh();
+        if (token && !gate.open && !vaultDlg.open && (cur?.id === tab.id || cur?.pair?.id === tab.id)) void refresh();
       }, 450);
     }
   };
@@ -1134,6 +1141,11 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
           }),
         );
       } catch (err) {
+        if ((err as { status?: number } | null)?.status === 401) {
+          token = "";
+          void promptUnlock("Access token rejected. Unlock or re-pair to attach files.");
+          return;
+        }
         showToast(err instanceof Error ? err.message : "File attachment failed");
       }
     }
@@ -1214,13 +1226,17 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     const raw = b.type === "alternate" || !!tab.activeAgent;
     tab.composer.setRaw(raw);
     pane.dataset.mode = raw ? "raw" : "blocks";
-    fit.fit();
-    if (raw) {
-      if (matchMedia("(max-width: 900px), (pointer: coarse)").matches) tab.composer.focusRaw();
-      else term.focus();
-    } else {
+    if (!pane.hidden) {
+      fit.fit();
+      if (raw) {
+        if (matchMedia("(max-width: 900px), (pointer: coarse)").matches) tab.composer.focusRaw();
+        else term.focus();
+      } else {
+        scheduleBlocksSync();
+        tab.composer.focus();
+      }
+    } else if (!raw) {
       scheduleBlocksSync();
-      tab.composer.focus();
     }
   });
   term.onBinary((d) => tab.conn.input(Uint8Array.from(d, (c) => c.charCodeAt(0))));
@@ -1277,9 +1293,13 @@ function ask(kind: "hostkey" | "auth", m: Msg, tab: Tab): void {
     btn("Continue", "yes");
   }
   dlg.onclose = () => {
-    if (kind === "hostkey") tab.conn.trust(dlg.returnValue === "yes");
-    else tab.conn.answer([...body.querySelectorAll("input")].map((i) => i.value));
+    if (kind === "hostkey") {
+      tab.conn.trust(dlg.returnValue === "yes");
+    } else if (dlg.returnValue === "yes") {
+      tab.conn.answer([...body.querySelectorAll("input")].map((i) => i.value));
+    }
   };
+  if (dlg.open) dlg.close("cancel");
   dlg.showModal();
 }
 
@@ -1428,7 +1448,7 @@ async function refresh(): Promise<void> {
             if (!open.composer.isRaw() || open.el.dataset.mode !== "raw") {
               open.composer.setRaw(true);
               open.el.dataset.mode = "raw";
-              open.fit.fit();
+              if (!open.el.hidden) open.fit.fit();
               if (cur === open) {
                 if (matchMedia("(max-width: 900px), (pointer: coarse)").matches) open.composer.focusRaw();
                 else open.term.focus();
@@ -1437,7 +1457,7 @@ async function refresh(): Promise<void> {
           } else if (agentChanged && open.term.buffer.active.type !== "alternate") {
             open.composer.setRaw(false);
             open.el.dataset.mode = "blocks";
-            open.fit.fit();
+            if (!open.el.hidden) open.fit.fit();
             if (cur === open) open.composer.focus();
           }
         }
@@ -2161,7 +2181,7 @@ function executeShortcutAction(action: ShortcutAction): void {
 window.addEventListener(
   "keydown",
   (e) => {
-    const anyDialogOpen = gate.open || vaultDlg.open || devicesDlg.open || settingsDlg.open || $<HTMLDialogElement>("#newdlg").open || $<HTMLDialogElement>("#sharedlg").open || $<HTMLDialogElement>("#cmd-dlg").open || $<HTMLDialogElement>("#help-dlg").open;
+    const anyDialogOpen = gate.open || vaultDlg.open || devicesDlg.open || settingsDlg.open || $<HTMLDialogElement>("#newdlg").open || $<HTMLDialogElement>("#prompt").open || $<HTMLDialogElement>("#sharedlg").open || $<HTMLDialogElement>("#cmd-dlg").open || $<HTMLDialogElement>("#help-dlg").open;
     if (anyDialogOpen) {
       if (leaderArmed) setLeaderArmed(false);
       return;
@@ -2169,7 +2189,10 @@ window.addEventListener(
     const active = document.activeElement;
     const isInTextField =
       active instanceof HTMLInputElement ||
-      (active instanceof HTMLTextAreaElement && !active.closest(".xterm") && !active.closest(".composer"));
+      (active instanceof HTMLTextAreaElement &&
+        !active.closest(".xterm") &&
+        !active.closest(".composer") &&
+        !active.classList.contains("oxidite-raw-kbd-proxy"));
 
     const action = resolveTerminalShortcut(e, leaderArmed, Boolean(cur), isInTextField);
     if (!action) return;
@@ -2715,7 +2738,7 @@ function renderSshPresets(): void {
         (form.elements.namedItem("user") as HTMLInputElement).value = p.user;
         sshAuthSel.value = p.auth_kind;
         syncSshAuthFields();
-        if (p.key_path) (form.elements.namedItem("key_path") as HTMLInputElement).value = p.key_path;
+        (form.elements.namedItem("key_path") as HTMLInputElement).value = p.key_path ?? "";
         (form.elements.namedItem("tmux") as HTMLInputElement).checked = p.tmux;
       };
       const del = el("button", "ssh-preset-del", "×");
@@ -2767,10 +2790,16 @@ $<HTMLDialogElement>("#newdlg").onclose = () => {
   }
   const cwd = s("cwd").trim() || null;
   if (s("kind") === "ssh") {
+    const sshHost = s("host").trim();
+    const sshUser = s("user").trim();
+    if (!sshHost || !sshUser) {
+      showToast("Host and username are required for SSH.");
+      return;
+    }
     saveSshPreset({
-      host: s("host").trim(),
+      host: sshHost,
       port: Number(s("port")) || 22,
-      user: s("user").trim(),
+      user: sshUser,
       auth_kind: sshAuthKind(s("auth_kind")),
       key_path: s("key_path").trim() || undefined,
       tmux: Boolean(f.get("tmux")),
@@ -2780,16 +2809,16 @@ $<HTMLDialogElement>("#newdlg").onclose = () => {
       {
         spec: {
           Ssh: {
-            host: s("host").trim(),
+            host: sshHost,
             port: Number(s("port")) || 22,
-            user: s("user").trim(),
+            user: sshUser,
             auth,
             multiplexer: f.get("tmux") ? "Tmux" : "None",
           },
         },
       },
-      s("host").trim(),
-      s("host").trim(),
+      sshHost,
+      sshHost,
     );
   } else if (s("kind") === "powershell") {
     const initLbl = cwd ? (cwd.split(/[/\\]/).filter(Boolean).pop() ?? "powershell") : "powershell";
@@ -2844,6 +2873,7 @@ function syncPinRequirement(): void {
 ephemeralCheck.addEventListener("change", syncPinRequirement);
 
 function applyAuthenticatedToken(newToken: string, deviceIdHint: string | null = null): void {
+  const tokenChanged = newToken !== token;
   token = newToken;
   activeDeviceId = deviceIdHint ?? (newToken.startsWith("od1.") ? newToken.split(".")[1] ?? null : null);
   if (activeDeviceId) rememberLastDeviceId(activeDeviceId);
@@ -2856,7 +2886,7 @@ function applyAuthenticatedToken(newToken: string, deviceIdHint: string | null =
   authPrompted = false;
   for (const t of tabs) {
     t.conn.setToken(newToken);
-    if (t.a !== "ok") t.conn.reconnectNow();
+    if (tokenChanged || t.a !== "ok") t.conn.reconnectNow();
   }
   void refresh();
   void loadChanges();
@@ -2945,73 +2975,84 @@ gateForm.onsubmit = async (e) => {
       DeviceVault.isAvailable() && window.isSecureContext
         ? await DeviceVault.getEnrolledInfo().catch(() => null)
         : null;
-    const replaceDeviceId = activeDeviceId ?? priorVaultInfo?.deviceId ?? getLastKnownDeviceId();
+    const replaceDeviceId = activeDeviceId ?? priorVaultInfo?.deviceId ?? null;
 
     try {
-      // 1. Try treating input directly as a single-use pairing grant (bootstrap or issued eg_...)
-      const enrollRes = await fetch("/api/v1/devices/enroll", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          grant: raw,
-          label,
-          ...(replaceDeviceId ? { replace_device_id: replaceDeviceId } : {}),
-        }),
-      });
-      if (enrollRes.status >= 500) {
-        gateErr.textContent = `Gateway error (HTTP ${enrollRes.status}). Make sure oxidited is running on the same port as this UI / Vite proxy.`;
-        gateErr.hidden = false;
-        return;
-      }
-      if (enrollRes.ok) {
-        const enrolled = (await enrollRes.json()) as { device_id: string; token: string; label: string };
-        enrolledToken = enrolled.token;
-        enrolledDeviceId = enrolled.device_id;
-        enrolledLabel = enrolled.label || label;
+      if (raw.startsWith("share_")) {
+        enrolledToken = raw;
       } else {
-        // 2. Otherwise verify raw as an existing bearer / od1 device / gateway token
-        const verifyRes = await fetch("/api/v1/sessions", {
-          headers: { Authorization: `Bearer ${raw}` },
+        // 1. Try treating input directly as a single-use pairing grant (bootstrap or issued eg_...)
+        const enrollRes = await fetch("/api/v1/devices/enroll", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            grant: raw,
+            label,
+            ...(replaceDeviceId ? { replace_device_id: replaceDeviceId } : {}),
+          }),
         });
-        if (!verifyRes.ok) {
-          gateErr.textContent =
-            verifyRes.status === 401
-              ? "Token rejected. Check the startup token or generate a fresh pairing link from a paired device."
-              : `Gateway error (HTTP ${verifyRes.status}). Make sure oxidited is running on the same port as this UI / Vite proxy.`;
+        if (enrollRes.status === 429) {
+          gateErr.textContent = "Too many pairing attempts. Wait a minute and try again.";
           gateErr.hidden = false;
           return;
         }
+        if (enrollRes.status >= 500) {
+          gateErr.textContent = `Gateway error (HTTP ${enrollRes.status}). Make sure oxidited is running on the same port as this UI / Vite proxy.`;
+          gateErr.hidden = false;
+          return;
+        }
+        if (enrollRes.ok) {
+          const enrolled = (await enrollRes.json()) as { device_id: string; token: string; label: string };
+          enrolledToken = enrolled.token;
+          enrolledDeviceId = enrolled.device_id;
+          enrolledLabel = enrolled.label || label;
+        } else {
+          // 2. Otherwise verify raw as an existing bearer / od1 device / gateway token
+          const verifyRes = await fetch("/api/v1/sessions", {
+            headers: { Authorization: `Bearer ${raw}` },
+          });
+          if (!verifyRes.ok) {
+            gateErr.textContent =
+              verifyRes.status === 401
+                ? "Token rejected. Check the startup token or generate a fresh pairing link from a paired device."
+                : verifyRes.status === 429
+                  ? "Too many attempts. Wait a minute and try again."
+                  : `Gateway error (HTTP ${verifyRes.status}). Make sure oxidited is running on the same port as this UI / Vite proxy.`;
+            gateErr.hidden = false;
+            return;
+          }
 
-        enrolledToken = raw;
-        enrolledDeviceId = raw.startsWith("od1.") ? raw.split(".")[1] ?? null : null;
-        if (!raw.startsWith("od1.")) {
-          // Automatically convert a bootstrap/gateway token into a unique persistent od1. token for this device
-          try {
-            const grantRes = await fetch("/api/v1/devices/grant", {
-              method: "POST",
-              headers: { Authorization: `Bearer ${raw}`, "Content-Type": "application/json" },
-              body: JSON.stringify({ ttl_secs: 600 }),
-            });
-            if (grantRes.ok) {
-              const { grant } = (await grantRes.json()) as { grant: string };
-              const devRes = await fetch("/api/v1/devices/enroll", {
+          enrolledToken = raw;
+          enrolledDeviceId = raw.startsWith("od1.") ? raw.split(".")[1] ?? null : null;
+          if (!raw.startsWith("od1.")) {
+            // Automatically convert a bootstrap/gateway token into a unique persistent od1. token for this device
+            try {
+              const grantRes = await fetch("/api/v1/devices/grant", {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  grant,
-                  label,
-                  ...(replaceDeviceId ? { replace_device_id: replaceDeviceId } : {}),
-                }),
+                headers: { Authorization: `Bearer ${raw}`, "Content-Type": "application/json" },
+                body: JSON.stringify({ ttl_secs: 600 }),
               });
-              if (devRes.ok) {
-                const enrolled = (await devRes.json()) as { device_id: string; token: string; label?: string };
-                enrolledToken = enrolled.token;
-                enrolledDeviceId = enrolled.device_id;
-                if (enrolled.label) enrolledLabel = enrolled.label;
+              if (grantRes.ok) {
+                const { grant } = (await grantRes.json()) as { grant: string };
+                const devRes = await fetch("/api/v1/devices/enroll", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    grant,
+                    label,
+                    ...(replaceDeviceId ? { replace_device_id: replaceDeviceId } : {}),
+                  }),
+                });
+                if (devRes.ok) {
+                  const enrolled = (await devRes.json()) as { device_id: string; token: string; label?: string };
+                  enrolledToken = enrolled.token;
+                  enrolledDeviceId = enrolled.device_id;
+                  if (enrolled.label) enrolledLabel = enrolled.label;
+                }
               }
+            } catch {
+              // Fallback: keep raw verified token in memory
             }
-          } catch {
-            // Fallback: keep raw verified token in memory
           }
         }
       }
@@ -3103,6 +3144,7 @@ vaultDlg.oncancel = () => {
 };
 
 function openGate(errText = "", prefillGrant = ""): void {
+  authPrompted = true;
   if (vaultDlg.open) vaultDlg.close();
   gateErr.hidden = !errText;
   gateErr.textContent = errText;
@@ -3426,8 +3468,9 @@ async function initAuth(): Promise<void> {
   }
 
   const rawHash = location.hash;
+  const hashParams = new URLSearchParams(rawHash.startsWith("#") ? rawHash.slice(1) : rawHash);
   const pairGrant = parsePairGrantFromHash(rawHash);
-  const hashTok = new URLSearchParams(rawHash.startsWith("#") ? rawHash.slice(1) : rawHash).get("tok")?.trim() || null;
+  const hashTok = (hashParams.get("tok") ?? hashParams.get("token"))?.trim() || null;
 
   // Always scrub sensitive hash parameters from the URL bar/history BEFORE any async work
   if (pairGrant || pendingSessionId || pendingSettingsOpen || hashTok) {
@@ -3445,8 +3488,12 @@ async function initAuth(): Promise<void> {
     return;
   }
 
-  // Legacy #tok= launch (held strictly in memory, never written to sessionStorage)
+  // Share link or legacy #tok= launch (held strictly in memory, never written to sessionStorage)
   if (hashTok) {
+    if (hashTok.startsWith("share_")) {
+      applyAuthenticatedToken(hashTok);
+      return;
+    }
     try {
       const verifyRes = await fetch("/api/sessions", {
         headers: { Authorization: `Bearer ${hashTok}` },
@@ -3549,6 +3596,11 @@ attachInput.onchange = async () => {
       const res = await uploadSessionAttachment(target.id, token, file);
       target.insertPathToken(res.path);
     } catch (err) {
+      if ((err as { status?: number } | null)?.status === 401) {
+        token = "";
+        void promptUnlock("Access token rejected. Unlock or re-pair to attach files.");
+        return;
+      }
       showToast(err instanceof Error ? err.message : "Upload failed");
     }
   }

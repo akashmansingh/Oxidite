@@ -112,6 +112,7 @@ export function createMobileKbdBar(opts: MobileKbdBarOptions): MobileKbdBarHandl
 
     let pointerHandled = false;
     let didRepeat = false;
+    let activePointerId: number | null = null;
 
     const stopRepeat = () => {
       if (repeatTimer !== null) {
@@ -127,6 +128,7 @@ export function createMobileKbdBar(opts: MobileKbdBarOptions): MobileKbdBarHandl
     // Prevent soft-keyboard blur on press; trigger on pointerup (not pointerdown) so accidental touches/scrolls do not misfire.
     btn.addEventListener("pointerdown", (e) => {
       e.preventDefault();
+      activePointerId = e.pointerId;
       pointerHandled = false;
       didRepeat = false;
       if (scrollLocked && btn !== lockBtn) return;
@@ -146,8 +148,10 @@ export function createMobileKbdBar(opts: MobileKbdBarOptions): MobileKbdBarHandl
       }
     });
 
-    btn.addEventListener("pointerup", () => {
+    btn.addEventListener("pointerup", (e) => {
       stopRepeat();
+      if (activePointerId !== e.pointerId) return;
+      activePointerId = null;
       pointerHandled = true;
       if (didRepeat) return;
       if (scrollLocked && btn !== lockBtn) return;
@@ -166,10 +170,15 @@ export function createMobileKbdBar(opts: MobileKbdBarOptions): MobileKbdBarHandl
     });
 
     btn.addEventListener("pointercancel", () => {
+      activePointerId = null;
       stopRepeat();
       pointerHandled = false;
     });
-    btn.addEventListener("pointerleave", stopRepeat);
+    btn.addEventListener("pointerleave", () => {
+      activePointerId = null;
+      pointerHandled = false;
+      stopRepeat();
+    });
 
     return btn;
   }

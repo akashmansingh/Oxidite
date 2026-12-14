@@ -20,7 +20,7 @@ export interface WakeProbeHandle {
 }
 
 export function installWakeProbe(opts: WakeProbeOptions): WakeProbeHandle {
-  const deadlineMs = opts.deadlineMs ?? 4000;
+  const deadlineMs = opts.deadlineMs ?? 8000;
   let pendingTimer: number | null = null;
 
   const clearPending = () => {
