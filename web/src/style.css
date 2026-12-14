@@ -1147,3 +1147,18 @@ article.blk:first-of-type { border-top: 0; padding-top: 0; }
 .help-sc-list { max-height: 360px; overflow-y: auto; margin: 10px 0; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
 .drow.preview.is-highlight { background: color-mix(in srgb, var(--acc) 22%, transparent); }
+
+/* OSC 9;4 progress: 2px bar on the tab's bottom edge and the pane's top edge. */
+.tabprog, .pane-prog { --pc: var(--acc); position: absolute; left: 0; height: 2px; width: var(--p, 0%); background: var(--pc); pointer-events: none; transition: width .2s ease; }
+.tabprog { bottom: 0; }
+.pane-prog { top: 0; z-index: 5; }
+.tabprog[data-state="error"], .pane-prog[data-state="error"] { --pc: var(--delbar); }
+.tabprog[data-state="paused"], .pane-prog[data-state="paused"] { --pc: var(--warn); }
+.tabprog[data-state="indeterminate"], .pane-prog[data-state="indeterminate"] {
+  width: 40%; animation: prog-slide 1.4s ease-in-out infinite alternate;
+}
+@keyframes prog-slide { from { transform: translateX(0); } to { transform: translateX(150%); } }
+@media (prefers-reduced-motion: reduce) {
+  .tabprog[data-state="indeterminate"], .pane-prog[data-state="indeterminate"] { width: 100%; opacity: .6; }
+  .tabprog, .pane-prog { transition: none; }
+}

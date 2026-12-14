@@ -30,7 +30,15 @@ import {
   uploadSessionAttachment,
 } from "./attachments";
 import { collectBufferLines, findMatchesInLines, type SearchMatch } from "./term-search";
-import { decodeOsc52Write, detectLinksInLine } from "./term-links";
+import {
+  decodeOsc52Write,
+  detectLinksInLine,
+  isShiftEnter,
+  openHyperlink,
+  parseOscProgress,
+  shiftEnterSequence,
+  type OscProgress,
+} from "./term-links";
 import { loadSshPresets, removeSshPreset, saveSshPreset } from "./ssh-presets";
 import {
   buildPairShareUrl,
@@ -100,6 +108,8 @@ interface Tab {
   hasWriterControl: boolean;
   viewersCount: number;
   needsAttention: boolean;
+  /** Latest OSC 9;4 progress report, or null when none is active. */
+  progress: OscProgress | null;
   /** Server-assigned id of this tab's current connection; null until `Attached` (or on older servers). */
   myClientId: string | null;
   openFindBar: () => void;
@@ -343,6 +353,19 @@ function tabCaption(t: Tab, compact: boolean): { text: string; tooltip: string; 
   };
 }
 
+function progressLabel(p: OscProgress): string {
+  switch (p.state) {
+    case "indeterminate":
+      return "working";
+    case "error":
+      return p.pct === null ? "progress (error)" : `${p.pct}% (error)`;
+    case "paused":
+      return p.pct === null ? "paused" : `${p.pct}% (paused)`;
+    default:
+      return p.pct === null ? "in progress" : `${p.pct}%`;
+  }
+}
+
 function renderTabs(): void {
   const compact = typeof matchMedia === "function" && matchMedia("(max-width: 900px)").matches;
   const add = el("button", "ib addtab");
@@ -369,6 +392,15 @@ function renderTabs(): void {
       x.onclick = () => requestCloseTab(t);
       if (cap.logoId) b.append(createAgentLogoElement(cap.logoId, cap.text));
       b.append(main, x);
+      if (t.progress) {
+        const bar = el("span", "tabprog");
+        bar.dataset.state = t.progress.state;
+        bar.style.setProperty("--p", `${t.progress.pct ?? (t.progress.state === "indeterminate" ? 100 : 0)}%`);
+        bar.setAttribute("aria-hidden", "true");
+        b.append(bar);
+        b.dataset.progress = t.progress.state;
+        main.title = `${cap.tooltip} — ${progressLabel(t.progress)}`;
+      }
       return b;
     }),
     add,
@@ -579,6 +611,12 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     // Intercept Oxidite browser-safe shortcuts before xterm.js consumes them in Raw Mode.
     customKeyEventHandler: (ev) => {
       if (ev.type !== "keydown") return true;
+      // Raw Mode: Shift+Enter inserts a newline in multiline agent prompts instead of submitting.
+      if (pane.dataset.mode === "raw" && isShiftEnter(ev)) {
+        ev.preventDefault();
+        sendInput(shiftEnterSequence(Boolean(tab.activeAgent)));
+        return false;
+      }
       const action = resolveTerminalShortcut(ev, leaderArmed, Boolean(cur), false);
       if (!action) return true;
       if (action.type === "passthrough_leader") {
@@ -588,6 +626,13 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       return false;
     },
   });
+  // OSC 8 hyperlinks: http(s) only, opened without opener/referrer access.
+  term.options.linkHandler = {
+    activate: (_event, text) => {
+      openHyperlink(text);
+    },
+    allowNonHttpProtocols: false,
+  };
   term.onSelectionChange(() => {
     if (!userSettings.auto_copy_selection) return;
     const sel = term.getSelection();
@@ -666,6 +711,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     hasWriterControl: true,
     viewersCount: 1,
     needsAttention: false,
+    progress: null,
     myClientId: null,
     openFindBar: () => {},
     insertPathToken: () => {},
@@ -675,6 +721,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     cleanup: () => {
       resizeObserver.disconnect();
       window.clearTimeout(fitTimer);
+      window.clearTimeout(progressExpiry);
       if (blockSyncRaf) cancelAnimationFrame(blockSyncRaf);
       blockSyncRaf = 0;
     },
@@ -688,6 +735,31 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
   pane.addEventListener("pointerdown", () => {
     focusedTab = tab;
   });
+  const progressBar = el("div", "pane-prog");
+  progressBar.setAttribute("aria-hidden", "true");
+  pane.prepend(progressBar);
+  let progressExpiry: number | undefined;
+  let progressRaf = 0;
+  const applyProgress = (next: OscProgress): void => {
+    window.clearTimeout(progressExpiry);
+    if (next.state === "clear") {
+      tab.progress = null;
+    } else {
+      tab.progress = { state: next.state, pct: next.pct ?? tab.progress?.pct ?? null };
+      // A program that crashes mid-task never sends "clear"; drop stale progress after a quiet spell.
+      progressExpiry = window.setTimeout(() => applyProgress({ state: "clear", pct: null }), 30_000);
+    }
+    const p = tab.progress;
+    progressBar.dataset.state = p?.state ?? "";
+    progressBar.style.setProperty("--p", `${p?.pct ?? (p?.state === "indeterminate" ? 100 : 0)}%`);
+    progressBar.hidden = !p;
+    if (!progressRaf)
+      progressRaf = requestAnimationFrame(() => {
+        progressRaf = 0;
+        renderTabs();
+      });
+  };
+  progressBar.hidden = true;
   const updateLiveCwd = (rawPath: string): void => {
     const cleaned = rawPath
       .trim()
@@ -706,6 +778,11 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     }, 90);
   };
   term.parser.registerOscHandler(9, (data) => {
+    const progress = parseOscProgress(data);
+    if (progress) {
+      applyProgress(progress);
+      return true;
+    }
     if (data.startsWith("9;")) {
       updateLiveCwd(data.slice(2));
       return true;
@@ -981,6 +1058,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       void loadChanges();
     },
     exit: (c) => {
+      applyProgress({ state: "clear", pct: null });
       tab.b = "down";
       tab.msg = c === null ? "Session ended." : `Session ended with exit code ${c}.`;
       renderTabs();
