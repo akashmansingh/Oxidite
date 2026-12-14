@@ -25,6 +25,8 @@ pub struct SessionHandle {
 pub struct SessionManager {
     sessions: Arc<RwLock<HashMap<SessionId, SessionHandle>>>,
     cwds: Arc<RwLock<HashMap<SessionId, std::path::PathBuf>>>,
+    /// User-chosen display names; entries live exactly as long as their session.
+    labels: Arc<RwLock<HashMap<SessionId, String>>>,
     exited: Arc<RwLock<HashMap<SessionId, (SessionState, Instant)>>>,
     idle_timeout: Duration,
 }
@@ -40,6 +42,7 @@ impl SessionManager {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             cwds: Arc::new(RwLock::new(HashMap::new())),
+            labels: Arc::new(RwLock::new(HashMap::new())),
             exited: Arc::new(RwLock::new(HashMap::new())),
             idle_timeout: super::actor::DEFAULT_IDLE_TIMEOUT,
         }
@@ -54,10 +57,12 @@ impl SessionManager {
     fn make_exit_hook(&self) -> super::actor::ExitHook {
         let sessions = self.sessions.clone();
         let cwds = self.cwds.clone();
+        let labels = self.labels.clone();
         let exited = self.exited.clone();
         Arc::new(move |id, state| {
             sessions.write().remove(&id);
             cwds.write().remove(&id);
+            labels.write().remove(&id);
             if state.is_terminal() {
                 let now = Instant::now();
                 let mut ex = exited.write();
@@ -83,6 +88,36 @@ impl SessionManager {
 
     pub fn remove_cwd(&self, id: SessionId) {
         self.cwds.write().remove(&id);
+    }
+
+    /// Sets (or, with an empty/blank label, clears) a session's custom display name.
+    ///
+    /// The label is sanitized with [`sanitize_session_label`]. Returns the stored label, or `None`
+    /// when the session has no custom label afterwards. Returns `Err` when the session is unknown,
+    /// so labels cannot accumulate for ids that do not exist.
+    pub fn set_label(
+        &self,
+        id: SessionId,
+        raw: &str,
+    ) -> std::result::Result<Option<String>, UnknownSession> {
+        if !self.sessions.read().contains_key(&id) {
+            return Err(UnknownSession);
+        }
+        let clean = sanitize_session_label(raw);
+        let mut labels = self.labels.write();
+        match &clean {
+            Some(label) => {
+                labels.insert(id, label.clone());
+            }
+            None => {
+                labels.remove(&id);
+            }
+        }
+        Ok(clean)
+    }
+
+    pub fn get_label(&self, id: SessionId) -> Option<String> {
+        self.labels.read().get(&id).cloned()
     }
 
     pub fn get_exit_state(&self, id: SessionId) -> Option<SessionState> {
@@ -160,8 +195,33 @@ impl SessionManager {
     pub fn remove(&self, id: SessionId) {
         self.sessions.write().remove(&id);
         self.cwds.write().remove(&id);
+        self.labels.write().remove(&id);
         self.exited.write().remove(&id);
     }
+}
+
+/// The session id passed to [`SessionManager::set_label`] is not (or no longer) live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownSession;
+
+/// Longest custom session label, in characters.
+pub const MAX_SESSION_LABEL_CHARS: usize = 64;
+
+/// Strips control characters, collapses runs of whitespace, trims, and truncates to
+/// [`MAX_SESSION_LABEL_CHARS`]. Returns `None` when nothing printable remains.
+#[must_use]
+pub fn sanitize_session_label(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let truncated: String = cleaned.chars().take(MAX_SESSION_LABEL_CHARS).collect();
+    let trimmed = truncated.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -212,5 +272,61 @@ mod tests {
                 Some(SessionState::Exited { code: Some(42) })
             );
         }
+    }
+    #[test]
+    fn sanitize_session_label_strips_controls_collapses_space_and_truncates() {
+        assert_eq!(
+            sanitize_session_label("  build   server  ").as_deref(),
+            Some("build server")
+        );
+        assert_eq!(
+            sanitize_session_label("a\u{1b}[31mb\u{7}\0c").as_deref(),
+            Some("a[31mbc")
+        );
+        assert_eq!(
+            sanitize_session_label("line1\nline2\ttab").as_deref(),
+            Some("line1 line2 tab")
+        );
+        assert_eq!(sanitize_session_label("   \n\t\u{1b}  "), None);
+        assert_eq!(sanitize_session_label(""), None);
+        let long = "é".repeat(200);
+        let out = sanitize_session_label(&long).unwrap();
+        assert_eq!(out.chars().count(), MAX_SESSION_LABEL_CHARS);
+    }
+
+    #[tokio::test]
+    async fn labels_are_scoped_to_live_sessions_and_cleared_on_exit_or_remove() {
+        let manager = SessionManager::new();
+        let (tx, rx) = mpsc::channel(4);
+        let sid = SessionId::new_v4();
+        manager.create_with_backend(
+            sid,
+            TermSize { rows: 24, cols: 80 },
+            Box::new(ImmediateExitBackend { rx: Some(rx) }),
+        );
+        // Keep the session alive: the backend only exits when we send the event.
+        assert_eq!(
+            manager.set_label(sid, "  my agent ").unwrap().as_deref(),
+            Some("my agent")
+        );
+        assert_eq!(manager.get_label(sid).as_deref(), Some("my agent"));
+        // Blank input clears the custom label.
+        assert_eq!(manager.set_label(sid, " \n ").unwrap(), None);
+        assert_eq!(manager.get_label(sid), None);
+        // Unknown sessions are rejected and leave nothing behind.
+        let ghost = SessionId::new_v4();
+        assert!(manager.set_label(ghost, "x").is_err());
+        assert_eq!(manager.get_label(ghost), None);
+
+        manager.set_label(sid, "keep").unwrap();
+        tx.send(BackendEvent::Exited(Some(0))).await.unwrap();
+        for _ in 0..100 {
+            if manager.get(sid).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(manager.get(sid).is_none());
+        assert_eq!(manager.get_label(sid), None);
     }
 }

@@ -1205,3 +1205,6 @@ article.blk:first-of-type { border-top: 0; padding-top: 0; }
 .wt-wrap { margin: .7rem 0 0; padding: .6rem .7rem; border: 1px dashed var(--line); border-radius: 6px; }
 .wt-wrap .note { padding: 0; font-size: .8rem; }
 #local-cwd:disabled { opacity: .5; cursor: not-allowed; }
+
+/* --- Inline tab rename (double-click a tab or press F2) --- */
+.tabrename { flex: 1; min-width: 0; padding: .15rem .35rem; color: var(--fg); background: var(--bg2); border: 1px solid var(--acc); border-radius: 4px; font: 600 .86rem var(--sans); outline: none; }

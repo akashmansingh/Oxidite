@@ -87,6 +87,9 @@ pub struct SessionRecord {
     #[serde(default)]
     pub state: serde_json::Value,
     pub label: Option<String>,
+    /// True when `label` was chosen by the user (renamed from any device) rather than defaulted.
+    #[serde(default)]
+    pub custom_label: bool,
     pub workspace: Option<String>,
     pub cwd: Option<String>,
     pub active_agent: Option<String>,
@@ -118,6 +121,12 @@ impl SessionRecord {
 
     #[must_use]
     pub fn display_name(&self) -> String {
+        if self.custom_label
+            && let Some(ref l) = self.label
+            && !l.trim().is_empty()
+        {
+            return l.clone();
+        }
         if let Some(ref a) = self.agent_label
             && !a.trim().is_empty()
         {
@@ -456,6 +465,20 @@ pub fn kill_session(
     Ok(())
 }
 
+/// Renames a session on the gateway so every device shows the same name. A blank label restores
+/// the default name.
+pub fn rename_session(
+    gateway_url: &str,
+    token: Option<&str>,
+    session_id: &str,
+    new_label: &str,
+) -> Result<(), ApiClientError> {
+    let path = format!("/api/v1/sessions/{}", url_encode_query(session_id));
+    let body = serde_json::to_string(&RenameBody { label: new_label }).unwrap_or_default();
+    http_request(gateway_url, "PATCH", &path, token, Some(&body))?;
+    Ok(())
+}
+
 pub fn rename_device(
     gateway_url: &str,
     token: Option<&str>,
@@ -526,6 +549,24 @@ mod tests {
     fn decodes_http_chunked_payloads() {
         let raw = b"7\r\n{\"ok\":t\r\n4\r\nrue}\r\n0\r\n\r\n";
         assert_eq!(decode_chunked_body(raw), b"{\"ok\":true}");
+    }
+
+    #[test]
+    fn session_display_name_prefers_the_synced_custom_label() {
+        let json = |extra: &str| -> SessionRecord {
+            serde_json::from_str(&format!(
+                r#"{{"id":"0123456789abcdef","state":"Running","label":"{extra}","workspace":"proj","agent_label":"Claude Code"{}}}"#,
+                if extra == "Build server" { r#","custom_label":true"# } else { "" }
+            ))
+            .unwrap()
+        };
+        // Custom names win over the agent/workspace auto name, on every device.
+        assert_eq!(json("Build server").display_name(), "Build server");
+        // The default `session-xxxx` label is not custom, so the auto name still applies.
+        assert_eq!(
+            json("session-01234567").display_name(),
+            "Claude Code · proj"
+        );
     }
 
     #[test]

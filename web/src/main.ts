@@ -73,6 +73,8 @@ type Sess = {
   id: string;
   state: SessionState;
   label?: string;
+  /** True when `label` is a name the user chose (synced across devices), not the default. */
+  custom_label?: boolean;
   workspace?: string;
   cwd?: string | null;
   cwd_id?: string | null;
@@ -111,6 +113,8 @@ interface Tab {
   hasWriterControl: boolean;
   viewersCount: number;
   needsAttention: boolean;
+  /** Server-synced name chosen by the user (double-click the tab); null while the default name applies. */
+  customLabel: string | null;
   /** Live agent state: streaming (busy), quiet and waiting for the person (needs-input), or idle. */
   activity: ActivityState;
   tracker: ActivityTracker;
@@ -338,6 +342,14 @@ function syncComposer(t: Tab): void {
 }
 
 function tabCaption(t: Tab, compact: boolean): { text: string; tooltip: string; agentId: string | null; logoId: string | null } {
+  if (t.customLabel) {
+    const base = tabCaptionDefault(t, compact);
+    return { ...base, text: t.customLabel, tooltip: base.tooltip ? `${t.customLabel} — ${base.tooltip}` : t.customLabel };
+  }
+  return tabCaptionDefault(t, compact);
+}
+
+function tabCaptionDefault(t: Tab, compact: boolean): { text: string; tooltip: string; agentId: string | null; logoId: string | null } {
   if (t.activeAgent || t.cwd) {
     return formatTabLabel(
       {
@@ -389,7 +401,71 @@ function syncActivityFocus(): void {
   for (const t of tabs) t.tracker.setFocused(visible && (t === cur || t === cur?.pair));
 }
 
+/** Tab whose name is being edited inline; tab strip re-renders wait until the edit ends. */
+let renamingTab: Tab | null = null;
+
+/** Replaces a tab's caption with an input; Enter or blur saves to the gateway, Escape cancels. */
+function beginTabRename(t: Tab, main: HTMLElement): void {
+  if (renamingTab) return;
+  const sid = t.id;
+  if (!sid) {
+    showToast("This session is still starting. Try again in a moment.");
+    return;
+  }
+  renamingTab = t;
+  const input = el("input", "tabrename");
+  input.type = "text";
+  input.maxLength = 64;
+  input.value = t.customLabel ?? tabCaption(t, false).text;
+  input.setAttribute("aria-label", "Session name");
+  input.spellcheck = false;
+  let finished = false;
+  const finish = async (save: boolean): Promise<void> => {
+    if (finished) return;
+    finished = true;
+    const value = input.value;
+    renamingTab = null;
+    if (save && value.trim() !== (t.customLabel ?? tabCaption(t, false).text)) {
+      try {
+        const r = await api<{ label: string; custom_label: boolean }>(
+          `/api/v1/sessions/${encodeURIComponent(sid)}`,
+          { label: value },
+          "PATCH",
+        );
+        t.customLabel = r.custom_label ? r.label : null;
+        delete names[sid];
+        void refresh();
+      } catch (e) {
+        showToast(e instanceof ApiError && e.status === 403 ? "Only the session owner can rename it." : "Could not rename the session.");
+      }
+    }
+    renderTabs();
+  };
+  input.addEventListener("keydown", (ev) => {
+    ev.stopPropagation();
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void finish(true);
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      void finish(false);
+    }
+  });
+  input.addEventListener("blur", () => void finish(true));
+  input.addEventListener("click", (ev) => ev.stopPropagation());
+  input.addEventListener("dblclick", (ev) => ev.stopPropagation());
+  main.replaceWith(input);
+  // Focus after the click that started the edit has finished, or its default action steals focus
+  // back and the blur handler would end the edit immediately.
+  window.setTimeout(() => {
+    if (finished) return;
+    input.focus();
+    input.select();
+  }, 0);
+}
+
 function renderTabs(): void {
+  if (renamingTab) return;
   const compact = typeof matchMedia === "function" && matchMedia("(max-width: 900px)").matches;
   const add = el("button", "ib addtab");
   add.setAttribute("aria-label", "New session");
@@ -410,7 +486,18 @@ function renderTabs(): void {
       b.addEventListener("auxclick", (e) => {
         if (e.button === 1) requestCloseTab(t);
       });
-      main.onclick = () => select(t);
+      // The first click re-renders the strip, so a native `dblclick` never lands on one element;
+      // the second click (detail >= 2) starts the rename instead.
+      main.onclick = (ev) => {
+        if (ev.detail >= 2) beginTabRename(t, main);
+        else select(t);
+      };
+      main.addEventListener("keydown", (ev) => {
+        if (ev.key === "F2") {
+          ev.preventDefault();
+          beginTabRename(t, main);
+        }
+      });
       x.title = "End session (use Pause in Workspaces to suspend)";
       x.setAttribute("aria-label", `Close and end ${cap.text}`);
       x.onclick = () => requestCloseTab(t);
@@ -744,6 +831,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     hasWriterControl: true,
     viewersCount: 1,
     needsAttention: false,
+    customLabel: null,
     activity: "idle" as ActivityState,
     tracker,
     progress: null,
@@ -1493,6 +1581,7 @@ function applyShellAvailabilityUi(): void {
 // Names are pruned only for sessions the server once listed, so a stale in-flight list cannot erase a new one.
 const seen = new Set<string>();
 function resolveSessionLabel(s: Sess): string {
+  if (s.custom_label && s.label) return s.label;
   if (s.active_agent || s.cwd) {
     return formatTabLabel(
       {
@@ -1543,6 +1632,11 @@ async function refresh(): Promise<void> {
           const nextAgent = s.active_agent ?? null;
           const nextAgentLabel = s.agent_label ?? null;
           const nextShellKind = s.shell_kind ?? null;
+          const nextCustomLabel = s.custom_label && s.label ? s.label : null;
+          if (open.customLabel !== nextCustomLabel) {
+            open.customLabel = nextCustomLabel;
+            tabsDirty = true;
+          }
           const agentChanged = open.activeAgent !== nextAgent;
           if (
             open.ws !== nextWs ||

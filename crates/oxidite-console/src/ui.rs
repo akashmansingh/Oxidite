@@ -172,6 +172,7 @@ pub struct ConsoleApp {
     token_revealed: bool,
 
     rename_device_id: Option<String>,
+    rename_session_id: Option<String>,
     rename_draft: String,
     confirm_kill_session_id: Option<String>,
     confirm_revoke_device_id: Option<String>,
@@ -254,6 +255,7 @@ impl ConsoleApp {
             toast_msg: None,
             token_revealed: false,
             rename_device_id: None,
+            rename_session_id: None,
             rename_draft: String::new(),
             confirm_kill_session_id: None,
             confirm_revoke_device_id: None,
@@ -965,6 +967,7 @@ impl ConsoleApp {
         if ctx.wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.rename_device_id = None;
+                self.rename_session_id = None;
             }
             return;
         }
@@ -1004,6 +1007,7 @@ impl ConsoleApp {
         self.confirm_kill_session_id = None;
         self.confirm_revoke_device_id = None;
         self.rename_device_id = None;
+        self.rename_session_id = None;
         if tab != ActiveTab::Overview {
             self.token_revealed = false;
         }
@@ -2273,7 +2277,7 @@ impl ConsoleApp {
                 Col::Fixed(130.0),
                 Col::Flex(1.4),
                 Col::Flex(1.2),
-                Col::Fixed(214.0),
+                Col::Fixed(290.0),
             ],
             &["Session", "Status", "Agent", "Node", ""],
             body_h + foot,
@@ -2312,13 +2316,50 @@ impl ConsoleApp {
             );
             row_chrome(ui, p, row, i + 1 == items.len() && foot == 0.0);
             let mid = y + ROW_H / 2.0;
-            let sub = s
-                .cwd
-                .as_deref()
-                .filter(|c| !c.trim().is_empty())
-                .or(s.workspace.as_deref().filter(|w| !w.trim().is_empty()))
-                .unwrap_or(&s.id);
-            two_line(ui, p, geo.text_cell(0, y, ROW_H), &s.display_name(), sub);
+            let renaming = self.rename_session_id.as_deref() == Some(s.id.as_str());
+            if renaming {
+                let cell = geo.text_cell(0, y, ROW_H);
+                let edit_rect = Rect::from_center_size(
+                    Pos2::new(cell.center().x, mid),
+                    Vec2::new(cell.width().min(300.0), 30.0),
+                );
+                theme::rect_border(
+                    ui.painter(),
+                    edit_rect,
+                    theme::RADIUS,
+                    p.bg_input,
+                    p.accent_fg,
+                );
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(edit_rect.shrink2(Vec2::new(8.0, 0.0)))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                let resp = child.add(
+                    egui::TextEdit::singleline(&mut self.rename_draft)
+                        .frame(false)
+                        .margin(Margin::ZERO)
+                        .font(theme::font(13.0))
+                        .hint_text("Session name (blank resets)")
+                        .char_limit(64)
+                        .desired_width(edit_rect.width() - 16.0),
+                );
+                if self.rename_focus {
+                    resp.request_focus();
+                    self.rename_focus = false;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    act = Some(SessionAct::SaveRename(s.id.clone()));
+                }
+            } else {
+                let sub = s
+                    .cwd
+                    .as_deref()
+                    .filter(|c| !c.trim().is_empty())
+                    .or(s.workspace.as_deref().filter(|w| !w.trim().is_empty()))
+                    .unwrap_or(&s.id);
+                two_line(ui, p, geo.text_cell(0, y, ROW_H), &s.display_name(), sub);
+            }
 
             let state = s.state_label();
             let tone = if s.is_running() {
@@ -2368,7 +2409,27 @@ impl ConsoleApp {
                 r
             };
             let id = |tag: &str| ui.id().with(("ses", &s.id, tag.to_string()));
-            if self.confirm_kill_session_id.as_deref() == Some(s.id.as_str()) {
+            if renaming {
+                let r = slot("Save");
+                if button_at(ui, p, id("save_rename"), r, "Save", None, BtnKind::Primary).clicked()
+                {
+                    act = Some(SessionAct::SaveRename(s.id.clone()));
+                }
+                let r = slot("Cancel");
+                if button_at(
+                    ui,
+                    p,
+                    id("cancel_rename"),
+                    r,
+                    "Cancel",
+                    None,
+                    BtnKind::Secondary,
+                )
+                .clicked()
+                {
+                    act = Some(SessionAct::Cancel);
+                }
+            } else if self.confirm_kill_session_id.as_deref() == Some(s.id.as_str()) {
                 let r = slot("Confirm kill");
                 if button_at(
                     ui,
@@ -2400,6 +2461,10 @@ impl ConsoleApp {
                 let r = slot("Open");
                 if button_at(ui, p, id("open"), r, "Open", None, BtnKind::Secondary).clicked() {
                     act = Some(SessionAct::Open(s.id.clone()));
+                }
+                let r = slot("Rename");
+                if button_at(ui, p, id("rename"), r, "Rename", None, BtnKind::Secondary).clicked() {
+                    act = Some(SessionAct::Rename(s.id.clone(), s.display_name()));
                 }
             }
             y += ROW_H;
@@ -2449,7 +2514,30 @@ impl ConsoleApp {
                 });
             }
             Some(SessionAct::AskKill(sid)) => self.confirm_kill_session_id = Some(sid),
-            Some(SessionAct::Cancel) => self.confirm_kill_session_id = None,
+            Some(SessionAct::Cancel) => {
+                self.confirm_kill_session_id = None;
+                self.rename_session_id = None;
+            }
+            Some(SessionAct::Rename(sid, label)) => {
+                self.confirm_kill_session_id = None;
+                self.rename_device_id = None;
+                self.rename_session_id = Some(sid);
+                self.rename_draft = label;
+                self.rename_focus = true;
+            }
+            Some(SessionAct::SaveRename(sid)) => {
+                let label = self.rename_draft.trim().to_string();
+                self.rename_session_id = None;
+                let gw = self.gateway_url.clone();
+                let tok = self.state.current_token();
+                self.spawn_bg(move |tx| {
+                    let res = api_client::rename_session(&gw, tok.as_deref(), &sid, &label);
+                    let _ = tx.send(BgEvent::MutationFinished {
+                        ok_msg: res.is_ok().then(|| "Session renamed".into()),
+                        err: res.err(),
+                    });
+                });
+            }
             Some(SessionAct::Kill(sid)) => {
                 self.confirm_kill_session_id = None;
                 let gw = self.gateway_url.clone();
@@ -2716,6 +2804,7 @@ impl ConsoleApp {
 
         match act {
             Some(DeviceAct::Rename(did, label)) => {
+                self.rename_session_id = None;
                 self.rename_device_id = Some(did);
                 self.rename_draft = label;
                 self.rename_focus = true;
@@ -3497,6 +3586,8 @@ enum NavAction {
 }
 
 enum SessionAct {
+    Rename(String, String),
+    SaveRename(String),
     Open(String),
     Suspend(String),
     AskKill(String),
