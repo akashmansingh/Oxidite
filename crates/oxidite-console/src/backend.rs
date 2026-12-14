@@ -1653,6 +1653,34 @@ fn clean_cmd_error(stderr: &str) -> String {
     first.chars().take(220).collect()
 }
 
+/// Renders the systemd user unit that starts the gateway at login.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn render_systemd_unit(bin: &std::path::Path, host: &str, port: u16) -> String {
+    // systemd treats `%` specially and splits ExecStart on whitespace, so quote the path.
+    let exec = bin.display().to_string().replace('%', "%%");
+    format!(
+        "[Unit]\nDescription=Oxidite Persistent Terminal Gateway\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironment=OXIDITE_HOST={host}\nEnvironment=OXIDITE_PORT={port}\nEnvironment=OXIDITE_IDLE_SUSPEND_SECS=21600\nExecStart=\"{exec}\"\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n"
+    )
+}
+
+/// Renders the macOS LaunchAgent plist that starts the gateway at login.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn render_launchd_plist(label: &str, bin: &std::path::Path, host: &str, port: u16) -> String {
+    let bin_xml = xml_escape(&bin.to_string_lossy());
+    let host_xml = xml_escape(host);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>{label}</string>\n  <key>ProgramArguments</key><array><string>{bin_xml}</string></array>\n  <key>EnvironmentVariables</key><dict>\n    <key>OXIDITE_HOST</key><string>{host_xml}</string>\n    <key>OXIDITE_PORT</key><string>{port}</string>\n    <key>OXIDITE_IDLE_SUSPEND_SECS</key><string>21600</string>\n  </dict>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n</dict>\n</plist>\n"
+    )
+}
+
+/// `systemctl is-enabled` reports a missing unit as "not-found" on stdout (exit 4) or via
+/// "No such file" on stderr; neither is an error for the startup toggle, just "not registered".
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn is_systemd_not_found(stdout: &str, stderr: &str) -> bool {
+    let err = stderr.to_ascii_lowercase();
+    stdout.trim() == "not-found" || err.contains("not-found") || err.contains("no such file")
+}
+
 pub(crate) fn query_startup_task_blocking() -> StartupTaskState {
     #[cfg(target_os = "linux")]
     {
@@ -1690,7 +1718,7 @@ pub(crate) fn query_startup_task_blocking() -> StartupTaskState {
                     } else {
                         "Not registered".into()
                     },
-                    error: if exists || stderr.to_ascii_lowercase().contains("not-found") {
+                    error: if exists || is_systemd_not_found(&stdout, &stderr) {
                         None
                     } else {
                         Some(clean_cmd_error(&stderr))
@@ -1881,7 +1909,7 @@ pub(crate) fn set_startup_task_enabled_blocking(enabled: bool) -> StartupTaskSta
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1909,10 +1937,7 @@ pub(crate) fn register_startup_task_blocking() -> StartupTaskState {
             return st;
         }
         let (host, port) = gateway_host_port();
-        let unit = format!(
-            "[Unit]\nDescription=Oxidite Persistent Terminal Gateway\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironment=OXIDITE_HOST={host}\nEnvironment=OXIDITE_PORT={port}\nEnvironment=OXIDITE_IDLE_SUSPEND_SECS=21600\nExecStart={}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
-            bin.display()
-        );
+        let unit = render_systemd_unit(&bin, &host, port);
         if let Err(e) = std::fs::write(unit_dir.join(UNIT_NAME), unit) {
             let mut st = query_startup_task_blocking();
             st.error = Some(format!("Failed to write systemd unit: {e}"));
@@ -1941,11 +1966,7 @@ pub(crate) fn register_startup_task_blocking() -> StartupTaskState {
         }
         let (host, port) = gateway_host_port();
         let plist_path = agents_dir.join(format!("{LABEL}.plist"));
-        let bin_xml = xml_escape(&bin.to_string_lossy());
-        let host_xml = xml_escape(&host);
-        let plist = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>{LABEL}</string>\n  <key>ProgramArguments</key><array><string>{bin_xml}</string></array>\n  <key>EnvironmentVariables</key><dict>\n    <key>OXIDITE_HOST</key><string>{host_xml}</string>\n    <key>OXIDITE_PORT</key><string>{port}</string>\n    <key>OXIDITE_IDLE_SUSPEND_SECS</key><string>21600</string>\n  </dict>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n</dict>\n</plist>\n"
-        );
+        let plist = render_launchd_plist(LABEL, &bin, &host, port);
         if let Err(e) = std::fs::write(&plist_path, plist) {
             let mut st = query_startup_task_blocking();
             st.error = Some(format!("Failed to write LaunchAgent plist: {e}"));
@@ -2476,6 +2497,58 @@ pub(crate) fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn systemd_missing_unit_is_not_an_error() {
+        assert!(is_systemd_not_found("not-found\n", ""));
+        assert!(is_systemd_not_found(
+            "",
+            "Failed to get unit file state for x.service: No such file or directory"
+        ));
+        assert!(!is_systemd_not_found(
+            "",
+            "Failed to connect to bus: No medium found"
+        ));
+    }
+
+    #[test]
+    fn systemd_unit_has_required_sections_and_quotes_exec_path() {
+        let unit = render_systemd_unit(
+            std::path::Path::new("/opt/my apps/oxidited%x"),
+            "127.0.0.1",
+            3030,
+        );
+        assert!(
+            unit.contains("[Unit]") && unit.contains("[Service]") && unit.contains("[Install]")
+        );
+        assert!(unit.contains("WantedBy=default.target"));
+        assert!(unit.contains("Environment=OXIDITE_HOST=127.0.0.1"));
+        assert!(unit.contains("Environment=OXIDITE_PORT=3030"));
+        assert!(
+            unit.contains("ExecStart=\"/opt/my apps/oxidited%%x\""),
+            "path with spaces and % must be quoted/escaped: {unit}"
+        );
+    }
+
+    #[test]
+    fn launchd_plist_escapes_xml_and_declares_agent_keys() {
+        let plist = render_launchd_plist(
+            "dev.akashmansingh.oxidited",
+            std::path::Path::new("/Users/a&b/<bin>/oxidited"),
+            "0.0.0.0",
+            3030,
+        );
+        assert!(plist.starts_with("<?xml"));
+        assert!(plist.contains("<key>Label</key><string>dev.akashmansingh.oxidited</string>"));
+        assert!(plist.contains("<string>/Users/a&amp;b/&lt;bin&gt;/oxidited</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key><true/>"));
+        assert!(plist.contains("<key>OXIDITE_PORT</key><string>3030</string>"));
+        assert!(
+            !plist.contains("a&b"),
+            "raw ampersand would make the plist invalid"
+        );
+        assert!(plist.trim_end().ends_with("</plist>"));
+    }
+
     use super::*;
 
     #[test]
