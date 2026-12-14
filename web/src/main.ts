@@ -39,6 +39,7 @@ import {
   shiftEnterSequence,
   type OscProgress,
 } from "./term-links";
+import { isValidWorktreeBranch, suggestWorktreeBranch, worktreeErrorMessage } from "./worktree";
 import { ActivityTracker, type ActivityState } from "./agent-activity";
 import { loadSshPresets, removeSshPreset, saveSshPreset } from "./ssh-presets";
 import {
@@ -66,6 +67,7 @@ import {
 //   GET  /api/git/branches?session=ID       -> { current, branches: string[] }
 //   POST /api/git/checkout { session, branch }
 //   POST /api/git/fetch    { session }
+//   POST /api/v1/git/worktree { session, branch } -> { path, branch }
 // Missing endpoints show an empty state; nothing is faked.
 type Sess = {
   id: string;
@@ -247,8 +249,8 @@ function fitVisible(): void {
   for (const t of tabs) if (!t.el.hidden) t.fit.fit();
 }
 
-async function api<T>(path: string, body?: unknown, methodOverride?: string): Promise<T> {
-  const signal = typeof AbortSignal !== "undefined" && "timeout" in AbortSignal ? AbortSignal.timeout(8000) : undefined;
+async function api<T>(path: string, body?: unknown, methodOverride?: string, timeoutMs = 8000): Promise<T> {
+  const signal = typeof AbortSignal !== "undefined" && "timeout" in AbortSignal ? AbortSignal.timeout(timeoutMs) : undefined;
   let r: Response;
   try {
     r = await fetch(path, {
@@ -1452,6 +1454,25 @@ async function probeShellCapabilities(): Promise<void> {
   }
 }
 
+/** Offers the isolated-worktree option only when the active session is a local Git repository. */
+function syncWorktreeUi(): void {
+  const wrap = document.querySelector<HTMLElement>("#worktree-wrap");
+  const on = document.querySelector<HTMLInputElement>("#wt-on");
+  const branchWrap = document.querySelector<HTMLElement>("#wt-branch-wrap");
+  const note = document.querySelector<HTMLElement>("#wt-note");
+  const branch = document.querySelector<HTMLInputElement>("#wt-branch");
+  const cwd = document.querySelector<HTMLInputElement>("#local-cwd");
+  const ssh = document.querySelector<HTMLInputElement>("#k-ssh");
+  if (!wrap || !on || !branchWrap || !note || !branch) return;
+  const available = !!cur && gitCtx !== null && gitCtx.id === cur.id && cur.shellKind !== "ssh" && !ssh?.checked;
+  wrap.hidden = !available;
+  const enabled = available && on.checked;
+  branchWrap.hidden = !enabled;
+  note.hidden = !enabled;
+  if (cwd) cwd.disabled = enabled;
+  if (enabled && !branch.value.trim()) branch.value = suggestWorktreeBranch();
+}
+
 function applyShellAvailabilityUi(): void {
   const pwshLabel = document.querySelector<HTMLElement>("#lbl-powershell");
   const kLocal = document.querySelector<HTMLInputElement>("#k-local");
@@ -1466,6 +1487,7 @@ function applyShellAvailabilityUi(): void {
   if (cwdWrap) cwdWrap.hidden = !localShellAvailable && !powershellAvailable;
   if (disabledNote) disabledNote.hidden = localShellAvailable || powershellAvailable;
   if (!localShellAvailable && kLocal?.checked && kSsh) kSsh.checked = true;
+  syncWorktreeUi();
 }
 
 // Names are pruned only for sessions the server once listed, so a stale in-flight list cannot erase a new one.
@@ -2866,10 +2888,32 @@ function syncSshAuthFields(): void {
   $("#ssh-passphrase-wrap").hidden = k !== "publickey";
 }
 sshAuthSel.onchange = syncSshAuthFields;
+$("#wt-on").addEventListener("change", syncWorktreeUi);
+for (const id of ["#k-local", "#k-powershell", "#k-ssh"]) $(id).addEventListener("change", syncWorktreeUi);
 syncSshAuthFields();
 
 function sshAuthKind(v: string): "password" | "publickey" | "interactive" {
   return v === "publickey" || v === "interactive" ? v : "password";
+}
+
+/** Creates an isolated Git worktree for the session's repository, then opens a shell inside it. */
+async function openInNewWorktree(sessionId: string | null, branch: string, shell: string | null): Promise<void> {
+  if (!sessionId) {
+    showToast(worktreeErrorMessage(400));
+    return;
+  }
+  try {
+    const r = await api<{ path: string; branch: string }>(
+      "/api/v1/git/worktree",
+      { session: sessionId, branch },
+      undefined,
+      30000,
+    );
+    openTab({ spec: { LocalPty: { shell, cwd: r.path } } }, r.branch.replace(/\//g, "-"), shell ? "powershell" : "shell");
+    showToast(`Worktree ready on ${r.branch}`);
+  } catch (e) {
+    showToast(worktreeErrorMessage(e instanceof ApiError ? e.status : null), 6000);
+  }
 }
 
 $<HTMLDialogElement>("#newdlg").onclose = () => {
@@ -2886,6 +2930,18 @@ $<HTMLDialogElement>("#newdlg").onclose = () => {
     if (el instanceof HTMLInputElement) el.value = "";
   }
   const cwd = s("cwd").trim() || null;
+  const wantsWorktree = Boolean(f.get("worktree")) && !$("#worktree-wrap").hidden && s("kind") !== "ssh";
+  const wtBranch = s("wt_branch").trim();
+  $<HTMLInputElement>("#wt-on").checked = false;
+  $<HTMLInputElement>("#wt-branch").value = "";
+  if (wantsWorktree) {
+    if (!cur || !isValidWorktreeBranch(wtBranch)) {
+      showToast("Enter a valid branch name (letters, digits, . _ - /) to create a worktree.");
+      return;
+    }
+    void openInNewWorktree(cur.id, wtBranch, s("kind") === "powershell" ? "SystemPowerShell" : null);
+    return;
+  }
   if (s("kind") === "ssh") {
     saveSshPreset({
       host: s("host").trim(),

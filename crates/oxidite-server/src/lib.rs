@@ -289,6 +289,7 @@ pub fn create_app(state: AppState) -> Router {
             .route("/git/branches", get(git_api::git_branches_handler))
             .route("/git/checkout", post(git_api::git_checkout_handler))
             .route("/git/fetch", post(git_api::git_fetch_handler))
+            .route("/git/worktree", post(git_api::git_worktree_handler))
             .route("/git/pull", post(git_api::git_pull_handler))
             .route("/git/push", post(git_api::git_push_handler))
             .route("/complete", get(complete_api::complete_handler))

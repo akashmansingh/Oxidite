@@ -224,6 +224,11 @@
     <label class="pick"><input type="radio" name="kind" value="local" id="k-local" checked> Shell on the gateway</label>
     <label class="pick" id="lbl-powershell" hidden><input type="radio" name="kind" value="powershell" id="k-powershell"> System PowerShell</label>
     <label id="local-cwd-wrap">Working directory (optional) <input name="cwd" id="local-cwd" placeholder="Default server directory" autocomplete="off"></label>
+    <div id="worktree-wrap" class="wt-wrap" hidden>
+      <label class="pick"><input type="checkbox" name="worktree" id="wt-on"> Create isolated Git worktree</label>
+      <label id="wt-branch-wrap" hidden>New branch <input name="wt_branch" id="wt-branch" placeholder="agent/my-task" autocomplete="off" spellcheck="false" maxlength="100"></label>
+      <p id="wt-note" class="note" hidden>The session starts in its own checkout next to this repository, so changes stay off your current working tree.</p>
+    </div>
     <label class="pick"><input type="radio" name="kind" value="ssh" id="k-ssh"> Remote host over SSH</label>
     <fieldset id="ssh">
       <div id="ssh-presets-wrap" class="ssh-presets-wrap" hidden>

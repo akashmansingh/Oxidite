@@ -92,6 +92,18 @@ pub struct GitCheckoutRequest {
 }
 
 #[derive(Deserialize)]
+pub struct GitWorktreeRequest {
+    pub session: Option<String>,
+    pub branch: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct GitWorktreeResponse {
+    pub path: String,
+    pub branch: String,
+}
+
+#[derive(Deserialize)]
 pub struct GitFetchRequest {
     pub session: Option<String>,
 }
@@ -932,5 +944,164 @@ pub async fn git_push_handler(
     Ok(Json(GitOpResponse {
         ok: out.ok,
         message: out.message,
+    }))
+}
+
+/// Stricter than [`is_safe_git_branch_name`]: worktree directories are derived from the branch,
+/// so only a conservative portable character set is accepted.
+fn is_valid_worktree_branch(name: &str) -> bool {
+    is_safe_git_branch_name(name)
+        && name.len() <= 100
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+        && name
+            .split('/')
+            .all(|seg| !seg.is_empty() && !seg.starts_with('.'))
+}
+
+/// Directory name for a branch's worktree (`feat/login` becomes `feat-login`).
+fn worktree_dir_name(branch: &str) -> String {
+    branch.replace('/', "-")
+}
+
+/// Finds the main repository root for `repo_root`, even when `repo_root` is itself a linked
+/// worktree, so new worktrees are siblings of the main checkout and never nest.
+async fn resolve_main_repo_root(repo_root: &Path) -> PathBuf {
+    let out = run_git_output(
+        repo_root.to_path_buf(),
+        vec![
+            "rev-parse".into(),
+            "--path-format=absolute".into(),
+            "--git-common-dir".into(),
+        ],
+    )
+    .await;
+    if let Ok(out) = out
+        && out.status.success()
+    {
+        let common = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if common.file_name().is_some_and(|n| n == ".git")
+            && let Some(parent) = common.parent()
+        {
+            return parent.to_path_buf();
+        }
+    }
+    repo_root.to_path_buf()
+}
+
+/// `POST /api/v1/git/worktree`: creates `<repo>.worktrees/<branch>` next to the session's
+/// repository on a new (or existing, unchecked-out) branch and returns its path.
+pub async fn git_worktree_handler(
+    State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(payload): Json<GitWorktreeRequest>,
+) -> Result<Json<GitWorktreeResponse>, StatusCode> {
+    let user_id =
+        check_auth_with_limit(&state, peer.map(|c| c.0), &headers, "git-worktree", 10).await?;
+    let branch = payload.branch.trim().to_string();
+    if !is_valid_worktree_branch(&branch) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Some(cwd) = resolve_session_cwd(&state, &user_id, payload.session.as_deref()).await? else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let Some(repo_root) = resolve_git_toplevel(&state, cwd).await? else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let main_root = resolve_main_repo_root(&repo_root).await;
+    let Some(repo_name) = main_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+    else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let Some(parent) = main_root.parent().map(Path::to_path_buf) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let worktrees_dir = parent.join(format!("{repo_name}.worktrees"));
+    let target = worktrees_dir.join(worktree_dir_name(&branch));
+
+    // Both the repository's parent directory and the main checkout must sit inside the allowed
+    // workspace roots; the new directory is then a child of that parent.
+    let sec = state.security.clone();
+    let (parent_check, root_check) = (parent.clone(), main_root.clone());
+    let allowed = tokio::task::spawn_blocking(move || {
+        sec.is_git_root_allowed(&root_check) && sec.is_workspace_path_allowed(&parent_check)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !allowed {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let lock = repo_op_locks().lock_for(&repo_root);
+    let _guard = lock.try_lock().map_err(|_| StatusCode::CONFLICT)?;
+
+    if tokio::fs::try_exists(&target)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    tokio::fs::create_dir_all(&worktrees_dir)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let exists = run_git_output(
+        repo_root.clone(),
+        vec![
+            "show-ref".into(),
+            "--verify".into(),
+            "--quiet".into(),
+            format!("refs/heads/{branch}"),
+        ],
+    )
+    .await?
+    .status
+    .success();
+    let target_arg = target.to_string_lossy().into_owned();
+    let args: Vec<String> = if exists {
+        vec![
+            "worktree".into(),
+            "add".into(),
+            "--".into(),
+            target_arg,
+            branch.clone(),
+        ]
+    } else {
+        vec![
+            "worktree".into(),
+            "add".into(),
+            "-b".into(),
+            branch.clone(),
+            "--".into(),
+            target_arg,
+        ]
+    };
+    let out = run_git_output(repo_root, args).await?;
+    if !out.status.success() {
+        // The branch may already be checked out in another worktree; treat that as a conflict.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(if stderr.contains("already") {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        });
+    }
+
+    let sec = state.security.clone();
+    let created = tokio::task::spawn_blocking(move || {
+        security::canonical_clean_path(&target).filter(|p| sec.is_workspace_path_allowed(p))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(GitWorktreeResponse {
+        path: created.to_string_lossy().into_owned(),
+        branch,
     }))
 }

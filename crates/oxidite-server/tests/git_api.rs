@@ -585,3 +585,143 @@ async fn test_fs_worktree_list_and_preview_api() {
 
     let _ = std::fs::remove_dir_all(&temp_root);
 }
+
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[tokio::test]
+async fn test_git_worktree_creates_isolated_checkout_and_rejects_bad_input() {
+    let temp_root = std::env::temp_dir().join(format!("oxidite-git-wt-{}", uuid::Uuid::new_v4()));
+    let repo_dir = temp_root.join("repo");
+    let _ = std::fs::remove_dir_all(&temp_root);
+    init_temp_repo(&repo_dir);
+    git_stdout(&repo_dir, &["branch", "existing-br"]);
+
+    let manager = SessionManager::new();
+    let repo_sid = uuid::Uuid::new_v4();
+    let wt_sid = uuid::Uuid::new_v4();
+    manager.set_cwd(repo_sid, repo_dir.clone());
+
+    let (state, token) = test_state(manager.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, create_app(state)).await.unwrap();
+    });
+    let post = |sid: uuid::Uuid, branch: &str| {
+        http_post(
+            addr,
+            "/api/v1/git/worktree",
+            &token,
+            serde_json::json!({ "session": sid.to_string(), "branch": branch }),
+        )
+    };
+
+    // New branch: creates <repo>.worktrees/feat-agent-x on branch feat/agent-x.
+    let (status, body) = post(repo_sid, "feat/agent-x").await;
+    assert_eq!(status, 200, "body: {body}");
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["branch"], "feat/agent-x");
+    let wt_path = std::path::PathBuf::from(parsed["path"].as_str().unwrap());
+    let expected =
+        std::fs::canonicalize(temp_root.join("repo.worktrees").join("feat-agent-x")).unwrap();
+    assert_eq!(std::fs::canonicalize(&wt_path).unwrap(), expected);
+    assert!(wt_path.join("file with spaces.txt").is_file());
+    assert_eq!(
+        git_stdout(&wt_path, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "feat/agent-x"
+    );
+    // The worktree is isolated: the main checkout's uncommitted edits are not copied over.
+    assert_eq!(
+        std::fs::read_to_string(wt_path.join("file with spaces.txt")).unwrap(),
+        "hello\n"
+    );
+    assert!(!wt_path.join("untracked note.txt").exists());
+    assert!(repo_dir.join("untracked note.txt").is_file());
+
+    // Same branch again: the directory (and branch) already exist.
+    assert_eq!(post(repo_sid, "feat/agent-x").await.0, 409);
+
+    // Unsafe or malformed branch names never reach git.
+    for bad in ["-x", "a b", "../evil", "a;touch pwned", ".hidden"] {
+        assert_eq!(post(repo_sid, bad).await.0, 400, "branch {bad:?}");
+    }
+    assert!(!temp_root.join("pwned").exists());
+
+    // An existing, unchecked-out branch is reused instead of recreated.
+    let (status, body) = post(repo_sid, "existing-br").await;
+    assert_eq!(status, 200, "body: {body}");
+
+    // A session that lives inside a worktree creates siblings, not nested worktrees.
+    manager.set_cwd(wt_sid, wt_path.clone());
+    let (status, body) = post(wt_sid, "second/branch").await;
+    assert_eq!(status, 200, "body: {body}");
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(parsed["path"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(temp_root.join("repo.worktrees").join("second-branch")).unwrap()
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[tokio::test]
+async fn test_git_worktree_requires_auth_and_respects_workspace_roots() {
+    let temp_root = std::env::temp_dir().join(format!("oxidite-git-wtj-{}", uuid::Uuid::new_v4()));
+    let jail = temp_root.join("jail");
+    let inside_repo = jail.join("repo");
+    let outside_repo = temp_root.join("outside");
+    let _ = std::fs::remove_dir_all(&temp_root);
+    init_temp_repo(&inside_repo);
+    init_temp_repo(&outside_repo);
+
+    let manager = SessionManager::new();
+    let inside_sid = uuid::Uuid::new_v4();
+    let outside_sid = uuid::Uuid::new_v4();
+    manager.set_cwd(inside_sid, inside_repo.clone());
+    manager.set_cwd(outside_sid, outside_repo.clone());
+
+    let (mut state, token) = test_state(manager);
+    state.security.workspace_roots = vec![jail.clone()];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, create_app(state)).await.unwrap();
+    });
+
+    let body =
+        |sid: uuid::Uuid| serde_json::json!({ "session": sid.to_string(), "branch": "wt-a" });
+
+    let (status, _) = http_post(
+        addr,
+        "/api/v1/git/worktree",
+        "wrong-token",
+        body(inside_sid),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // Repository outside the allowed roots: refused, nothing created.
+    let (status, _) = http_post(addr, "/api/v1/git/worktree", &token, body(outside_sid)).await;
+    assert_eq!(status, 403);
+    assert!(!temp_root.join("outside.worktrees").exists());
+
+    // Repository inside the roots: its worktree sibling stays inside the roots too.
+    let (status, resp) = http_post(addr, "/api/v1/git/worktree", &token, body(inside_sid)).await;
+    assert_eq!(status, 200, "body: {resp}");
+    assert!(jail.join("repo.worktrees").join("wt-a").is_dir());
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}

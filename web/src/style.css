@@ -1200,3 +1200,8 @@ article.blk:first-of-type { border-top: 0; padding-top: 0; }
 @media (prefers-reduced-motion: reduce) {
   .pane[data-act="needs-input"]::after, .sess[data-act] .dot { animation: none; }
 }
+
+/* --- New session dialog: isolated Git worktree option --- */
+.wt-wrap { margin: .7rem 0 0; padding: .6rem .7rem; border: 1px dashed var(--line); border-radius: 6px; }
+.wt-wrap .note { padding: 0; font-size: .8rem; }
+#local-cwd:disabled { opacity: .5; cursor: not-allowed; }
