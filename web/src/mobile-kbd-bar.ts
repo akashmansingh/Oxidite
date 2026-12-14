@@ -15,6 +15,8 @@ export interface MobileKbdBarOptions {
   onShiftEnter?: () => void;
   /** Triggered when Scroll-Lock / Read-Only mode toggles. */
   onScrollLockChange?: (locked: boolean) => void;
+  /** Triggered when the mobile Attach button is tapped. */
+  onAttach?: () => void;
   /** Returns true when the terminal is in raw/alternate-screen mode (e.g. vim). */
   isRawMode?: () => boolean;
 }
@@ -284,7 +286,14 @@ export function createMobileKbdBar(opts: MobileKbdBarOptions): MobileKbdBarHandl
         // Ignore clipboard permission denial silently
       });
   });
-  fixedRow.append(pasteBtn, lockBtn);
+  if (opts.onAttach) {
+    const attachBtn = makeFixedButton("Attach", "Upload file or screenshot and insert path", () => {
+      opts.onAttach?.();
+    });
+    fixedRow.append(pasteBtn, attachBtn, lockBtn);
+  } else {
+    fixedRow.append(pasteBtn, lockBtn);
+  }
 
   // Scrollable symbol strip: DO NOT call e.preventDefault() on pointerdown so horizontal
   // touch panning works smoothly on iOS Safari & Android Chrome.

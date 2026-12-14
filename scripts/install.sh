@@ -185,7 +185,8 @@ case "$OS" in
         PLATFORM="linux"
         case "$ARCH" in
             x86_64|amd64) TARGET_ARCH="x86_64"; DEB_ARCH="amd64" ;;
-            *) die "Prebuilt Linux packages are currently published for x86_64 only (detected: $ARCH). Build from source with Cargo." ;;
+            aarch64|arm64) TARGET_ARCH="aarch64"; DEB_ARCH="arm64" ;;
+            *) die "Prebuilt Linux packages are currently published for x86_64 and arm64 only (detected: $ARCH). Build from source with Cargo." ;;
         esac
         ;;
     Darwin)

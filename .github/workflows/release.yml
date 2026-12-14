@@ -140,6 +140,50 @@ jobs:
             dist/linux/oxidite-*.tar.gz
             dist/linux/SHA256SUMS.linux.txt
 
+
+  build-linux-arm64:
+    name: Build Linux Release (.deb + .tar.gz, arm64)
+    needs: [meta]
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux native GPU & Debian packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            dpkg-dev \
+            libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libwayland-dev libssl-dev
+
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build web assets
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Build oxidited & oxidite-console release binaries (arm64)
+        run: |
+          cargo build --release --locked -p oxidite-server --bin oxidited
+          cargo build --release --locked -p oxidite-console --bin oxidite-console
+
+      - name: Package Debian (.deb) and portable .tar.gz (arm64)
+        run: |
+          bash packaging/linux/build-deb.sh "${{ needs.meta.outputs.version }}" arm64 dist/linux-arm64
+          mv dist/linux-arm64/SHA256SUMS.linux.txt dist/linux-arm64/SHA256SUMS.linux-arm64.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-release
+          path: |
+            dist/linux-arm64/oxidite_*.deb
+            dist/linux-arm64/oxidite-*.tar.gz
+            dist/linux-arm64/SHA256SUMS.linux-arm64.txt
+
   build-macos:
     name: Build macOS Release (.dmg + .tar.gz, Apple Silicon)
     needs: [meta]
@@ -175,7 +219,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
-    needs: [meta, build-windows, build-linux, build-macos]
+    needs: [meta, build-windows, build-linux, build-linux-arm64, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -186,7 +230,7 @@ jobs:
       - name: Merge platform checksums into SHA256SUMS.txt
         run: |
           rm -f artifacts/SHA256SUMS.txt
-          for f in artifacts/SHA256SUMS.windows.txt artifacts/SHA256SUMS.linux.txt artifacts/SHA256SUMS.macos.txt; do
+          for f in artifacts/SHA256SUMS.windows.txt artifacts/SHA256SUMS.linux.txt artifacts/SHA256SUMS.linux-arm64.txt artifacts/SHA256SUMS.macos.txt; do
             if [ -f "$f" ]; then
               cat "$f" >> artifacts/SHA256SUMS.txt
               rm -f "$f"

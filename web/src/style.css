@@ -258,7 +258,7 @@ dialog:has(#k-ssh:checked) #ssh { display: block; }
 #sb { align-self: stretch; height: 100%; width: 2.5rem; min-width: 2.5rem; margin: 0; border-radius: 0; border-right: 1px solid var(--line); color: var(--fg); }
 #sb[aria-pressed="true"] { background: transparent; color: var(--fg); }
 #sb:hover { background: var(--bg3); }
-#tabs { display: flex; flex: 1; align-items: stretch; gap: 0; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+#tabs { display: flex; flex: 1 1 12rem; align-items: stretch; gap: 0; min-width: 12rem; overflow-x: auto; scrollbar-width: none; }
 .tab { --tabc: var(--acc); position: relative; flex: 0 1 12.5rem; min-width: 7.5rem; display: flex; align-items: center; gap: .5rem; height: 100%; padding: 0 .4rem 0 .75rem; color: var(--mute); background: transparent; border-right: 1px solid var(--line); border-radius: 0; transition: background .15s, color .15s; }
 .tab-logo { width: 18px; height: 18px; flex: none; display: block; object-fit: contain; }
 .tab-logo[alt="Codex"] { width: 20px; height: 20px; transform: scale(1.1); }
@@ -315,7 +315,7 @@ dialog:has(#k-ssh:checked) #ssh { display: block; }
 #newdlg select { width: 100%; padding: .45rem .55rem; background: var(--bg2); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; font: inherit; }
 
 /* ribbon icon cluster */
-.rib { display: flex; align-items: center; gap: 2px; margin-left: .2rem; }
+.rib { display: flex; flex: 0 1 auto; align-items: center; gap: 2px; min-width: 8rem; margin-left: .2rem; overflow-x: auto; scrollbar-width: none; }
 .rib-sep { width: 1px; height: 1rem; margin: 0 .3rem; background: var(--line); }
 
 /* command input bar: flat prompt below context chips, plus Warp-style command history blocks */
@@ -917,3 +917,233 @@ article.blk:first-of-type { border-top: 0; padding-top: 0; }
   padding: .9rem 1.1rem;
   font: 600 .85rem/1.4 var(--sans);
 }
+
+
+/* ---- Milestones 2 & 3: File drop, Scrollback Find, Attention Inbox, Share, Palette ---- */
+.pane { position: relative; }
+.pane.drop-active::after {
+  content: "Drop files to insert path into terminal / agent";
+  position: absolute;
+  inset: 10px;
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--acc);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg) 86%, var(--acc) 14%);
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.find-bar {
+  position: absolute;
+  top: 8px;
+  right: 14px;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--line2, var(--line));
+  border-radius: 8px;
+  background: var(--bg2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.find-bar[hidden] { display: none; }
+.find-bar input {
+  width: 190px;
+  height: 26px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12px;
+}
+.find-count {
+  min-width: 44px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--mut);
+  font-variant-numeric: tabular-nums;
+}
+.find-btn {
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 11px;
+  cursor: pointer;
+}
+.find-btn[aria-pressed="true"] {
+  border-color: var(--acc);
+  color: var(--acc);
+}
+
+.fs-item-wrap {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.fs-item-wrap > .fs-row {
+  flex: 1;
+  min-width: 0;
+}
+.fs-insert-btn {
+  opacity: 0;
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg2);
+  color: var(--mut);
+  font-size: 11px;
+  cursor: pointer;
+}
+.fs-item-wrap:hover .fs-insert-btn,
+.fs-insert-btn:focus-visible {
+  opacity: 1;
+  color: var(--fg);
+}
+@media (pointer: coarse) {
+  .fs-insert-btn { opacity: 0.85; }
+}
+
+.tab[data-attn="1"]::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--acc);
+  margin-left: 6px;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--acc) 28%, transparent);
+  animation: ox-attn-pulse 1.6s ease-in-out infinite;
+}
+@keyframes ox-attn-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+
+.presence-pill {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg2);
+  color: var(--acc);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ox-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 42px;
+  z-index: 60;
+  max-width: min(420px, calc(100vw - 32px));
+  padding: 8px 13px;
+  border: 1px solid var(--acc);
+  border-radius: 8px;
+  background: var(--bg2);
+  color: var(--fg);
+  font-size: 12.5px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
+}
+.ox-toast[hidden] { display: none; }
+
+.ssh-presets-wrap { margin-bottom: 10px; }
+.ssh-presets-label { font-size: 11px; color: var(--mut); margin-bottom: 5px; }
+.ssh-presets-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.ssh-preset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg2);
+  color: var(--fg);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.ssh-preset-chip:hover { border-color: var(--acc); }
+.ssh-preset-del {
+  border: 0;
+  background: transparent;
+  color: var(--mut);
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.share-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.share-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg2);
+}
+.share-item-url {
+  font-family: ui-monospace, monospace;
+  font-size: 11.5px;
+  word-break: break-all;
+  color: var(--fg);
+}
+.share-item-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--mut); }
+.flex1 { flex: 1; min-width: 0; }
+
+#cmd-dlg {
+  width: min(560px, calc(100vw - 24px));
+  padding: 0;
+  overflow: hidden;
+}
+.cmd-shell { display: flex; flex-direction: column; }
+#cmd-input {
+  width: 100%;
+  padding: 13px 16px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg2);
+  color: var(--fg);
+  font-size: 14px;
+  outline: none;
+}
+.cmd-list {
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 8px 11px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  font-size: 13px;
+  cursor: pointer;
+}
+.cmd-row:hover, .cmd-row:focus-visible {
+  border-color: var(--acc);
+  background: var(--bg2);
+  outline: none;
+}
+.cmd-row small { color: var(--mut); font-family: ui-monospace, monospace; font-size: 11px; }
+.help-sc-list { max-height: 360px; overflow-y: auto; margin: 10px 0; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
+.drow.preview.is-highlight { background: color-mix(in srgb, var(--acc) 22%, transparent); }

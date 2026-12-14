@@ -1482,7 +1482,6 @@ impl ConsoleApp {
             .remote_url
             .as_deref()
             .is_some_and(|u| u.starts_with("https://"));
-        #[cfg(windows)]
         let startup_view: (String, Tone, Option<NavAction>) = match &self.startup_task {
             None => ("…".into(), Tone::Idle, None),
             Some(_) if self.startup_busy => ("…".into(), Tone::Idle, None),
@@ -1611,7 +1610,6 @@ impl ConsoleApp {
                     if nav_item(ui, p, Icon::Copy, "Copy URL", None, false, collapsed).clicked() {
                         action = Some(NavAction::CopyUrl);
                     }
-                    #[cfg(windows)]
                     {
                         let (pill, tone, click) = &startup_view;
                         let resp = startup_item(ui, p, pill, *tone, collapsed);
@@ -3853,7 +3851,6 @@ fn nav_group(ui: &mut egui::Ui, p: &Palette, label: &str, collapsed: bool) {
     }
 }
 
-#[cfg(windows)]
 fn startup_item(
     ui: &mut egui::Ui,
     p: &Palette,

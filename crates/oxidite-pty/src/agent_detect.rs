@@ -496,7 +496,7 @@ fn read_process_argv01(pid: u32) -> Option<(Option<String>, Option<String>)> {
     win_probe::read_peb_argv01(pid)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn take_process_snapshot() -> Vec<ProcNode> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -532,7 +532,7 @@ fn take_process_snapshot() -> Vec<ProcNode> {
     out
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn read_process_argv01(pid: u32) -> Option<(Option<String>, Option<String>)> {
     use std::io::Read;
     let file = std::fs::File::open(format!("/proc/{pid}/cmdline")).ok()?;
@@ -553,6 +553,82 @@ fn read_process_argv01(pid: u32) -> Option<(Option<String>, Option<String>)> {
         t.zeroize();
     }
     Some(pair)
+}
+
+/// Parses `ps -axo pid=,ppid=,comm=` output (macOS/BSD) into `ProcNode` records.
+#[allow(dead_code)]
+fn parse_macos_ps_snapshot(stdout: &str) -> Vec<ProcNode> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(parent) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let rest: String = parts.collect::<Vec<_>>().join(" ");
+        if rest.is_empty() {
+            continue;
+        }
+        let exe_name = rest.rsplit('/').next().unwrap_or(&rest).trim().to_string();
+        out.push(ProcNode {
+            pid,
+            ppid: parent,
+            exe_name,
+            start_time: None,
+        });
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn take_process_snapshot() -> Vec<ProcNode> {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,comm="])
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_macos_ps_snapshot(&text)
+}
+
+#[cfg(target_os = "macos")]
+fn read_process_argv01(pid: u32) -> Option<(Option<String>, Option<String>)> {
+    let out = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut raw = String::from_utf8_lossy(&out.stdout)
+        .chars()
+        .take(MAX_CMDLINE_BYTES)
+        .collect::<String>();
+    let pair = extract_first_two_args(raw.trim());
+    raw.zeroize();
+    Some(pair)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn take_process_snapshot() -> Vec<ProcNode> {
+    Vec::new()
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn read_process_argv01(_pid: u32) -> Option<(Option<String>, Option<String>)> {
+    None
 }
 
 #[cfg(windows)]
@@ -1036,5 +1112,18 @@ mod tests {
         );
         assert!(OPAQUE_CONTAINERS.contains(&"screen"));
         assert!(OPAQUE_CONTAINERS.contains(&"tmux"));
+    }
+
+    #[test]
+    fn parses_macos_ps_snapshot_cleanly() {
+        let sample = "  101     1 /bin/zsh\n  205   101 /opt/homebrew/bin/node\n  206   205 /Users/dev/.local/bin/claude\n";
+        let nodes = parse_macos_ps_snapshot(sample);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0].pid, 101);
+        assert_eq!(nodes[0].ppid, 1);
+        assert_eq!(nodes[0].exe_name, "zsh");
+        assert_eq!(nodes[2].pid, 206);
+        assert_eq!(nodes[2].ppid, 205);
+        assert_eq!(nodes[2].exe_name, "claude");
     }
 }

@@ -1,0 +1,18 @@
+name: Feature Request
+description: Suggest an improvement to Oxidite's terminal, console, mobile PWA, or clustering.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow Friction
+      description: What are you trying to do today that feels clunky or missing?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the UX, CLI flag, or protocol behavior you'd like to see.
+    validations:
+      required: true

@@ -237,7 +237,11 @@ pub fn create_app(state: AppState) -> Router {
             Method::PATCH,
             Method::DELETE,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static("x-filename"),
+        ]);
 
     let api_routes = || {
         Router::new()
@@ -250,6 +254,11 @@ pub fn create_app(state: AppState) -> Router {
             .route("/nodes", get(list_nodes_handler))
             .route("/overview", get(overview_handler))
             .route("/sessions/:id/share", post(create_share_handler))
+            .route(
+                "/sessions/:id/attachments",
+                post(upload_session_attachment_handler)
+                    .layer(axum::extract::DefaultBodyLimit::max(MAX_ATTACHMENT_BYTES)),
+            )
             .route("/shares/:token", delete(revoke_share_handler))
             .route("/devices/enroll", post(enroll_device_handler))
             .route("/devices/grant", post(issue_device_grant_handler))
@@ -1590,6 +1599,215 @@ async fn authorize_session_rest(
         .map_err(|e| e.status)
 }
 
+const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+const ATTACHMENT_TTL_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Serialize)]
+pub struct AttachmentUploadResponse {
+    pub path: String,
+    pub filename: String,
+    pub size: usize,
+    pub mime: String,
+}
+
+fn decode_percent_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn sanitize_attachment_filename(raw: &str) -> String {
+    let decoded = decode_percent_utf8(raw.trim());
+    let base = decoded
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("attachment.bin")
+        .trim();
+    let mut clean: String = base
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .map(|c| if c.is_whitespace() { '_' } else { c })
+        .collect();
+    while clean.starts_with('.') {
+        clean.remove(0);
+    }
+    clean = clean.replace("..", ".");
+    if clean.is_empty() {
+        return "attachment.bin".to_string();
+    }
+    if clean.chars().count() > 96 {
+        let ext = std::path::Path::new(&clean)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.len() <= 12)
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let stem_budget = 96usize.saturating_sub(ext.chars().count());
+        let stem: String = clean.chars().take(stem_budget).collect();
+        return format!("{stem}{ext}");
+    }
+    clean
+}
+
+fn attachments_root_dir() -> std::path::PathBuf {
+    if let Ok(custom) = std::env::var("OXIDITE_ATTACHMENTS_DIR")
+        && !custom.trim().is_empty()
+    {
+        return std::path::PathBuf::from(custom.trim());
+    }
+    std::env::temp_dir().join("oxidite-attachments")
+}
+
+fn prune_stale_attachments(root: &std::path::Path) {
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(ATTACHMENT_TTL_SECS))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let Ok(session_dirs) = std::fs::read_dir(root) else {
+        return;
+    };
+    for dir_entry in session_dirs.flatten().take(64) {
+        let dir_path = dir_entry.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&dir_path) else {
+            continue;
+        };
+        let mut remaining = 0usize;
+        for f in files.flatten().take(256) {
+            let p = f.path();
+            let expired = f
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .is_some_and(|mtime| mtime < cutoff);
+            if expired {
+                let _ = std::fs::remove_file(&p);
+            } else {
+                remaining += 1;
+            }
+        }
+        if remaining == 0 {
+            let _ = std::fs::remove_dir(&dir_path);
+        }
+    }
+}
+
+/// Saves a dropped desktop file, pasted screenshot, or mobile attachment into an isolated host
+/// directory (never inside `~/.oxidite`) and returns its canonical host path so the terminal or
+/// coding agent can read it directly.
+async fn upload_session_attachment_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Path(session_id_str): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<AttachmentUploadResponse>, api_error::ApiError> {
+    let rl_key =
+        security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "session_attachment");
+    if !state
+        .rate_limiter
+        .check_limit(&rl_key, 30, Duration::from_secs(60))
+    {
+        return Err(api_error::ApiError::rate_limited(
+            "Too many file uploads; retry shortly",
+        ));
+    }
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    let sid = session_id_str
+        .parse::<SessionId>()
+        .map_err(|_| api_error::ApiError::bad_request("Invalid session UUID"))?;
+    let owner_matches = state.auth.is_session_owner(sid, &principal.user_id);
+    authz::authorize(&principal, authz::Action::ManageSession { owner_matches })?;
+    if state.manager.get(sid).is_none() {
+        return Err(api_error::ApiError::not_found("Session not found"));
+    }
+    if body.is_empty() {
+        return Err(api_error::ApiError::bad_request(
+            "Attachment body cannot be empty",
+        ));
+    }
+    if body.len() > MAX_ATTACHMENT_BYTES {
+        return Err(api_error::ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            api_error::ApiErrorCode::PayloadTooLarge,
+            "Attachment exceeds 25 MiB limit",
+        ));
+    }
+
+    let raw_name = headers
+        .get("x-filename")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("attachment.bin");
+    let filename = sanitize_attachment_filename(raw_name);
+    let mime = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+
+    let short_sid: String = sid.to_string().chars().take(8).collect();
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let nonce: u32 = rand::random();
+    let stored_name = format!("{ts_ms}-{nonce:08x}-{filename}");
+    let size = body.len();
+    let data = body.to_vec();
+
+    let saved_path = tokio::task::spawn_blocking(move || -> std::io::Result<std::path::PathBuf> {
+        let root = attachments_root_dir();
+        std::fs::create_dir_all(&root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+        }
+        prune_stale_attachments(&root);
+
+        let session_dir = root.join(&short_sid);
+        std::fs::create_dir_all(&session_dir)?;
+        let target = session_dir.join(&stored_name);
+        std::fs::write(&target, &data)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(security::canonical_clean_path(&target).unwrap_or(target))
+    })
+    .await
+    .map_err(|_| api_error::ApiError::internal("Attachment storage worker panicked"))?
+    .map_err(|e| api_error::ApiError::internal(format!("Failed saving attachment: {e}")))?;
+
+    Ok(Json(AttachmentUploadResponse {
+        path: saved_path.to_string_lossy().into_owned(),
+        filename,
+        size,
+        mime,
+    }))
+}
+
 async fn suspend_session_handler(
     State(state): State<AppState>,
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
@@ -2117,12 +2335,15 @@ async fn handle_ws(
                             let _ = server_tx.send(ServerMsg::Created { session: sid }).await;
                         }
                         Err(message) => {
-                            let code = if message.contains("not accepted") {
-                                ErrorCode::Unauthorized
-                            } else {
-                                ErrorCode::BackendError
-                            };
-                            let _ = server_tx.send(ServerMsg::Error { code, message }).await;
+                            // A rejected SSH host key or credential is a backend failure, not a
+                            // gateway auth failure: `Unauthorized` makes the web client discard the
+                            // user's gateway device token and re-prompt for unlock.
+                            let _ = server_tx
+                                .send(ServerMsg::Error {
+                                    code: ErrorCode::BackendError,
+                                    message,
+                                })
+                                .await;
                         }
                     }
                 } else if let Ok(mut superseded) = res {
@@ -2493,9 +2714,11 @@ async fn handle_ws(
                                     *key_path = canon_key.to_string_lossy().into_owned();
                                 }
                                 Ok(Err(msg)) => {
+                                    // Not `Unauthorized`: that code makes the web client drop the
+                                    // user's gateway token, but only the SSH key path was rejected.
                                     let _ = server_tx
                                         .send(ServerMsg::Error {
-                                            code: ErrorCode::Unauthorized,
+                                            code: ErrorCode::BackendError,
                                             message: msg.to_string(),
                                         })
                                         .await;

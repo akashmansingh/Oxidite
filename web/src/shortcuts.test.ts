@@ -44,4 +44,16 @@ describe("shortcuts", () => {
     expect(resolveTerminalShortcut(ev({ key: "ArrowLeft", altKey: true }), false, true, false)).toBeNull();
     expect(resolveTerminalShortcut(ev({ key: "b", ctrlKey: true }), false, true, true)).toBeNull();
   });
+
+  test("resolves Ctrl+Shift+F scrollback search and Ctrl+Shift+P command palette", () => {
+    expect(resolveTerminalShortcut(ev({ key: "F", ctrlKey: true, shiftKey: true }), false, true, false)).toEqual({
+      type: "search_scrollback",
+    });
+    expect(resolveTerminalShortcut(ev({ key: "P", ctrlKey: true, shiftKey: true }), false, true, false)).toEqual({
+      type: "command_palette",
+    });
+    expect(resolveTerminalShortcut(ev({ key: "f" }), true, true, false)).toEqual({
+      type: "search_scrollback",
+    });
+  });
 });

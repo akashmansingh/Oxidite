@@ -558,7 +558,39 @@ fn strip_win_verbatim_prefix(path: std::path::PathBuf) -> std::path::PathBuf {
     path
 }
 
-#[cfg(not(any(target_os = "linux", all(windows, target_pointer_width = "64"))))]
+/// Extracts the working directory path from `lsof -a -p <pid> -d cwd -Fn` output.
+#[allow(dead_code)]
+fn parse_lsof_cwd_output(stdout: &str) -> Option<std::path::PathBuf> {
+    for line in stdout.lines() {
+        if let Some(path_str) = line.strip_prefix('n') {
+            let trimmed = path_str.trim();
+            if trimmed.starts_with('/') {
+                return Some(std::path::PathBuf::from(trimmed));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn query_process_cwd(pid: u32) -> Option<std::path::PathBuf> {
+    let out = std::process::Command::new("lsof")
+        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_lsof_cwd_output(&text).filter(|p| p.is_dir())
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+)))]
 fn query_process_cwd(_pid: u32) -> Option<std::path::PathBuf> {
     None
 }
@@ -1013,5 +1045,16 @@ mod tests {
         } else {
             assert_eq!(res, Err(ShellError::PowerShellUnavailable));
         }
+    }
+
+    #[test]
+    fn parses_macos_lsof_cwd_output() {
+        let sample = "p1234\nfcwd\nn/Users/dev/projects/oxidite\n";
+        let parsed = parse_lsof_cwd_output(sample).expect("expected cwd path");
+        assert_eq!(
+            parsed,
+            std::path::PathBuf::from("/Users/dev/projects/oxidite")
+        );
+        assert_eq!(parse_lsof_cwd_output("p1234\nfcwd\n"), None);
     }
 }
