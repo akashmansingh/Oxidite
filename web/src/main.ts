@@ -39,6 +39,7 @@ import {
   shiftEnterSequence,
   type OscProgress,
 } from "./term-links";
+import { ActivityTracker, type ActivityState } from "./agent-activity";
 import { loadSshPresets, removeSshPreset, saveSshPreset } from "./ssh-presets";
 import {
   buildPairShareUrl,
@@ -108,6 +109,9 @@ interface Tab {
   hasWriterControl: boolean;
   viewersCount: number;
   needsAttention: boolean;
+  /** Live agent state: streaming (busy), quiet and waiting for the person (needs-input), or idle. */
+  activity: ActivityState;
+  tracker: ActivityTracker;
   /** Latest OSC 9;4 progress report, or null when none is active. */
   progress: OscProgress | null;
   /** Server-assigned id of this tab's current connection; null until `Attached` (or on older servers). */
@@ -366,6 +370,23 @@ function progressLabel(p: OscProgress): string {
   }
 }
 
+/** Mirrors a tab's live agent state onto its pane and its sidebar row (`data-act`). */
+function applyActivity(t: Tab): void {
+  if (t.activity === "idle") delete t.el.dataset.act;
+  else t.el.dataset.act = t.activity;
+  for (const row of document.querySelectorAll<HTMLElement>("#ws .sess[data-sid]")) {
+    if (row.dataset.sid !== t.id) continue;
+    if (t.activity === "idle") delete row.dataset.act;
+    else row.dataset.act = t.activity;
+  }
+}
+
+/** Tells each tab's activity tracker whether the person is looking at it right now. */
+function syncActivityFocus(): void {
+  const visible = document.visibilityState === "visible";
+  for (const t of tabs) t.tracker.setFocused(visible && (t === cur || t === cur?.pair));
+}
+
 function renderTabs(): void {
   const compact = typeof matchMedia === "function" && matchMedia("(max-width: 900px)").matches;
   const add = el("button", "ib addtab");
@@ -382,6 +403,7 @@ function renderTabs(): void {
       b.setAttribute("aria-selected", String(t === cur || t === cur?.pair));
       b.dataset.b = t.b;
       if (t.needsAttention) b.dataset.attn = "1";
+      if (t.activity !== "idle") b.dataset.act = t.activity;
       if (cur?.pair && (t === cur || t === cur.pair)) b.dataset.pair = "1";
       b.addEventListener("auxclick", (e) => {
         if (e.button === 1) requestCloseTab(t);
@@ -426,6 +448,7 @@ function select(t: Tab | null): void {
   if (anchor) anchor.needsAttention = false;
   cur = anchor;
   focusedTab = t ?? anchor;
+  syncActivityFocus();
   $("#app").classList.remove("show-side");
   // Switching sessions ONLY toggles visibility — it NEVER detaches or closes background session WebSockets.
   for (const x of tabs) x.el.hidden = !(x === anchor || (anchor !== null && x === anchor.pair));
@@ -692,6 +715,14 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
           ? "powershell"
           : null
       : null;
+  const tracker: ActivityTracker = new ActivityTracker({
+    onChange: (state) => {
+      tab.activity = state;
+      if (state === "needs-input") tab.needsAttention = true;
+      applyActivity(tab);
+      renderTabs();
+    },
+  });
   const tab = {
     id: "id" in t ? t.id : null,
     label,
@@ -711,6 +742,8 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     hasWriterControl: true,
     viewersCount: 1,
     needsAttention: false,
+    activity: "idle" as ActivityState,
+    tracker,
     progress: null,
     myClientId: null,
     openFindBar: () => {},
@@ -722,6 +755,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       resizeObserver.disconnect();
       window.clearTimeout(fitTimer);
       window.clearTimeout(progressExpiry);
+      tracker.dispose();
       if (blockSyncRaf) cancelAnimationFrame(blockSyncRaf);
       blockSyncRaf = 0;
     },
@@ -788,6 +822,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       return true;
     }
     if (data.trim() && !data.startsWith("4;")) {
+      tracker.signalAttention();
       triggerTabAttention(tabCaption(tab, false).text, data.trim());
       return true;
     }
@@ -954,10 +989,12 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
   term.parser.registerOscHandler(777, (data) => {
     if (!data.startsWith("notify;")) return false;
     const parts = data.slice(7).split(";");
+    tracker.signalAttention();
     triggerTabAttention(parts[0] || "Notification", parts.slice(1).join(";"));
     return true;
   });
   term.onBell(() => {
+    tracker.signalAttention();
     if (tab !== cur && tab !== cur?.pair) {
       tab.needsAttention = true;
       renderTabs();
@@ -999,6 +1036,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
 
   const h: Handlers = {
     output: (b, done) => {
+      tracker.output(b.length);
       if (pane.hidden) {
         // Hidden tabs stay attached in background without triggering the 25s stalled-writer watchdog.
         term.write(b, () => scheduleBlocksSync());
@@ -1114,6 +1152,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
   };
   tab.conn = new Connection(token, h, () => ({ rows: term.rows, cols: term.cols }));
   const sendInput = (d: string): void => {
+    tracker.noteInput();
     tab.conn.input(enc.encode(d));
     if (d.includes("\r") || d.includes("\n")) {
       clearTimeout(cwdRefreshTimer);
@@ -1495,6 +1534,7 @@ async function refresh(): Promise<void> {
             open.cwd = nextCwd;
             open.homeDir = nextHome;
             open.activeAgent = nextAgent;
+            open.tracker.setAgent(Boolean(nextAgent));
             open.agentLabel = nextAgentLabel;
             open.shellKind = nextShellKind;
             tabsDirty = true;
@@ -1540,8 +1580,10 @@ async function refresh(): Promise<void> {
               n = stateName(s.state),
               nm = resolveSessionLabel(s);
             b.dataset.s = n;
+            b.dataset.sid = s.id;
             b.setAttribute("aria-current", String(cur !== null && cur.id === s.id));
             const openTabRef = tabs.find((t) => t.id === s.id);
+            if (openTabRef && openTabRef.activity !== "idle") b.dataset.act = openTabRef.activity;
             const isOpen = !!openTabRef;
             b.dataset.open = isOpen ? "1" : "0";
             b.append(el("i", "dot"), el("b", "", nm), el("span", "", isOpen ? `${n}, open` : n));
@@ -3571,6 +3613,7 @@ window.addEventListener("beforeunload", (e) => {
   }
 });
 document.addEventListener("visibilitychange", () => {
+  syncActivityFocus();
   if (document.visibilityState === "visible" && token && !gate.open && !vaultDlg.open) {
     void refresh();
   }

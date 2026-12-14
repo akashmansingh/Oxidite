@@ -1162,3 +1162,41 @@ article.blk:first-of-type { border-top: 0; padding-top: 0; }
   .tabprog[data-state="indeterminate"], .pane-prog[data-state="indeterminate"] { width: 100%; opacity: .6; }
   .tabprog, .pane-prog { transition: none; }
 }
+
+/* --- Live agent activity: busy (streaming) and needs-input (quiet, waiting for the person) --- */
+.pane[data-act]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  border-radius: inherit;
+}
+.pane[data-act="busy"]::after {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--addbar) 38%, transparent), inset 0 0 14px color-mix(in srgb, var(--addbar) 14%, transparent);
+}
+.pane[data-act="needs-input"]::after {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 70%, transparent), inset 0 0 22px color-mix(in srgb, var(--warn) 24%, transparent);
+  animation: act-glow 2.4s ease-in-out infinite;
+}
+@keyframes act-glow {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+.tab[data-act="busy"] { box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--addbar) 70%, transparent); }
+.tab[data-act="needs-input"] { box-shadow: inset 0 -2px 0 var(--warn); }
+.tab[data-act="needs-input"]::before { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 30%, transparent); }
+.tab[data-act="needs-input"]:not([data-attn="1"])::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-left: 6px;
+}
+.sess[data-act] .dot { animation: ox-attn-pulse 1.6s ease-in-out infinite; }
+.sess[data-act="busy"] .dot { background: var(--addbar); box-shadow: 0 0 0 3px color-mix(in srgb, var(--addbar) 25%, transparent); }
+.sess[data-act="needs-input"] .dot { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 30%, transparent); }
+.sess[data-act="needs-input"] { border-left-color: var(--warn); }
+@media (prefers-reduced-motion: reduce) {
+  .pane[data-act="needs-input"]::after, .sess[data-act] .dot { animation: none; }
+}
