@@ -463,10 +463,10 @@ article.blk:first-of-type { border-top: 0; padding-top: 0; }
 @media (max-width: 720px) { .hint { display: none; } }
 
 .ico-img { display: block; object-fit: contain; pointer-events: none; }
-.ico-gear, .ico-console { filter: invert(0.88); opacity: .82; transition: opacity .15s, transform .2s; }
-[data-theme="patina"] .ico-gear, [data-theme="patina"] .ico-console,
-[data-theme="solarized-light"] .ico-gear, [data-theme="solarized-light"] .ico-console,
-[data-theme="high-contrast-light"] .ico-gear, [data-theme="high-contrast-light"] .ico-console { filter: none; opacity: .88; }
+.ico-gear { filter: invert(0.88); opacity: .82; transition: opacity .15s, transform .2s; }
+[data-theme="patina"] .ico-gear,
+[data-theme="solarized-light"] .ico-gear,
+[data-theme="high-contrast-light"] .ico-gear { filter: none; opacity: .88; }
 .settings-top-btn:hover .ico-gear { opacity: 1; transform: rotate(28deg); }
 
 /* Dim inactive split panes when enabled (only when split so active/single panes stay 100%) */
@@ -1233,4 +1233,10 @@ article.blk:first-of-type { border-top: 0; padding-top: 0; }
 }
 @media (max-width: 720px) {
   #app.nochg, #app.nodiff.nochg, #app.noside, #app.noside.nodiff, #app.noside.nochg, #app.noside.nodiff.nochg { grid-template: "term" minmax(0, 1fr) "bar" auto / minmax(0, 1fr); }
+}
+
+/* Admin console button: phones and tablets only. Desktops have the native console app, and "Open Admin Console"
+   stays in the command palette. */
+@media (hover: hover) and (pointer: fine) {
+  #console-btn { display: none; }
 }
