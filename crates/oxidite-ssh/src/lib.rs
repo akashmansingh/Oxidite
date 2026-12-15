@@ -303,7 +303,12 @@ impl client::Handler for OxiditeClientHandler {
 
                 match tokio::time::timeout(Duration::from_secs(120), reply_rx).await {
                     Ok(Ok(true)) => {
-                        self.known_hosts.trust(self.host_id.clone(), fp);
+                        let known_hosts = self.known_hosts.clone();
+                        let host_id = self.host_id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            known_hosts.trust(host_id, fp);
+                        })
+                        .await;
                         Ok(true)
                     }
                     _ => {

@@ -246,4 +246,21 @@ describe("Connection", () => {
     const hello = decode(ws2.sent[0]!) as { Hello: { token: string } };
     expect(hello.Hello.token).toBe("od1.fresh.token");
   });
+
+  test("replaces stale CONNECTING socket when token changes before reconnectNow", () => {
+    const { conn } = makeConn();
+    conn.open({ id: "22222222-2222-2222-2222-222222222222" });
+    const ws1 = MockWebSocket.instances[0]!;
+    expect(ws1.readyState).toBe(0);
+
+    conn.setToken("od1.updated.token");
+    conn.reconnectNow();
+    expect(ws1.closed).toBe(true);
+    expect(MockWebSocket.instances.length).toBe(2);
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.triggerOpen();
+    const hello = decode(ws2.sent[0]!) as { Hello: { token: string } };
+    expect(hello.Hello.token).toBe("od1.updated.token");
+    conn.detach();
+  });
 });

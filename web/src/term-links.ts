@@ -12,12 +12,22 @@ export interface DetectedTermLink {
   line?: number;
 }
 
-const URL_RE = /\bhttps?:\/\/[^\s<>'"`)\]]+/gi;
+const URL_RE = /\bhttps?:\/\/[^\s<>'"`\]]+/gi;
 const FILE_LINE_RE =
-  /(?:^|[\s(['"`])((?:[A-Za-z]:[\\/]|[./~])?[A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9]{1,10}):(\d{1,6})(?::(\d{1,5}))?/g;
+  /(?:^|[\s(['"`])((?:[A-Za-z]:[\\/]|[./])?[A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9]{1,10}):(\d{1,6})(?::(\d{1,5}))?/g;
 
 function trimTrailingPunct(url: string): string {
-  return url.replace(/[.,;:!?]+$/, "");
+  let out = url.replace(/[.,;:!?]+$/, "");
+  while (out.endsWith(")")) {
+    const opens = (out.match(/\(/g) ?? []).length;
+    const closes = (out.match(/\)/g) ?? []).length;
+    if (closes > opens) {
+      out = out.slice(0, -1).replace(/[.,;:!?]+$/, "");
+    } else {
+      break;
+    }
+  }
+  return out;
 }
 
 export function detectLinksInLine(line: string, includeUrls = true): DetectedTermLink[] {

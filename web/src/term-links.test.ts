@@ -16,6 +16,10 @@ describe("term-links & OSC 52", () => {
     expect(links).toHaveLength(1);
     expect(links[0]?.kind).toBe("url");
     expect(links[0]?.target).toBe("https://victus.tail99.ts.net/console");
+
+    const wiki = detectLinksInLine("See (https://en.wikipedia.org/wiki/Rust_(programming_language)).");
+    expect(wiki).toHaveLength(1);
+    expect(wiki[0]?.target).toBe("https://en.wikipedia.org/wiki/Rust_(programming_language)");
   });
 
   test("extracts file:line stack-trace paths without overlapping URLs", () => {

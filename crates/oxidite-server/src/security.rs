@@ -416,7 +416,7 @@ pub fn rate_limit_key_for_peer(
             .get("x-forwarded-for")
             .or_else(|| headers.get("x-real-ip"))
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.split(',').next_back())
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.len() <= 64)
             .map(String::from)
@@ -631,5 +631,19 @@ mod tests {
         assert!(!cfg.is_workspace_path_allowed(Path::new("C:\\Windows\\System32")));
         #[cfg(not(windows))]
         assert!(!cfg.is_workspace_path_allowed(Path::new("/etc")));
+    }
+
+    #[test]
+    fn rate_limit_key_uses_rightmost_forwarded_ip() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("1.2.3.4, 203.0.113.9"),
+        );
+        let loopback: std::net::SocketAddr = "127.0.0.1:43210".parse().unwrap();
+        assert_eq!(
+            super::rate_limit_key_for_peer(Some(loopback), &headers, "login"),
+            "login:203.0.113.9"
+        );
     }
 }

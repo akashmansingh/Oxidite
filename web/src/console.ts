@@ -764,12 +764,25 @@ function probeWebSocketPing(): Promise<{
 
     ws.addEventListener("message", (ev) => {
       if (pingSentAt === 0 || !(ev.data instanceof ArrayBuffer)) return;
-      const parsed = parse(ev.data);
+      let parsed: ReturnType<typeof parse>;
+      try {
+        parsed = parse(ev.data);
+      } catch {
+        return;
+      }
+      if (parsed.t === "Error") {
+        finish(() => reject(new Error(String(parsed.message ?? "WebSocket probe rejected"))));
+        return;
+      }
       if (parsed.t !== "Pong") return;
       const rtt = Math.max(1, Math.round(performance.now() - pingSentAt));
       finish(() =>
         resolve({ ok: true, rtt_ms: rtt, transport: "ws", message: `${rtt} ms (WebSocket /ws)` }),
       );
+    });
+
+    ws.addEventListener("close", () => {
+      finish(() => reject(new Error("WebSocket closed before Pong")));
     });
 
     ws.addEventListener("error", () => {
@@ -1494,6 +1507,14 @@ async function renderPhoneAccessWizard(
       });
       const rawGrant = grant.grant ?? grant.token ?? grant.code ?? "";
       phoneGrantId = grant.grant_id ?? null;
+      if (phoneModal.hidden) {
+        if (phoneGrantId) {
+          void apiFetchJson(`/api/v1/devices/grant/${encodeURIComponent(phoneGrantId)}`, {
+            method: "DELETE",
+          }).catch(() => {});
+        }
+        return;
+      }
       phoneGrantTtl = grant.expires_in_secs ?? QR_GRANT_TTL_SECS;
       if (rawGrant) {
         livePairUrl = `${status.tailscale_serve_url.replace(/\/+$/, "")}/#pair=${encodeURIComponent(rawGrant)}`;
@@ -2766,10 +2787,6 @@ async function bootstrap(): Promise<void> {
   }
 
   await Promise.all([refreshGatewayData(), refreshStartupTaskState(), runDiagnostics()]);
-
-  if (!hasTauriIpc() && !state.authToken && state.gatewayRunning) {
-    await openConsoleAuthModal();
-  }
 
   // First-launch prerequisite check (prompts only once if anything is missing)
   if (hasTauriIpc()) {

@@ -70,6 +70,10 @@ pub enum ActorCmd {
         client_id: Option<u64>,
         resp: oneshot::Sender<AttachResult>,
     },
+    ResyncAttach {
+        client_id: u64,
+        resp: oneshot::Sender<AttachResult>,
+    },
     TakeoverWriter {
         client_id: u64,
         resp: oneshot::Sender<bool>,
@@ -203,9 +207,14 @@ impl SessionActor {
         }
     }
 
-    /// Synchronizes live working directory from either the OS child process or OSC sequences.
-    fn sync_cwd(&mut self) -> Option<std::path::PathBuf> {
-        let os_cwd = self.backend.current_cwd();
+    /// Synchronizes live working directory from either the OS child process (off the async
+    /// runtime via `spawn_blocking`) or OSC sequences.
+    async fn sync_cwd_async(&mut self) -> Option<std::path::PathBuf> {
+        let os_cwd = if let Some(probe) = self.backend.current_cwd_probe() {
+            tokio::task::spawn_blocking(probe).await.ok().flatten()
+        } else {
+            self.backend.current_cwd()
+        };
         if os_cwd.is_some() && os_cwd != self.last_os_cwd {
             self.last_os_cwd = os_cwd.clone();
             self.active_cwd = os_cwd;
@@ -386,6 +395,40 @@ impl SessionActor {
                             };
                             let _ = resp.send(attach_res);
                         }
+                        ActorCmd::ResyncAttach { client_id, resp } => {
+                            self.detached_at = None;
+                            self.last_activity_at = Instant::now();
+                            // Preserve existing client privilege & active_writer so a demoted
+                            // viewer hitting broadcast lag never steals writer ownership back.
+                            let existing_mode = self
+                                .clients
+                                .get(&client_id)
+                                .map(|c| c.mode)
+                                .unwrap_or(AttachMode::Viewer);
+                            let head = self.replay.head_offset();
+                            let client = self.clients.entry(client_id).or_insert(ClientInfo {
+                                client_id,
+                                mode: existing_mode,
+                                last_acked_offset: head,
+                                unacked_bytes: 0,
+                                is_stalled: false,
+                            });
+                            client.last_acked_offset = head;
+                            client.unacked_bytes = 0;
+                            client.is_stalled = false;
+
+                            let snapshot_bytes =
+                                oxidite_vt::snapshot::serialize_snapshot(&self.terminal);
+                            let _ = resp.send(AttachResult {
+                                client_id,
+                                mode: existing_mode,
+                                start: ReplayStart::Snapshot { at: head },
+                                snapshot: Some(snapshot_bytes),
+                                replay_chunks: Vec::new(),
+                                current_offset: head,
+                                rx: self.client_tx.subscribe(),
+                            });
+                        }
                         ActorCmd::TakeoverWriter { client_id, resp } => {
                             self.last_activity_at = Instant::now();
                             if let Some(prev_cid) = self.active_writer
@@ -480,10 +523,10 @@ impl SessionActor {
                             let _ = resp.send((self.active_writer, self.viewers_count()));
                         }
                         ActorCmd::GetCwd { resp } => {
-                            let _ = resp.send(self.sync_cwd());
+                            let _ = resp.send(self.sync_cwd_async().await);
                         }
                         ActorCmd::GetAgentContext { resp } => {
-                            let cwd = self.sync_cwd();
+                            let cwd = self.sync_cwd_async().await;
                             let _ = resp.send(AgentContext {
                                 shell_pid: self.backend.shell_pid(),
                                 title: self.terminal.title.clone(),

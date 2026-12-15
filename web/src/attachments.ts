@@ -47,7 +47,8 @@ export function relativeToCwd(targetPath: string, cwd: string | null | undefined
 export function quoteShellPath(path: string, isPowerShell: boolean): string {
   const clean = path.trim();
   if (!clean) return "";
-  if (/^[A-Za-z0-9_./\\:@%+=,-]+$/.test(clean)) {
+  const safeRe = isPowerShell ? /^[A-Za-z0-9_./\\:%+=-]+$/ : /^[A-Za-z0-9_./:%+=-]+$/;
+  if (!clean.startsWith("@") && safeRe.test(clean)) {
     return clean;
   }
   if (isPowerShell) {
@@ -109,7 +110,9 @@ export async function uploadSessionAttachment(
   });
   if (!res.ok) {
     const msg = await res.text().catch(() => "");
-    throw new Error(msg || `Upload failed (HTTP ${res.status})`);
+    const err = new Error(msg || `Upload failed (HTTP ${res.status})`) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   return (await res.json()) as AttachmentUploadResult;
 }

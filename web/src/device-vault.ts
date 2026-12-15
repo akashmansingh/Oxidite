@@ -291,6 +291,7 @@ export class DeviceVault {
       throw new Error(`Too many incorrect PIN attempts. Try again in ${waitSecs}s.`);
     }
 
+    let decryptedBuffer: ArrayBuffer;
     try {
       const key = await this.deriveKey(
         pin,
@@ -306,17 +307,11 @@ export class DeviceVault {
             }
           : { name: 'AES-GCM', iv: record.iv as BufferSource };
 
-      const decryptedBuffer = await crypto.subtle.decrypt(
+      decryptedBuffer = await crypto.subtle.decrypt(
         decryptParams,
         key,
         record.ciphertext as BufferSource
       );
-
-      if ((record.failedAttempts ?? 0) > 0 || (record.lockedUntilMs ?? 0) > 0) {
-        await this.writeRecord({ ...record, failedAttempts: 0, lockedUntilMs: 0 });
-      }
-
-      return new TextDecoder().decode(decryptedBuffer);
     } catch {
       const nextAttempts = (record.failedAttempts ?? 0) + 1;
       if (nextAttempts >= MAX_FAILED_ATTEMPTS) {
@@ -341,6 +336,13 @@ export class DeviceVault {
       }
       throw new Error(`Incorrect PIN (${left} attempts remaining before local wipe).`);
     }
+
+    if ((record.failedAttempts ?? 0) > 0 || (record.lockedUntilMs ?? 0) > 0) {
+      await this.writeRecord({ ...record, failedAttempts: 0, lockedUntilMs: 0 }).catch(() => {
+        // Non-fatal: decryption already succeeded; do not miscount a storage glitch as wrong PIN.
+      });
+    }
+    return new TextDecoder().decode(decryptedBuffer);
   }
 
   /**

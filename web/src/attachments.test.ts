@@ -11,6 +11,9 @@ describe("attachments path formatting", () => {
   test("quotes spaces and metacharacters safely for POSIX and PowerShell", () => {
     expect(quoteShellPath("/tmp/my screen'shot.png", false)).toBe("'/tmp/my screen'\\''shot.png'");
     expect(quoteShellPath("C:\\Users\\My Name\\it's.png", true)).toBe("'C:\\Users\\My Name\\it''s.png'");
+    expect(quoteShellPath("@splat.txt", true)).toBe("'@splat.txt'");
+    expect(quoteShellPath("a,b.txt", true)).toBe("'a,b.txt'");
+    expect(quoteShellPath("foo\\bar.txt", false)).toBe("'foo\\bar.txt'");
     expect(quoteShellPath("src/lib.rs", false)).toBe("src/lib.rs");
   });
 

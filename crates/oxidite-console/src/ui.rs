@@ -523,9 +523,13 @@ impl ConsoleApp {
     }
 
     fn trigger_open_prereqs(&mut self) {
+        self.prereq_log = None;
+        self.refresh_prereqs();
+    }
+
+    fn refresh_prereqs(&mut self) {
         self.show_prereq_modal = true;
         self.prereq_busy = true;
-        self.prereq_log = None;
         self.spawn_bg(move |tx| {
             let rep = backend::check_prerequisites_blocking();
             let _ = tx.send(BgEvent::PrereqsReady(rep));
@@ -649,9 +653,7 @@ impl ConsoleApp {
                     }
                     self.gateway_running = healthy;
                     self.overview = overview;
-                    if remote_url.is_some() {
-                        self.remote_url = remote_url;
-                    }
+                    self.remote_url = remote_url;
                     if !healthy {
                         self.devices.clear();
                         self.sessions.clear();
@@ -795,7 +797,7 @@ impl ConsoleApp {
                     } else {
                         format!("{}\n{}", res.message, res.output)
                     });
-                    self.trigger_open_prereqs();
+                    self.refresh_prereqs();
                 }
                 BgEvent::QrIssued {
                     for_phone_modal,
@@ -4201,8 +4203,12 @@ fn pager(
         r.top() + 0.5,
         Stroke::new(1.0_f32, p.border),
     );
-    let start = offset + 1;
-    let end = (offset + shown).min(total);
+    let eff_offset = offset.min(total);
+    let (start, end) = if total == 0 || shown == 0 {
+        (0, 0)
+    } else {
+        (eff_offset + 1, (eff_offset + shown).min(total))
+    };
     ui.painter().text(
         Pos2::new(r.left() + 14.0, r.center().y),
         Align2::LEFT_CENTER,

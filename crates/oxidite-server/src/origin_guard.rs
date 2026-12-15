@@ -126,14 +126,26 @@ fn is_loopback_origin(normalized_lower: &str) -> bool {
         return false;
     };
 
+    // Extract authority before any path/query/fragment and reject userinfo `@` spoofing.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+
     // Strip optional port
-    let host = if rest.starts_with('[') {
-        match rest.find(']') {
-            Some(end) => &rest[..=end],
+    let host = if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(end) => {
+                let after = &authority[end + 1..];
+                if !after.is_empty() && !after.starts_with(':') {
+                    return false;
+                }
+                &authority[..=end]
+            }
             None => return false,
         }
     } else {
-        rest.split(':').next().unwrap_or(rest)
+        authority.split(':').next().unwrap_or(authority)
     };
 
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
@@ -158,6 +170,9 @@ mod tests {
         let policy = OriginPolicy::from_csv("https://victus.tail999.ts.net, https://*.ts.net");
         assert!(policy.is_origin_str_allowed("https://victus.tail999.ts.net"));
         assert!(policy.is_origin_str_allowed("http://127.0.0.1:3030"));
+        assert!(!policy.is_origin_str_allowed("http://localhost:80@evil.com"));
+        assert!(!policy.is_origin_str_allowed("http://127.0.0.1@evil.com"));
+        assert!(!policy.is_origin_str_allowed("http://[::1]@evil.com"));
         assert!(policy.is_origin_str_allowed("http://localhost:5173"));
         assert!(policy.is_origin_str_allowed("http://[::1]:3030"));
 

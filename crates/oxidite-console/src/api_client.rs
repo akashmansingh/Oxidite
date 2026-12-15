@@ -204,26 +204,47 @@ pub fn url_encode_query(input: &str) -> String {
 }
 
 fn parse_loopback_host_port(gateway_url: &str) -> Result<(String, u16), ApiClientError> {
-    let stripped = gateway_url
+    let authority = gateway_url
         .trim()
         .strip_prefix("http://")
         .or_else(|| gateway_url.trim().strip_prefix("https://"))
         .unwrap_or(gateway_url.trim())
         .split('/')
         .next()
-        .unwrap_or("127.0.0.1:3030");
+        .unwrap_or("127.0.0.1:3030")
+        .trim();
 
-    let (host, port_str) = match stripped.rsplit_once(':') {
-        Some((h, p)) => (h, p),
-        None => (stripped, "3030"),
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((bracketed, after)) = rest.split_once(']') {
+            let port = after.strip_prefix(':').unwrap_or("3030");
+            (bracketed, port)
+        } else {
+            (authority, "3030")
+        }
+    } else if authority.matches(':').count() == 1 {
+        authority.rsplit_once(':').unwrap_or((authority, "3030"))
+    } else {
+        // Bare IPv6 (e.g. `::1`) or hostname without port.
+        (authority, "3030")
     };
+
     let connect_host = if host.eq_ignore_ascii_case("localhost") || host == "0.0.0.0" {
         "127.0.0.1".to_string()
+    } else if host == "::" {
+        "::1".to_string()
     } else {
         host.trim_matches(['[', ']']).to_string()
     };
     let port = port_str.parse::<u16>().unwrap_or(3030);
     Ok((connect_host, port))
+}
+
+fn format_socket_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
@@ -242,9 +263,9 @@ fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
         if chunk_len == 0 {
             break;
         }
-        let end = (i + chunk_len).min(raw.len());
+        let end = i.saturating_add(chunk_len).min(raw.len());
         out.extend_from_slice(&raw[i..end]);
-        i = (end + 2).min(raw.len());
+        i = end.saturating_add(2).min(raw.len());
     }
     out
 }
@@ -257,13 +278,12 @@ fn http_request(
     json_body: Option<&str>,
 ) -> Result<(u16, Vec<u8>), ApiClientError> {
     let (host, port) = parse_loopback_host_port(gateway_url)?;
-    let addr: SocketAddr = format!("{host}:{port}")
-        .parse()
-        .map_err(|e| ApiClientError {
-            code: "INVALID_ADDR".into(),
-            message: format!("Invalid gateway address {host}:{port}: {e}"),
-            status: 0,
-        })?;
+    let addr_text = format_socket_host_port(&host, port);
+    let addr: SocketAddr = addr_text.parse().map_err(|e| ApiClientError {
+        code: "INVALID_ADDR".into(),
+        message: format!("Invalid gateway address {addr_text}: {e}"),
+        status: 0,
+    })?;
 
     let mut stream =
         TcpStream::connect_timeout(&addr, Duration::from_millis(2500)).map_err(|e| {
@@ -572,5 +592,21 @@ mod tests {
     #[test]
     fn encodes_query_values_safely() {
         assert_eq!(url_encode_query("Redmi 14+5G"), "Redmi%2014%2B5G");
+    }
+
+    #[test]
+    fn chunked_decoder_saturates_huge_sizes_and_parses_ipv6_hosts() {
+        let huge = b"ffffffffffffffff\r\nhello";
+        assert_eq!(decode_chunked_body(huge), b"hello");
+
+        assert_eq!(
+            parse_loopback_host_port("http://[::1]:4040/api").unwrap(),
+            ("::1".to_string(), 4040)
+        );
+        assert_eq!(
+            parse_loopback_host_port("http://[::1]").unwrap(),
+            ("::1".to_string(), 3030)
+        );
+        assert_eq!(format_socket_host_port("::1", 3030), "[::1]:3030");
     }
 }

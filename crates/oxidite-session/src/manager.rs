@@ -29,6 +29,7 @@ pub struct SessionManager {
     labels: Arc<RwLock<HashMap<SessionId, String>>>,
     exited: Arc<RwLock<HashMap<SessionId, (SessionState, Instant)>>>,
     idle_timeout: Duration,
+    on_session_exit: Option<Arc<dyn Fn(SessionId) + Send + Sync>>,
 }
 
 impl Default for SessionManager {
@@ -45,6 +46,7 @@ impl SessionManager {
             labels: Arc::new(RwLock::new(HashMap::new())),
             exited: Arc::new(RwLock::new(HashMap::new())),
             idle_timeout: super::actor::DEFAULT_IDLE_TIMEOUT,
+            on_session_exit: None,
         }
     }
 
@@ -54,15 +56,25 @@ impl SessionManager {
         self
     }
 
+    #[must_use]
+    pub fn with_on_session_exit(mut self, callback: Arc<dyn Fn(SessionId) + Send + Sync>) -> Self {
+        self.on_session_exit = Some(callback);
+        self
+    }
+
     fn make_exit_hook(&self) -> super::actor::ExitHook {
         let sessions = self.sessions.clone();
         let cwds = self.cwds.clone();
         let labels = self.labels.clone();
         let exited = self.exited.clone();
+        let on_session_exit = self.on_session_exit.clone();
         Arc::new(move |id, state| {
             sessions.write().remove(&id);
             cwds.write().remove(&id);
             labels.write().remove(&id);
+            if let Some(cb) = &on_session_exit {
+                cb(id);
+            }
             if state.is_terminal() {
                 let now = Instant::now();
                 let mut ex = exited.write();
@@ -138,7 +150,11 @@ impl SessionManager {
 
         let backend: Box<dyn Backend> = match spec {
             BackendSpec::LocalPty { shell, cwd } => {
-                Box::new(LocalPtyBackend::spawn(shell, cwd, size)?)
+                let pty =
+                    tokio::task::spawn_blocking(move || LocalPtyBackend::spawn(shell, cwd, size))
+                        .await
+                        .map_err(|e| SessionError::Backend(e.to_string()))??;
+                Box::new(pty)
             }
             BackendSpec::Ssh { .. } => {
                 return Err(SessionError::Backend(

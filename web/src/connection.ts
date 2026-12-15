@@ -27,6 +27,7 @@ export class Connection {
   private attempt = 0;
   private done = false;
   private authPaused = false;
+  private tokenDirty = false;
   private creating = false;
   private lastPong = 0;
   private pendingPingAt: number | null = null;
@@ -61,22 +62,30 @@ export class Connection {
   takeoverWriter(): void { this.tx(pack("TakeoverWriter")); }
   kill(): void { this.tx(pack("Kill")); }
   setToken(token: string): void {
+    if (token !== this.token) this.tokenDirty = true;
     this.token = token;
-    if (token) this.authPaused = false;
+    if (token) {
+      this.authPaused = false;
+    } else {
+      this.authPaused = true;
+    }
   }
   reconnectNow(): void {
     this.forceReconnect();
   }
   private forceReconnect(): void {
     if (this.done || this.authPaused) return;
-    if (this.ws && this.ws.readyState === WebSocket.CONNECTING) return;
+    if (this.ws && this.ws.readyState === WebSocket.CONNECTING && !this.tokenDirty) return;
+    this.tokenDirty = false;
     clearInterval(this.pingT);
     clearTimeout(this.retryT);
     this.retryT = undefined;
     if (this.ws && this.ws.readyState !== WebSocket.CLOSED) {
       const stale = this.ws;
+      stale.onopen = null;
       stale.onclose = null;
       stale.onmessage = null;
+      if (!this.id) this.creating = false;
       try {
         stale.close();
       } catch {
@@ -100,6 +109,20 @@ export class Connection {
   private stop(): void { clearInterval(this.pingT); clearTimeout(this.retryT); clearTimeout(this.ackT); }
 
   private connect(): void {
+    clearTimeout(this.retryT);
+    this.retryT = undefined;
+    if (this.ws && this.ws.readyState !== WebSocket.CLOSED) {
+      const prev = this.ws;
+      prev.onopen = null;
+      prev.onclose = null;
+      prev.onmessage = null;
+      try {
+        prev.close();
+      } catch {
+        // Ignore close errors on replaced socket
+      }
+    }
+    this.tokenDirty = false;
     this.h.link("retry");
     const ws = (this.ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`));
     ws.binaryType = "arraybuffer";
@@ -110,16 +133,21 @@ export class Connection {
       this.pingT = undefined;
       // Reset pending create flag so a disconnect before `Created` retries cleanly on reconnect.
       if (!this.id) this.creating = false;
-      if (!this.done) this.retry();
+      if (!this.done && !this.authPaused) this.retry();
     };
   }
 
   private retry(): void {
+    if (this.done || this.authPaused) return;
+    clearTimeout(this.retryT);
     this.attempt += 1;
     this.h.link("retry");
     this.h.error(`Connection lost. Retrying (attempt ${this.attempt}).`);
     const ceiling = Math.min(30_000, 1000 * 2 ** Math.min(this.attempt, 6));
-    this.retryT = window.setTimeout(() => this.connect(), Math.max(250, Math.random() * ceiling));
+    this.retryT = window.setTimeout(() => {
+      this.retryT = undefined;
+      this.connect();
+    }, Math.max(250, Math.random() * ceiling));
   }
 
   private attach(): void {
@@ -201,6 +229,8 @@ export class Connection {
           this.stop();
           if (this.ws) {
             const stale = this.ws;
+            stale.onopen = null;
+            stale.onmessage = null;
             stale.onclose = null;
             stale.close();
             this.ws = undefined;

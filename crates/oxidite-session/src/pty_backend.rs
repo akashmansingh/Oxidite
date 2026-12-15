@@ -126,6 +126,16 @@ impl Backend for LocalPtyBackend {
             .and_then(|writer| writer.current_working_directory())
     }
 
+    fn current_cwd_probe(&self) -> Option<Box<dyn FnOnce() -> Option<std::path::PathBuf> + Send>> {
+        let writer = self.writer.clone();
+        Some(Box::new(move || {
+            writer
+                .try_lock()
+                .ok()
+                .and_then(|guard| guard.current_working_directory())
+        }))
+    }
+
     fn shell_pid(&self) -> Option<u32> {
         self.child_pid
     }
