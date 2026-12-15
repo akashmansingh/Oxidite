@@ -244,6 +244,7 @@ jobs:
         env:
           TAG: ${{ needs.meta.outputs.tag }}
           VER: ${{ needs.meta.outputs.version }}
+          REPO: ${{ github.repository }}
         run: |
           prev_tag="$(git tag --sort=-creatordate | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+' | grep -Fxv "$TAG" | head -n1 || true)"
           if [ -n "$prev_tag" ]; then
@@ -252,15 +253,14 @@ jobs:
             range="HEAD"
           fi
 
-          feats="$(git log "$range" --no-merges --grep='^feat' --pretty='- %s (%h)' || true)"
+          feats="$(git log "$range" --no-merges --grep='^feat\|^perf' --pretty='- %s (%h)' || true)"
           fixes="$(git log "$range" --no-merges --grep='^fix\|^security' --pretty='- %s (%h)' || true)"
-          other="$(git log "$range" --no-merges --invert-grep --grep='^feat\|^fix\|^security' --pretty='- %s (%h)' | head -n 20 || true)"
 
           {
             echo "## What's Changed"
             echo ""
             if [ -n "$feats" ]; then
-              echo "### New Features"
+              echo "### New Features & Improvements"
               echo "$feats"
               echo ""
             fi
@@ -269,29 +269,28 @@ jobs:
               echo "$fixes"
               echo ""
             fi
-            if [ -n "$other" ]; then
-              echo "### Performance, Packaging & Other Changes"
-              echo "$other"
-              echo ""
-            fi
-            cat <<EOF
+            sed 's/^          //' <<EOF
           ## How to Install
 
           ### Windows (\`oxidite-${VER}-x64.msi\`)
-          1. Download and run \`oxidite-${VER}-x64.msi\` (no admin rights required — installs to \`%LOCALAPPDATA%\\Oxidite\\bin\`).
-          2. Launch **Oxidite Console** from the Start Menu and toggle the **Gateway** switch ON.
+          1. Download and run \`oxidite-${VER}-x64.msi\` (no admin prompt required — installs to \`%LOCALAPPDATA%\Oxidite\bin\`).
+          2. Open **Oxidite Console** from the Start Menu and turn the **Gateway** switch ON.
           3. Click **Launch Terminal** to open the browser terminal, or click **Enable Phone (QR)** to pair your phone over Tailscale.
 
           ### macOS (\`oxidite-${TAG}-macos-arm64.dmg\`)
           1. Open \`oxidite-${TAG}-macos-arm64.dmg\` and drag **Oxidite.app** to **Applications**.
-          2. Launch **Oxidite** (on first launch, right-click → **Open** if Gatekeeper prompts for an unsigned app) and toggle the **Gateway** switch ON.
+          2. Open **Oxidite** (on first launch, right-click -> **Open** if Gatekeeper prompts) and turn the **Gateway** switch ON.
           3. Click **Launch Terminal** or **Enable Phone (QR)** to pair mobile devices.
 
           ### Linux (\`oxidite_${VER}_amd64.deb\` / \`install.sh\`)
-          1. Install the package with \`sudo apt install ./oxidite_${VER}_amd64.deb\` (or run \`curl -fsSL https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.sh | bash\`).
-          2. Start \`oxidited\` (or launch **Oxidite Console** from your app menu).
-          3. Open \`http://127.0.0.1:3030\` in your browser and pair with the printed/shown gateway token.
+          1. Install with \`sudo apt install ./oxidite_${VER}_amd64.deb\` (or \`curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | bash\`).
+          2. Start \`oxidited\` (or launch **Oxidite Console** from your application menu).
+          3. Open \`http://127.0.0.1:3030\` in your browser and pair using your gateway token.
           EOF
+            if [ -n "$prev_tag" ]; then
+              echo ""
+              echo "**Full Changelog:** https://github.com/${REPO}/compare/${prev_tag}...${TAG}"
+            fi
           } > release_notes.md
 
       - name: Publish Release Assets
@@ -302,6 +301,6 @@ jobs:
           prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.meta.outputs.make_latest }}
           body_path: release_notes.md
-          generate_release_notes: true
+          generate_release_notes: false
           files: |
             artifacts/**/*

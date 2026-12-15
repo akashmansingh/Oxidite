@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.4.0
+
+Fourth release. Replaces the Tauri launcher with a pure-Rust GPU `oxidite-console`, adds cross-OS attachments, worktrees, agent UX, and completes deep security & resource-bound hardening.
+
+### Native Desktop Console & Cross-OS Support
+- Replaced Tauri/WebView2 with pure-Rust native GPU `oxidite-console` (`eframe` / `egui`) in Render-style layout with Overview (`GET /api/v1/overview`), live device connectivity, full-width `Ctrl+K` palette, masked Gateway Access Token (`Show`/`Hide` + `Copy Token`), and smooth animations.
+- Added Tailscale tray (`tailscale-ipn.exe`) startup & `BackendState == "Running"` verification, cross-OS startup task management (Windows Task Scheduler XML, Linux systemd, macOS LaunchAgent), Linux clipboard backends, macOS live CWD (`lsof`) and agent (`ps`) probes, and Linux arm64 builds.
+
+### Terminal & Agent UX
+- Added 25 MiB authenticated session attachment uploads (`POST /api/v1/sessions/:id/attachments`), drag-drop files, screenshot pasting, and shell-safe path insertion.
+- Added scrollback find (`Ctrl+Shift+F`), clickable URL & `file:line` links, write-only OSC 52, OSC 9;4 progress bars, safe OSC 8 hyperlinks, `Shift+Enter` newline handling, saved non-secret SSH presets, and `Ctrl+Shift+P` command palette.
+- Added live agent activity state (`busy` / `needs-input` / `idle`), one-click isolated git worktree creation, server-synced session rename across web & console, and narrow tabbar overflow menu.
+
+### Bug Fixes & Security Hardening
+- Fixed browser token unlock/pairing reconnect loops (`Connection lost. Retrying`), stale `CONNECTING` socket replacement, cross-tab `replace_device_id` self-revocation, share link `#token=` / `share_` handling, and `DeviceVault` post-decrypt write errors.
+- Blocked `Viewer` share links from `TakeoverWriter` and `Resize`, preserved writer/viewer privileges across `RecvError::Lagged` (`ActorCmd::ResyncAttach`), fixed `@` userinfo loopback bypass & non-UTF-8 WS `Origin` bypasses, used rightmost `X-Forwarded-For` for rate limits, resolved WS admin checks by `UserRole`, cleaned up exited session owners, and enforced atomic `0o600` attachment permissions.
+- Offloaded synchronous PTY spawns, OS CWD probes, PowerShell checks, `KnownHostsStore::trust`, token writes, and Tailscale detection off Tokio workers; bounded git stdout/stderr capture, added idle `RepoOpLocks` eviction, serialized worktree creation on `&main_root`, and bounded the `oxidite-pty` reader channel (`sync_channel`).
+- Cleaned up unused workspace dependencies across all crates and dropped WinGet YAML release clutter.
+
+## v0.3.0
+
+Third release. Adds offline QR pairing, persistent gateway tokens, PWA support, Tailscale phone wizard, API v1, and deep security hardening.
+
+### Highlights
+- Zero-dependency ISO 18004 QR pairing (`oxidited pair`), 10-minute auto-refreshing single-use grants, Tailscale phone-access wizard, and hardened PWA service worker.
+- Persistent CSPRNG `gateway.token`, SQLite/Postgres device persistence across restarts, encrypted `DeviceVault` (310k PBKDF2-SHA256 + lockout), `/api/v1/*` with pagination & structured `ApiError`, TOML/high-contrast themes, and one-liner installers.
+
 ## v0.2.0
 
 Second release. Adds a desktop launcher, a web Admin Console, cluster adoption, and a single-file gateway.

@@ -4,7 +4,7 @@
       1. web/dist (including console.html + index.html)
       2. oxidited.exe (single-file gateway with embedded web/dist)
       3. oxidite-console.exe (native pure-Rust GPU control panel — zero WebView2)
-      4. SHA256SUMS.txt, WinGet 1.10.0 manifests, and per-user WiX .msi bundling both executables
+      4. SHA256SUMS.txt and per-user WiX .msi bundling both executables
 #>
 [CmdletBinding()]
 param(
@@ -21,10 +21,9 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $DistDir = Join-Path $RepoRoot "dist\v$Version"
-$WingetOut = Join-Path $DistDir "winget"
 $ChecksumFile = Join-Path $DistDir "SHA256SUMS.txt"
 
-New-Item -ItemType Directory -Path $DistDir, $WingetOut -Force | Out-Null
+New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 if (Test-Path $ChecksumFile) { Remove-Item $ChecksumFile -Force }
 
 # 1. Build frontend bundle (web/dist with index.html & console.html)
@@ -102,33 +101,36 @@ function Invoke-AuthenticodeSign {
 Invoke-AuthenticodeSign -FilePath $GatewayBuilt
 Invoke-AuthenticodeSign -FilePath $ConsoleBuilt
 
-# 3. Copy standalone .exe release artifacts, compute SHA-256, and stamp WinGet 1.10.0 manifests
-Write-Host "[3/4] Packaging standalone executables, checksums, and WinGet manifests..." -ForegroundColor Cyan
+# 3. Copy standalone .exe release artifacts and compute SHA-256 checksums
+Write-Host "[3/4] Packaging standalone executables and checksums..." -ForegroundColor Cyan
 $OutGateway = Join-Path $DistDir "oxidited-windows-x64.exe"
 $OutConsole = Join-Path $DistDir "oxidite-console-windows-x64.exe"
 Copy-Item -Path $GatewayBuilt -Destination $OutGateway -Force
 Copy-Item -Path $ConsoleBuilt -Destination $OutConsole -Force
 
+function Get-Sha256Hex {
+    param([string]$FilePath)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $fs = [System.IO.File]::OpenRead($FilePath)
+        try {
+            return ([System.BitConverter]::ToString($sha.ComputeHash($fs))).Replace("-", "")
+        } finally {
+            $fs.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 $DistArtifacts = @($OutGateway, $OutConsole)
 
-
-$GatewaySha = ""
 foreach ($artifact in $DistArtifacts) {
-    $hash = (Get-FileHash -Path $artifact -Algorithm SHA256).Hash
-    if ($artifact -eq $OutGateway) { $GatewaySha = $hash }
+    $hash = Get-Sha256Hex -FilePath $artifact
     $name = Split-Path -Leaf $artifact
     $mb = [Math]::Round((Get-Item $artifact).Length / 1MB, 2)
     Add-Content -Path $ChecksumFile -Value "$hash  $name" -Encoding UTF8
     Write-Host "    $name ($mb MB) — $hash" -ForegroundColor Green
-}
-
-$TemplateDir = Join-Path $RepoRoot "packaging\winget"
-if (Test-Path $TemplateDir) {
-    foreach ($file in Get-ChildItem -Path $TemplateDir -Filter "*.yaml") {
-        $content = Get-Content -Path $file.FullName -Raw
-        $content = $content.Replace("__VERSION__", $Version).Replace("__SHA256__", $GatewaySha)
-        Set-Content -Path (Join-Path $WingetOut $file.Name) -Value $content -Encoding UTF8 -NoNewline
-    }
 }
 
 # 4. Optional per-user WiX MSI bundling both binaries + Start Menu & Desktop shortcuts
@@ -165,7 +167,7 @@ if ($BuildMsi) {
     if ($LASTEXITCODE -ne 0) { throw "WiX MSI build failed" }
 
     Invoke-AuthenticodeSign -FilePath $MsiOut
-    $msiSha = (Get-FileHash -Path $MsiOut -Algorithm SHA256).Hash
+    $msiSha = Get-Sha256Hex -FilePath $MsiOut
     $msiName = Split-Path -Leaf $MsiOut
     Add-Content -Path $ChecksumFile -Value "$msiSha  $msiName" -Encoding UTF8
     Write-Host "    $msiName — $msiSha" -ForegroundColor Green
