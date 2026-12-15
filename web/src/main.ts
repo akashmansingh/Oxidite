@@ -3037,6 +3037,10 @@ $<HTMLDialogElement>("#newdlg").onclose = () => {
   const dlg = $<HTMLDialogElement>("#newdlg");
   if (dlg.returnValue !== "go") {
     splitNext = false;
+    // A cancelled dialog must not keep the worktree option armed (it also locks the folder field).
+    $<HTMLInputElement>("#wt-on").checked = false;
+    $<HTMLInputElement>("#wt-branch").value = "";
+    syncWorktreeUi();
     return;
   }
   const f = new FormData($<HTMLFormElement>("#newdlg form")),
