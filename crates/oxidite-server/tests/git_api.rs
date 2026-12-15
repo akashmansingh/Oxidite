@@ -645,7 +645,9 @@ async fn test_git_worktree_creates_isolated_checkout_and_rejects_bad_input() {
     );
     // The worktree is isolated: the main checkout's uncommitted edits are not copied over.
     assert_eq!(
-        std::fs::read_to_string(wt_path.join("file with spaces.txt")).unwrap(),
+        std::fs::read_to_string(wt_path.join("file with spaces.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
         "hello\n"
     );
     assert!(!wt_path.join("untracked note.txt").exists());
