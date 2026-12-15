@@ -141,6 +141,9 @@ pub struct SessionInfo {
     pub id: String,
     pub state: SessionState,
     pub label: Option<String>,
+    /// True when `label` is a name the user chose (`PATCH /sessions/:id`) rather than the default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub custom_label: bool,
     pub workspace: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
@@ -254,7 +257,10 @@ pub fn create_app(state: AppState) -> Router {
             .route("/admin/shutdown", post(admin_shutdown_handler))
             .route("/sessions", get(list_sessions))
             .route("/sessions/:id/suspend", post(suspend_session_handler))
-            .route("/sessions/:id", delete(kill_session_handler))
+            .route(
+                "/sessions/:id",
+                delete(kill_session_handler).patch(rename_session_handler),
+            )
             .route("/nodes", get(list_nodes_handler))
             .route("/overview", get(overview_handler))
             .route("/sessions/:id/share", post(create_share_handler))
@@ -293,6 +299,7 @@ pub fn create_app(state: AppState) -> Router {
             .route("/git/branches", get(git_api::git_branches_handler))
             .route("/git/checkout", post(git_api::git_checkout_handler))
             .route("/git/fetch", post(git_api::git_fetch_handler))
+            .route("/git/worktree", post(git_api::git_worktree_handler))
             .route("/git/pull", post(git_api::git_pull_handler))
             .route("/git/push", post(git_api::git_push_handler))
             .route("/complete", get(complete_api::complete_handler))
@@ -1449,12 +1456,18 @@ async fn collect_sessions(state: &AppState, principal: &authz::AuthPrincipal) ->
                 .ok()
                 .flatten();
 
+                let custom_label = state.manager.get_label(id);
                 let active_agent = agent.map(|a| a.id().to_string());
                 let agent_label = agent.map(|a| a.label().to_string());
                 list.push(SessionInfo {
                     id: id.to_string(),
                     state: sess_state,
-                    label: Some(format!("session-{}", &id.to_string()[..8])),
+                    label: Some(
+                        custom_label
+                            .clone()
+                            .unwrap_or_else(|| format!("session-{}", &id.to_string()[..8])),
+                    ),
+                    custom_label: custom_label.is_some(),
                     workspace,
                     cwd,
                     cwd_id,
@@ -1508,6 +1521,7 @@ async fn collect_sessions(state: &AppState, principal: &authz::AuthPrincipal) ->
                             "session-{}",
                             cr.id.chars().take(8).collect::<String>()
                         )),
+                        custom_label: false,
                         workspace: Some(cr.owner_node_id.clone()),
                         cwd: cr.cwd,
                         cwd_id: None,
@@ -1855,6 +1869,61 @@ async fn suspend_session_handler(
     } else {
         Err(api_error::ApiError::not_found("Session not found"))
     }
+}
+
+#[derive(Deserialize)]
+pub struct RenameSessionRequest {
+    pub label: String,
+}
+
+#[derive(Serialize)]
+pub struct RenameSessionResponse {
+    pub id: String,
+    /// The label every client should now show (the default name when the custom one was cleared).
+    pub label: String,
+    pub custom_label: bool,
+}
+
+/// `PATCH /api/v1/sessions/:id` with `{label}`: sets the session's display name for every device.
+/// A blank label restores the default name. Only the session owner (or an admin) may rename.
+async fn rename_session_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Path(session_id_str): Path<String>,
+    headers: HeaderMap,
+    Json(payload): Json<RenameSessionRequest>,
+) -> Result<Json<RenameSessionResponse>, api_error::ApiError> {
+    let rl_key = security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "session_rename");
+    if !state
+        .rate_limiter
+        .check_limit(&rl_key, 60, Duration::from_secs(60))
+    {
+        return Err(api_error::ApiError::rate_limited(
+            "Rate limit exceeded on session rename",
+        ));
+    }
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    let sid = session_id_str
+        .parse::<SessionId>()
+        .map_err(|_| api_error::ApiError::bad_request("Invalid session UUID"))?;
+    let owner_matches = state.auth.is_session_owner(sid, &principal.user_id);
+    authz::authorize(&principal, authz::Action::ManageSession { owner_matches })?;
+    // Bound the request before sanitizing: a label is at most 64 characters, so anything far
+    // beyond that is not a rename.
+    if payload.label.len() > 1024 {
+        return Err(api_error::ApiError::bad_request("Label is too long"));
+    }
+    let stored = state
+        .manager
+        .set_label(sid, &payload.label)
+        .map_err(|_| api_error::ApiError::not_found("Session not found"))?;
+    Ok(Json(RenameSessionResponse {
+        id: sid.to_string(),
+        label: stored
+            .clone()
+            .unwrap_or_else(|| format!("session-{}", &sid.to_string()[..8])),
+        custom_label: stored.is_some(),
+    }))
 }
 
 async fn kill_session_handler(

@@ -463,10 +463,10 @@ article.blk:first-of-type { border-top: 0; padding-top: 0; }
 @media (max-width: 720px) { .hint { display: none; } }
 
 .ico-img { display: block; object-fit: contain; pointer-events: none; }
-.ico-gear, .ico-console { filter: invert(0.88); opacity: .82; transition: opacity .15s, transform .2s; }
-[data-theme="patina"] .ico-gear, [data-theme="patina"] .ico-console,
-[data-theme="solarized-light"] .ico-gear, [data-theme="solarized-light"] .ico-console,
-[data-theme="high-contrast-light"] .ico-gear, [data-theme="high-contrast-light"] .ico-console { filter: none; opacity: .88; }
+.ico-gear { filter: invert(0.88); opacity: .82; transition: opacity .15s, transform .2s; }
+[data-theme="patina"] .ico-gear,
+[data-theme="solarized-light"] .ico-gear,
+[data-theme="high-contrast-light"] .ico-gear { filter: none; opacity: .88; }
 .settings-top-btn:hover .ico-gear { opacity: 1; transform: rotate(28deg); }
 
 /* Dim inactive split panes when enabled (only when split so active/single panes stay 100%) */
@@ -1147,3 +1147,96 @@ article.blk:first-of-type { border-top: 0; padding-top: 0; }
 .help-sc-list { max-height: 360px; overflow-y: auto; margin: 10px 0; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
 .drow.preview.is-highlight { background: color-mix(in srgb, var(--acc) 22%, transparent); }
+
+/* OSC 9;4 progress: 2px bar on the tab's bottom edge and the pane's top edge. */
+.tabprog, .pane-prog { --pc: var(--acc); position: absolute; left: 0; height: 2px; width: var(--p, 0%); background: var(--pc); pointer-events: none; transition: width .2s ease; }
+.tabprog { bottom: 0; }
+.pane-prog { top: 0; z-index: 5; }
+.tabprog[data-state="error"], .pane-prog[data-state="error"] { --pc: var(--delbar); }
+.tabprog[data-state="paused"], .pane-prog[data-state="paused"] { --pc: var(--warn); }
+.tabprog[data-state="indeterminate"], .pane-prog[data-state="indeterminate"] {
+  width: 40%; animation: prog-slide 1.4s ease-in-out infinite alternate;
+}
+@keyframes prog-slide { from { transform: translateX(0); } to { transform: translateX(150%); } }
+@media (prefers-reduced-motion: reduce) {
+  .tabprog[data-state="indeterminate"], .pane-prog[data-state="indeterminate"] { width: 100%; opacity: .6; }
+  .tabprog, .pane-prog { transition: none; }
+}
+
+/* --- Live agent activity: busy (streaming) and needs-input (quiet, waiting for the person) --- */
+.pane[data-act]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  border-radius: inherit;
+}
+.pane[data-act="busy"]::after {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--addbar) 38%, transparent), inset 0 0 14px color-mix(in srgb, var(--addbar) 14%, transparent);
+}
+.pane[data-act="needs-input"]::after {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 70%, transparent), inset 0 0 22px color-mix(in srgb, var(--warn) 24%, transparent);
+  animation: act-glow 2.4s ease-in-out infinite;
+}
+@keyframes act-glow {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+.tab[data-act="busy"] { box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--addbar) 70%, transparent); }
+.tab[data-act="needs-input"] { box-shadow: inset 0 -2px 0 var(--warn); }
+.tab[data-act="needs-input"]::before { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 30%, transparent); }
+.tab[data-act="needs-input"]:not([data-attn="1"])::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-left: 6px;
+}
+.sess[data-act] .dot { animation: ox-attn-pulse 1.6s ease-in-out infinite; }
+.sess[data-act="busy"] .dot { background: var(--addbar); box-shadow: 0 0 0 3px color-mix(in srgb, var(--addbar) 25%, transparent); }
+.sess[data-act="needs-input"] .dot { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 30%, transparent); }
+.sess[data-act="needs-input"] { border-left-color: var(--warn); }
+@media (prefers-reduced-motion: reduce) {
+  .pane[data-act="needs-input"]::after, .sess[data-act] .dot { animation: none; }
+}
+
+/* --- New session dialog: isolated Git worktree option --- */
+.wt-wrap { margin: .7rem 0 0; padding: .6rem .7rem; border: 1px dashed var(--line); border-radius: 6px; }
+.wt-wrap .note { padding: 0; font-size: .8rem; }
+#local-cwd:disabled { opacity: .5; cursor: not-allowed; }
+
+/* --- Inline tab rename (double-click a tab or press F2) --- */
+.tabrename { flex: 1; min-width: 0; padding: .15rem .35rem; color: var(--fg); background: var(--bg2); border: 1px solid var(--acc); border-radius: 4px; font: 600 .86rem var(--sans); outline: none; }
+
+/* --- Tab bar overflow: text actions fold into a "More actions" menu on narrow panes --- */
+.tabbar { position: relative; }
+.rib-more { font-size: 0; }
+.rib-more::before { content: ""; width: 1rem; height: .3rem; background: radial-gradient(circle, currentColor 1.6px, transparent 2px) 0 50% / .34rem 100% repeat-x; }
+.rib-more[aria-expanded="true"] { color: var(--acc); background: color-mix(in srgb, var(--acc) 14%, transparent); }
+.tabbar[data-rib="compact"] .rib-c { display: none; }
+.tabbar[data-rib="compact"] .rib { min-width: 0; flex: 0 0 auto; }
+.rib-menu { position: absolute; z-index: 30; top: calc(100% + 2px); right: .4rem; min-width: 15rem; max-width: calc(100vw - 1rem); padding: .25rem; background: var(--bg2); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 10px 30px #000a; }
+.rib-menu[hidden] { display: none; }
+.rib-item { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 1rem; min-height: 2.25rem; padding: 0 .65rem; color: var(--fg); background: transparent; border: 0; border-radius: 5px; font: 500 .86rem var(--sans); text-align: left; }
+.rib-item:hover, .rib-item:focus-visible { background: var(--bg3); outline: none; }
+.rib-item:focus-visible { box-shadow: inset 0 0 0 1px var(--acc); }
+.rib-item-hint { color: var(--mute); font: 500 .72rem var(--mono); }
+@media (pointer: coarse) { .rib-item { min-height: 2.75rem; } }
+.rib > .ib, .rib > .rib-sep { flex: none; }
+
+/* Narrow windows: the diff and changes panes are overlays, so hiding them (or the sidebar) must not
+   bring back the wide multi-column desktop grid, which squeezed the terminal to a sliver. */
+@media (max-width: 1100px) {
+  #app.nochg, #app.nodiff.nochg { grid-template: "side term" minmax(0, 1fr) "bar bar" auto / var(--w-side) minmax(0, 1fr); }
+  #app.noside.nodiff, #app.noside.nochg, #app.noside.nodiff.nochg { grid-template: "side term" minmax(0, 1fr) "bar bar" auto / 0 minmax(0, 1fr); }
+}
+@media (max-width: 720px) {
+  #app.nochg, #app.nodiff.nochg, #app.noside, #app.noside.nodiff, #app.noside.nochg, #app.noside.nodiff.nochg { grid-template: "term" minmax(0, 1fr) "bar" auto / minmax(0, 1fr); }
+}
+
+/* Admin console button: phones and tablets only. Desktops have the native console app, and "Open Admin Console"
+   stays in the command palette. */
+@media (hover: hover) and (pointer: fine) {
+  #console-btn { display: none; }
+}

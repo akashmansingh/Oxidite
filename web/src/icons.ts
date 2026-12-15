@@ -86,9 +86,12 @@ const SHAPES: Record<IconName, [string, Record<string, string>][]> = {
   resizeDiag: [["path", { d: "M9.5 3.5h3v3M6.5 12.5h-3v-3M12.5 3.5L9 7M3.5 12.5L7 9" }]],
   play: [["path", { d: "M5 3.5l8 4.5-8 4.5z" }]],
   pause: [["path", { d: "M5 3.5v9M11 3.5v9" }]],
+  // Admin console: a 2x2 dashboard grid.
   console: [
-    ["rect", { x: "2.5", y: "3", width: "11", height: "10", rx: "1.5" }],
-    ["path", { d: "M6 3v10M9.5 3v10" }],
+    ["rect", { x: "2.5", y: "2.5", width: "4.5", height: "4.5", rx: "1" }],
+    ["rect", { x: "9", y: "2.5", width: "4.5", height: "4.5", rx: "1" }],
+    ["rect", { x: "2.5", y: "9", width: "4.5", height: "4.5", rx: "1" }],
+    ["rect", { x: "9", y: "9", width: "4.5", height: "4.5", rx: "1" }],
   ],
 };
 

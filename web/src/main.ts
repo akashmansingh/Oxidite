@@ -30,7 +30,18 @@ import {
   uploadSessionAttachment,
 } from "./attachments";
 import { collectBufferLines, findMatchesInLines, type SearchMatch } from "./term-search";
-import { decodeOsc52Write, detectLinksInLine } from "./term-links";
+import {
+  decodeOsc52Write,
+  detectLinksInLine,
+  isShiftEnter,
+  openHyperlink,
+  parseOscProgress,
+  shiftEnterSequence,
+  type OscProgress,
+} from "./term-links";
+import { RIB_MENU_ITEMS, nextMenuIndex, ribLayout } from "./rib-overflow";
+import { isValidWorktreeBranch, suggestWorktreeBranch, worktreeErrorMessage } from "./worktree";
+import { ActivityTracker, type ActivityState } from "./agent-activity";
 import { loadSshPresets, removeSshPreset, saveSshPreset } from "./ssh-presets";
 import {
   buildPairShareUrl,
@@ -57,11 +68,14 @@ import {
 //   GET  /api/git/branches?session=ID       -> { current, branches: string[] }
 //   POST /api/git/checkout { session, branch }
 //   POST /api/git/fetch    { session }
+//   POST /api/v1/git/worktree { session, branch } -> { path, branch }
 // Missing endpoints show an empty state; nothing is faked.
 type Sess = {
   id: string;
   state: SessionState;
   label?: string;
+  /** True when `label` is a name the user chose (synced across devices), not the default. */
+  custom_label?: boolean;
   workspace?: string;
   cwd?: string | null;
   cwd_id?: string | null;
@@ -100,6 +114,13 @@ interface Tab {
   hasWriterControl: boolean;
   viewersCount: number;
   needsAttention: boolean;
+  /** Server-synced name chosen by the user (double-click the tab); null while the default name applies. */
+  customLabel: string | null;
+  /** Live agent state: streaming (busy), quiet and waiting for the person (needs-input), or idle. */
+  activity: ActivityState;
+  tracker: ActivityTracker;
+  /** Latest OSC 9;4 progress report, or null when none is active. */
+  progress: OscProgress | null;
   /** Server-assigned id of this tab's current connection; null until `Attached` (or on older servers). */
   myClientId: string | null;
   openFindBar: () => void;
@@ -233,8 +254,8 @@ function fitVisible(): void {
   for (const t of tabs) if (!t.el.hidden) t.fit.fit();
 }
 
-async function api<T>(path: string, body?: unknown, methodOverride?: string): Promise<T> {
-  const signal = typeof AbortSignal !== "undefined" && "timeout" in AbortSignal ? AbortSignal.timeout(8000) : undefined;
+async function api<T>(path: string, body?: unknown, methodOverride?: string, timeoutMs = 8000): Promise<T> {
+  const signal = typeof AbortSignal !== "undefined" && "timeout" in AbortSignal ? AbortSignal.timeout(timeoutMs) : undefined;
   let r: Response;
   try {
     r = await fetch(path, {
@@ -322,6 +343,14 @@ function syncComposer(t: Tab): void {
 }
 
 function tabCaption(t: Tab, compact: boolean): { text: string; tooltip: string; agentId: string | null; logoId: string | null } {
+  if (t.customLabel) {
+    const base = tabCaptionDefault(t, compact);
+    return { ...base, text: t.customLabel, tooltip: base.tooltip ? `${t.customLabel} — ${base.tooltip}` : t.customLabel };
+  }
+  return tabCaptionDefault(t, compact);
+}
+
+function tabCaptionDefault(t: Tab, compact: boolean): { text: string; tooltip: string; agentId: string | null; logoId: string | null } {
   if (t.activeAgent || t.cwd) {
     return formatTabLabel(
       {
@@ -343,7 +372,101 @@ function tabCaption(t: Tab, compact: boolean): { text: string; tooltip: string; 
   };
 }
 
+function progressLabel(p: OscProgress): string {
+  switch (p.state) {
+    case "indeterminate":
+      return "working";
+    case "error":
+      return p.pct === null ? "progress (error)" : `${p.pct}% (error)`;
+    case "paused":
+      return p.pct === null ? "paused" : `${p.pct}% (paused)`;
+    default:
+      return p.pct === null ? "in progress" : `${p.pct}%`;
+  }
+}
+
+/** Mirrors a tab's live agent state onto its pane and its sidebar row (`data-act`). */
+function applyActivity(t: Tab): void {
+  if (t.activity === "idle") delete t.el.dataset.act;
+  else t.el.dataset.act = t.activity;
+  for (const row of document.querySelectorAll<HTMLElement>("#ws .sess[data-sid]")) {
+    if (row.dataset.sid !== t.id) continue;
+    if (t.activity === "idle") delete row.dataset.act;
+    else row.dataset.act = t.activity;
+  }
+}
+
+/** Tells each tab's activity tracker whether the person is looking at it right now. */
+function syncActivityFocus(): void {
+  const visible = document.visibilityState === "visible";
+  for (const t of tabs) t.tracker.setFocused(visible && (t === cur || t === cur?.pair));
+}
+
+/** Tab whose name is being edited inline; tab strip re-renders wait until the edit ends. */
+let renamingTab: Tab | null = null;
+
+/** Replaces a tab's caption with an input; Enter or blur saves to the gateway, Escape cancels. */
+function beginTabRename(t: Tab, main: HTMLElement): void {
+  if (renamingTab) return;
+  const sid = t.id;
+  if (!sid) {
+    showToast("This session is still starting. Try again in a moment.");
+    return;
+  }
+  renamingTab = t;
+  const input = el("input", "tabrename");
+  input.type = "text";
+  input.maxLength = 64;
+  input.value = t.customLabel ?? tabCaption(t, false).text;
+  input.setAttribute("aria-label", "Session name");
+  input.spellcheck = false;
+  let finished = false;
+  const finish = async (save: boolean): Promise<void> => {
+    if (finished) return;
+    finished = true;
+    const value = input.value;
+    renamingTab = null;
+    if (save && value.trim() !== (t.customLabel ?? tabCaption(t, false).text)) {
+      try {
+        const r = await api<{ label: string; custom_label: boolean }>(
+          `/api/v1/sessions/${encodeURIComponent(sid)}`,
+          { label: value },
+          "PATCH",
+        );
+        t.customLabel = r.custom_label ? r.label : null;
+        delete names[sid];
+        void refresh();
+      } catch (e) {
+        showToast(e instanceof ApiError && e.status === 403 ? "Only the session owner can rename it." : "Could not rename the session.");
+      }
+    }
+    renderTabs();
+  };
+  input.addEventListener("keydown", (ev) => {
+    ev.stopPropagation();
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void finish(true);
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      void finish(false);
+    }
+  });
+  input.addEventListener("blur", () => void finish(true));
+  input.addEventListener("click", (ev) => ev.stopPropagation());
+  input.addEventListener("dblclick", (ev) => ev.stopPropagation());
+  main.replaceWith(input);
+  // Focus after the click that started the edit has finished, or its default action steals focus
+  // back and the blur handler would end the edit immediately.
+  window.setTimeout(() => {
+    if (finished) return;
+    input.focus();
+    input.select();
+  }, 0);
+}
+
 function renderTabs(): void {
+  if (renamingTab) return;
   const compact = typeof matchMedia === "function" && matchMedia("(max-width: 900px)").matches;
   const add = el("button", "ib addtab");
   add.setAttribute("aria-label", "New session");
@@ -359,16 +482,37 @@ function renderTabs(): void {
       b.setAttribute("aria-selected", String(t === cur || t === cur?.pair));
       b.dataset.b = t.b;
       if (t.needsAttention) b.dataset.attn = "1";
+      if (t.activity !== "idle") b.dataset.act = t.activity;
       if (cur?.pair && (t === cur || t === cur.pair)) b.dataset.pair = "1";
       b.addEventListener("auxclick", (e) => {
         if (e.button === 1) requestCloseTab(t);
       });
-      main.onclick = () => select(t);
+      // The first click re-renders the strip, so a native `dblclick` never lands on one element;
+      // the second click (detail >= 2) starts the rename instead.
+      main.onclick = (ev) => {
+        if (ev.detail >= 2) beginTabRename(t, main);
+        else select(t);
+      };
+      main.addEventListener("keydown", (ev) => {
+        if (ev.key === "F2") {
+          ev.preventDefault();
+          beginTabRename(t, main);
+        }
+      });
       x.title = "End session (use Pause in Workspaces to suspend)";
       x.setAttribute("aria-label", `Close and end ${cap.text}`);
       x.onclick = () => requestCloseTab(t);
       if (cap.logoId) b.append(createAgentLogoElement(cap.logoId, cap.text));
       b.append(main, x);
+      if (t.progress) {
+        const bar = el("span", "tabprog");
+        bar.dataset.state = t.progress.state;
+        bar.style.setProperty("--p", `${t.progress.pct ?? (t.progress.state === "indeterminate" ? 100 : 0)}%`);
+        bar.setAttribute("aria-hidden", "true");
+        b.append(bar);
+        b.dataset.progress = t.progress.state;
+        main.title = `${cap.tooltip} — ${progressLabel(t.progress)}`;
+      }
       return b;
     }),
     add,
@@ -394,6 +538,7 @@ function select(t: Tab | null): void {
   if (anchor) anchor.needsAttention = false;
   cur = anchor;
   focusedTab = t ?? anchor;
+  syncActivityFocus();
   $("#app").classList.remove("show-side");
   // Switching sessions ONLY toggles visibility — it NEVER detaches or closes background session WebSockets.
   for (const x of tabs) x.el.hidden = !(x === anchor || (anchor !== null && x === anchor.pair));
@@ -579,6 +724,12 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     // Intercept Oxidite browser-safe shortcuts before xterm.js consumes them in Raw Mode.
     customKeyEventHandler: (ev) => {
       if (ev.type !== "keydown") return true;
+      // Raw Mode: Shift+Enter inserts a newline in multiline agent prompts instead of submitting.
+      if (pane.dataset.mode === "raw" && isShiftEnter(ev)) {
+        ev.preventDefault();
+        sendInput(shiftEnterSequence(Boolean(tab.activeAgent)));
+        return false;
+      }
       const action = resolveTerminalShortcut(ev, leaderArmed, Boolean(cur), false);
       if (!action) return true;
       if (action.type === "passthrough_leader") {
@@ -588,6 +739,13 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       return false;
     },
   });
+  // OSC 8 hyperlinks: http(s) only, opened without opener/referrer access.
+  term.options.linkHandler = {
+    activate: (_event, text) => {
+      openHyperlink(text);
+    },
+    allowNonHttpProtocols: false,
+  };
   let suppressAutoCopy = false;
   term.onSelectionChange(() => {
     if (!userSettings.auto_copy_selection || suppressAutoCopy) return;
@@ -648,6 +806,14 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
           ? "powershell"
           : null
       : null;
+  const tracker: ActivityTracker = new ActivityTracker({
+    onChange: (state) => {
+      tab.activity = state;
+      if (state === "needs-input") tab.needsAttention = true;
+      applyActivity(tab);
+      renderTabs();
+    },
+  });
   const tab = {
     id: "id" in t ? t.id : null,
     label,
@@ -667,6 +833,10 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     hasWriterControl: true,
     viewersCount: 1,
     needsAttention: false,
+    customLabel: null,
+    activity: "idle" as ActivityState,
+    tracker,
+    progress: null,
     myClientId: null,
     openFindBar: () => {},
     insertPathToken: () => {},
@@ -676,6 +846,8 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     cleanup: () => {
       resizeObserver.disconnect();
       window.clearTimeout(fitTimer);
+      window.clearTimeout(progressExpiry);
+      tracker.dispose();
       if (blockSyncRaf) cancelAnimationFrame(blockSyncRaf);
       blockSyncRaf = 0;
     },
@@ -689,6 +861,31 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
   pane.addEventListener("pointerdown", () => {
     focusedTab = tab;
   });
+  const progressBar = el("div", "pane-prog");
+  progressBar.setAttribute("aria-hidden", "true");
+  pane.prepend(progressBar);
+  let progressExpiry: number | undefined;
+  let progressRaf = 0;
+  const applyProgress = (next: OscProgress): void => {
+    window.clearTimeout(progressExpiry);
+    if (next.state === "clear") {
+      tab.progress = null;
+    } else {
+      tab.progress = { state: next.state, pct: next.pct ?? tab.progress?.pct ?? null };
+      // A program that crashes mid-task never sends "clear"; drop stale progress after a quiet spell.
+      progressExpiry = window.setTimeout(() => applyProgress({ state: "clear", pct: null }), 30_000);
+    }
+    const p = tab.progress;
+    progressBar.dataset.state = p?.state ?? "";
+    progressBar.style.setProperty("--p", `${p?.pct ?? (p?.state === "indeterminate" ? 100 : 0)}%`);
+    progressBar.hidden = !p;
+    if (!progressRaf)
+      progressRaf = requestAnimationFrame(() => {
+        progressRaf = 0;
+        renderTabs();
+      });
+  };
+  progressBar.hidden = true;
   const updateLiveCwd = (rawPath: string): void => {
     const cleaned = rawPath
       .trim()
@@ -707,11 +904,17 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
     }, 90);
   };
   term.parser.registerOscHandler(9, (data) => {
+    const progress = parseOscProgress(data);
+    if (progress) {
+      applyProgress(progress);
+      return true;
+    }
     if (data.startsWith("9;")) {
       updateLiveCwd(data.slice(2));
       return true;
     }
     if (data.trim() && !data.startsWith("4;")) {
+      tracker.signalAttention();
       triggerTabAttention(tabCaption(tab, false).text, data.trim());
       return true;
     }
@@ -884,10 +1087,12 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
   term.parser.registerOscHandler(777, (data) => {
     if (!data.startsWith("notify;")) return false;
     const parts = data.slice(7).split(";");
+    tracker.signalAttention();
     triggerTabAttention(parts[0] || "Notification", parts.slice(1).join(";"));
     return true;
   });
   term.onBell(() => {
+    tracker.signalAttention();
     if (tab !== cur && tab !== cur?.pair) {
       tab.needsAttention = true;
       renderTabs();
@@ -929,6 +1134,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
 
   const h: Handlers = {
     output: (b, done) => {
+      tracker.output(b.length);
       if (pane.hidden) {
         // Hidden tabs stay attached in background without triggering the 25s stalled-writer watchdog.
         term.write(b, () => scheduleBlocksSync());
@@ -988,6 +1194,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
       void loadChanges();
     },
     exit: (c) => {
+      applyProgress({ state: "clear", pct: null });
       tab.b = "down";
       tab.msg = c === null ? "Session ended." : `Session ended with exit code ${c}.`;
       renderTabs();
@@ -1043,6 +1250,7 @@ function openTab(t: { id: string } | { spec: BackendSpec }, label: string, host:
   };
   tab.conn = new Connection(token, h, () => ({ rows: term.rows, cols: term.cols }));
   const sendInput = (d: string): void => {
+    tracker.noteInput();
     tab.conn.input(enc.encode(d));
     if (d.includes("\r") || d.includes("\n")) {
       clearTimeout(cwdRefreshTimer);
@@ -1355,6 +1563,25 @@ async function probeShellCapabilities(): Promise<void> {
   }
 }
 
+/** Offers the isolated-worktree option only when the active session is a local Git repository. */
+function syncWorktreeUi(): void {
+  const wrap = document.querySelector<HTMLElement>("#worktree-wrap");
+  const on = document.querySelector<HTMLInputElement>("#wt-on");
+  const branchWrap = document.querySelector<HTMLElement>("#wt-branch-wrap");
+  const note = document.querySelector<HTMLElement>("#wt-note");
+  const branch = document.querySelector<HTMLInputElement>("#wt-branch");
+  const cwd = document.querySelector<HTMLInputElement>("#local-cwd");
+  const ssh = document.querySelector<HTMLInputElement>("#k-ssh");
+  if (!wrap || !on || !branchWrap || !note || !branch) return;
+  const available = !!cur && gitCtx !== null && gitCtx.id === cur.id && cur.shellKind !== "ssh" && !ssh?.checked;
+  wrap.hidden = !available;
+  const enabled = available && on.checked;
+  branchWrap.hidden = !enabled;
+  note.hidden = !enabled;
+  if (cwd) cwd.disabled = enabled;
+  if (enabled && !branch.value.trim()) branch.value = suggestWorktreeBranch();
+}
+
 function applyShellAvailabilityUi(): void {
   const pwshLabel = document.querySelector<HTMLElement>("#lbl-powershell");
   const kLocal = document.querySelector<HTMLInputElement>("#k-local");
@@ -1369,11 +1596,13 @@ function applyShellAvailabilityUi(): void {
   if (cwdWrap) cwdWrap.hidden = !localShellAvailable && !powershellAvailable;
   if (disabledNote) disabledNote.hidden = localShellAvailable || powershellAvailable;
   if (!localShellAvailable && kLocal?.checked && kSsh) kSsh.checked = true;
+  syncWorktreeUi();
 }
 
 // Names are pruned only for sessions the server once listed, so a stale in-flight list cannot erase a new one.
 const seen = new Set<string>();
 function resolveSessionLabel(s: Sess): string {
+  if (s.custom_label && s.label) return s.label;
   if (s.active_agent || s.cwd) {
     return formatTabLabel(
       {
@@ -1424,6 +1653,11 @@ async function refresh(): Promise<void> {
           const nextAgent = s.active_agent ?? null;
           const nextAgentLabel = s.agent_label ?? null;
           const nextShellKind = s.shell_kind ?? null;
+          const nextCustomLabel = s.custom_label && s.label ? s.label : null;
+          if (open.customLabel !== nextCustomLabel) {
+            open.customLabel = nextCustomLabel;
+            tabsDirty = true;
+          }
           const agentChanged = open.activeAgent !== nextAgent;
           if (
             open.ws !== nextWs ||
@@ -1437,6 +1671,7 @@ async function refresh(): Promise<void> {
             open.cwd = nextCwd;
             open.homeDir = nextHome;
             open.activeAgent = nextAgent;
+            open.tracker.setAgent(Boolean(nextAgent));
             open.agentLabel = nextAgentLabel;
             open.shellKind = nextShellKind;
             tabsDirty = true;
@@ -1482,8 +1717,10 @@ async function refresh(): Promise<void> {
               n = stateName(s.state),
               nm = resolveSessionLabel(s);
             b.dataset.s = n;
+            b.dataset.sid = s.id;
             b.setAttribute("aria-current", String(cur !== null && cur.id === s.id));
             const openTabRef = tabs.find((t) => t.id === s.id);
+            if (openTabRef && openTabRef.activity !== "idle") b.dataset.act = openTabRef.activity;
             const isOpen = !!openTabRef;
             b.dataset.open = isOpen ? "1" : "0";
             b.append(el("i", "dot"), el("b", "", nm), el("span", "", isOpen ? `${n}, open` : n));
@@ -2769,16 +3006,42 @@ function syncSshAuthFields(): void {
   $("#ssh-passphrase-wrap").hidden = k !== "publickey";
 }
 sshAuthSel.onchange = syncSshAuthFields;
+$("#wt-on").addEventListener("change", syncWorktreeUi);
+for (const id of ["#k-local", "#k-powershell", "#k-ssh"]) $(id).addEventListener("change", syncWorktreeUi);
 syncSshAuthFields();
 
 function sshAuthKind(v: string): "password" | "publickey" | "interactive" {
   return v === "publickey" || v === "interactive" ? v : "password";
 }
 
+/** Creates an isolated Git worktree for the session's repository, then opens a shell inside it. */
+async function openInNewWorktree(sessionId: string | null, branch: string, shell: string | null): Promise<void> {
+  if (!sessionId) {
+    showToast(worktreeErrorMessage(400));
+    return;
+  }
+  try {
+    const r = await api<{ path: string; branch: string }>(
+      "/api/v1/git/worktree",
+      { session: sessionId, branch },
+      undefined,
+      30000,
+    );
+    openTab({ spec: { LocalPty: { shell, cwd: r.path } } }, r.branch.replace(/\//g, "-"), shell ? "powershell" : "shell");
+    showToast(`Worktree ready on ${r.branch}`);
+  } catch (e) {
+    showToast(worktreeErrorMessage(e instanceof ApiError ? e.status : null), 6000);
+  }
+}
+
 $<HTMLDialogElement>("#newdlg").onclose = () => {
   const dlg = $<HTMLDialogElement>("#newdlg");
   if (dlg.returnValue !== "go") {
     splitNext = false;
+    // A cancelled dialog must not keep the worktree option armed (it also locks the folder field).
+    $<HTMLInputElement>("#wt-on").checked = false;
+    $<HTMLInputElement>("#wt-branch").value = "";
+    syncWorktreeUi();
     return;
   }
   const f = new FormData($<HTMLFormElement>("#newdlg form")),
@@ -2789,6 +3052,18 @@ $<HTMLDialogElement>("#newdlg").onclose = () => {
     if (el instanceof HTMLInputElement) el.value = "";
   }
   const cwd = s("cwd").trim() || null;
+  const wantsWorktree = Boolean(f.get("worktree")) && !$("#worktree-wrap").hidden && s("kind") !== "ssh";
+  const wtBranch = s("wt_branch").trim();
+  $<HTMLInputElement>("#wt-on").checked = false;
+  $<HTMLInputElement>("#wt-branch").value = "";
+  if (wantsWorktree) {
+    if (!cur || !isValidWorktreeBranch(wtBranch)) {
+      showToast("Enter a valid branch name (letters, digits, . _ - /) to create a worktree.");
+      return;
+    }
+    void openInNewWorktree(cur.id, wtBranch, s("kind") === "powershell" ? "SystemPowerShell" : null);
+    return;
+  }
   if (s("kind") === "ssh") {
     const sshHost = s("host").trim();
     const sshUser = s("user").trim();
@@ -3553,6 +3828,7 @@ window.addEventListener("beforeunload", (e) => {
   }
 });
 document.addEventListener("visibilitychange", () => {
+  syncActivityFocus();
   if (document.visibilityState === "visible" && token && !gate.open && !vaultDlg.open) {
     void refresh();
   }
@@ -3777,6 +4053,75 @@ function openShortcutsHelp(): void {
   if (!helpDlg.open) helpDlg.showModal();
 }
 $("#help-btn").onclick = openShortcutsHelp;
+
+// Tab bar overflow: when the terminal pane is narrow, Find / Attach / Share / Cmd / ? fold into a
+// "More actions" menu. Items click the original buttons, so there is one code path per action.
+{
+  const tabbar = $<HTMLElement>(".tabbar");
+  const more = $<HTMLButtonElement>("#rib-more");
+  const menu = $<HTMLElement>("#rib-menu");
+  const closeMenu = (restoreFocus: boolean): void => {
+    if (menu.hidden) return;
+    menu.hidden = true;
+    more.setAttribute("aria-expanded", "false");
+    if (restoreFocus) more.focus();
+  };
+  const items = (): HTMLButtonElement[] => Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+  const buildMenu = (): void => {
+    menu.replaceChildren();
+    for (const it of RIB_MENU_ITEMS) {
+      const target = document.getElementById(it.id);
+      if (!target) continue;
+      const b = el("button", "rib-item");
+      b.type = "button";
+      b.setAttribute("role", "menuitem");
+      b.tabIndex = -1;
+      b.append(el("span", "rib-item-label", it.label));
+      if (it.hint) b.append(el("kbd", "rib-item-hint", it.hint));
+      b.onclick = () => {
+        closeMenu(false);
+        target.click();
+      };
+      menu.append(b);
+    }
+  };
+  const openMenu = (): void => {
+    buildMenu();
+    menu.hidden = false;
+    more.setAttribute("aria-expanded", "true");
+    items()[0]?.focus();
+  };
+  more.onclick = () => (menu.hidden ? openMenu() : closeMenu(true));
+  menu.addEventListener("keydown", (ev) => {
+    const list = items();
+    const at = list.indexOf(document.activeElement as HTMLButtonElement);
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeMenu(true);
+    } else if (ev.key === "Tab") {
+      closeMenu(false);
+    } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(ev.key)) {
+      ev.preventDefault();
+      list[nextMenuIndex(at, list.length, ev.key)]?.focus();
+    }
+  });
+  document.addEventListener("pointerdown", (ev) => {
+    if (!menu.hidden && ev.target instanceof Node && !menu.contains(ev.target) && !more.contains(ev.target)) closeMenu(false);
+  });
+  const applyLayout = (width: number): void => {
+    const compact = ribLayout(width) === "compact";
+    tabbar.dataset.rib = compact ? "compact" : "full";
+    more.hidden = !compact;
+    if (!compact) closeMenu(false);
+  };
+  applyLayout(tabbar.clientWidth);
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver((entries) => {
+      for (const e of entries) applyLayout(e.contentRect.width);
+    }).observe(tabbar);
+  }
+}
+
 
 renderActivity();
 $("#ws-fallback").hidden = true;

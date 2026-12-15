@@ -22,7 +22,7 @@
         <button id="rail-ws" class="ib" type="button" data-icon="sessions" title="Workspaces" aria-label="Workspaces" aria-pressed="true"></button>
         <button id="rail-files" class="ib" type="button" data-icon="folder" title="Files / Worktree" aria-label="Files and worktree" aria-pressed="false"></button>
         <button id="devs" class="ib" type="button" data-icon="devices" title="Machines &amp; paired devices" aria-label="Manage devices"></button>
-        <button id="console-btn" class="ib" type="button" title="Admin Console" aria-label="Open Admin Console"><img src="/icons/console.ico" alt="" class="ico-img ico-console" width="16" height="16"></button>
+        <button id="console-btn" class="ib" type="button" data-icon="console" title="Admin Console" aria-label="Open Admin Console"></button>
       </div>
       <div class="ph-acts">
         <button id="settings-btn" class="ib settings-top-btn" type="button" title="Settings (Ctrl+,)" aria-label="Settings"><img src="/icons/setting.ico" alt="" class="ico-img ico-gear" width="16" height="16"></button>
@@ -51,18 +51,20 @@
       <button id="sb" class="ib" type="button" data-icon="sidebarLeft" title="Toggle sidebar" aria-label="Toggle sidebar" aria-pressed="true"></button>
       <div id="tabs" role="tablist" aria-label="Open sessions"></div>
       <div class="rib" role="toolbar" aria-label="Terminal layout">
-        <button id="term-find-btn" class="ib txt" type="button" title="Search scrollback (Ctrl+Shift+F)" aria-label="Search scrollback">Find</button>
-        <button id="attach-btn" class="ib txt" type="button" title="Attach file or screenshot into terminal/agent" aria-label="Attach file">Attach</button>
-        <button id="share-btn" class="ib txt" type="button" title="Share live session link" aria-label="Share session">Share</button>
-        <i class="rib-sep" aria-hidden="true"></i>
+        <button id="term-find-btn" class="ib txt rib-c" type="button" title="Search scrollback (Ctrl+Shift+F)" aria-label="Search scrollback">Find</button>
+        <button id="attach-btn" class="ib txt rib-c" type="button" title="Attach file or screenshot into terminal/agent" aria-label="Attach file">Attach</button>
+        <button id="share-btn" class="ib txt rib-c" type="button" title="Share live session link" aria-label="Share session">Share</button>
+        <i class="rib-sep rib-c" aria-hidden="true"></i>
         <button id="sp" class="ib" type="button" data-icon="split" title="Split terminal (Alt+Shift+D)" aria-label="Split the terminal" aria-pressed="false"></button>
         <button id="dt" class="ib" type="button" data-icon="diff" title="Toggle diff pane" aria-label="Toggle diff pane" aria-pressed="true"></button>
         <button id="cg" class="ib" type="button" data-icon="sidebarRight" title="Toggle changes pane" aria-label="Toggle changes pane" aria-pressed="true"></button>
         <i class="rib-sep" aria-hidden="true"></i>
-        <button id="cmd-btn" class="ib txt" type="button" title="Command palette (Ctrl+Shift+P)" aria-label="Open command palette">Cmd</button>
-        <button id="help-btn" class="ib txt" type="button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+        <button id="cmd-btn" class="ib txt rib-c" type="button" title="Command palette (Ctrl+Shift+P)" aria-label="Open command palette">Cmd</button>
+        <button id="help-btn" class="ib txt rib-c" type="button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+        <button id="rib-more" class="ib rib-more" type="button" title="More actions" aria-label="More actions" aria-haspopup="menu" aria-expanded="false" aria-controls="rib-menu" hidden></button>
         <button id="fs" class="ib" type="button" data-icon="expand" title="Focus mode" aria-label="Toggle focus mode" aria-pressed="false"></button>
       </div>
+      <div id="rib-menu" class="rib-menu" role="menu" aria-label="More actions" hidden></div>
     </div>
     <div id="panes"><p class="empty"><b>Nothing attached</b><span class="empty-wide">Pick a session on the left, or press + to start one.</span><span class="empty-narrow">Tap Sessions in the top-left to pick or start one.</span></p></div>
   </section>
@@ -224,6 +226,11 @@
     <label class="pick"><input type="radio" name="kind" value="local" id="k-local" checked> Shell on the gateway</label>
     <label class="pick" id="lbl-powershell" hidden><input type="radio" name="kind" value="powershell" id="k-powershell"> System PowerShell</label>
     <label id="local-cwd-wrap">Working directory (optional) <input name="cwd" id="local-cwd" placeholder="Default server directory" autocomplete="off"></label>
+    <div id="worktree-wrap" class="wt-wrap" hidden>
+      <label class="pick"><input type="checkbox" name="worktree" id="wt-on"> Create isolated Git worktree</label>
+      <label id="wt-branch-wrap" hidden>New branch <input name="wt_branch" id="wt-branch" placeholder="agent/my-task" autocomplete="off" spellcheck="false" maxlength="100"></label>
+      <p id="wt-note" class="note" hidden>The session starts in its own checkout next to this repository, so changes stay off your current working tree.</p>
+    </div>
     <label class="pick"><input type="radio" name="kind" value="ssh" id="k-ssh"> Remote host over SSH</label>
     <fieldset id="ssh">
       <div id="ssh-presets-wrap" class="ssh-presets-wrap" hidden>
