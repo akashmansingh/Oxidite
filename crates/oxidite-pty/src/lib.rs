@@ -819,6 +819,8 @@ pub fn spawn(cmd: ShellCommand, size: PtySize) -> Result<(PtyWriter, PtyReader),
 }
 
 /// Spawns a shell on a PTY with an optional initial working directory.
+const PTY_READER_QUEUE_CAP: usize = 128;
+
 pub fn spawn_in_directory(
     cmd: ShellCommand,
     size: PtySize,
@@ -870,7 +872,7 @@ pub fn spawn_in_directory(
         .try_clone_reader()
         .map_err(|e| PtyError::TakeReader(e.to_string()))?;
 
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = mpsc::sync_channel(PTY_READER_QUEUE_CAP);
     let reader_thread = thread::Builder::new()
         .name("pty-reader".to_string())
         .spawn(move || {

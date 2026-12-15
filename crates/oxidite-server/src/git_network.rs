@@ -64,6 +64,9 @@ impl std::fmt::Display for GitNetworkError {
 
 impl std::error::Error for GitNetworkError {}
 
+const MAX_REPO_OP_LOCKS: usize = 512;
+const MAX_GIT_NETWORK_OUTPUT_BYTES: usize = 512 * 1024;
+
 /// Per-repository lock table keyed by canonicalized git toplevel path.
 #[derive(Clone, Default)]
 pub struct RepoOpLocks {
@@ -77,10 +80,63 @@ impl RepoOpLocks {
 
     pub fn lock_for(&self, canonical_repo_root: &Path) -> Arc<AsyncMutex<()>> {
         let mut map = self.inner.lock().expect("RepoOpLocks mutex poisoned");
+        if let Some(existing) = map.get(canonical_repo_root) {
+            return existing.clone();
+        }
+        if map.len() >= MAX_REPO_OP_LOCKS {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         map.entry(canonical_repo_root.to_path_buf())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone()
     }
+}
+
+/// Drains an async child pipe while retaining at most `max_bytes` in memory.
+pub(crate) async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if out.len() < max_bytes {
+            let take = (max_bytes - out.len()).min(n);
+            out.extend_from_slice(&buf[..take]);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn wait_with_bounded_output(
+    mut child: tokio::process::Child,
+    max_bytes_per_stream: usize,
+) -> std::io::Result<std::process::Output> {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_fut = async move {
+        match stdout {
+            Some(r) => read_pipe_bounded(r, max_bytes_per_stream).await,
+            None => Ok(Vec::new()),
+        }
+    };
+    let stderr_fut = async move {
+        match stderr {
+            Some(r) => read_pipe_bounded(r, max_bytes_per_stream).await,
+            None => Ok(Vec::new()),
+        }
+    };
+    let (status_res, stdout_res, stderr_res) = tokio::join!(child.wait(), stdout_fut, stderr_fut);
+    Ok(std::process::Output {
+        status: status_res?,
+        stdout: stdout_res?,
+        stderr: stderr_res?,
+    })
 }
 
 /// Runs `git pull --ff-only` under the per-repo lock so stray mobile taps
@@ -149,12 +205,17 @@ pub async fn run_git_network_output(
     #[cfg(windows)]
     let _job = win_job::JobGuard::attach(&child);
 
-    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    let output = match tokio::time::timeout(
+        timeout,
+        wait_with_bounded_output(child, MAX_GIT_NETWORK_OUTPUT_BYTES),
+    )
+    .await
+    {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => return Err(GitNetworkError::Io(e.to_string())),
         Err(_) => {
-            // `wait_with_output` took ownership of `child`; when its future is dropped above,
-            // both `kill_on_drop(true)` and `_job` drop (closing the Job Object handle),
+            // `wait_with_bounded_output` took ownership of `child`; when its future is dropped
+            // above, both `kill_on_drop(true)` and `_job` drop (closing the Job Object handle),
             // terminating `git.exe` and all child helpers immediately.
             return Err(GitNetworkError::TimedOut {
                 timeout_secs: timeout.as_secs(),
@@ -399,5 +460,27 @@ mod tests {
         let mutex = locks.lock_for(&path);
         let _guard = mutex.lock().await;
         assert!(locks.lock_for(&path).try_lock().is_err());
+    }
+
+    #[tokio::test]
+    async fn repo_lock_evicts_idle_entries_and_caps_pipe_output() {
+        let locks = RepoOpLocks::new();
+        let active_path = PathBuf::from("/tmp/active-repo");
+        let active_lock = locks.lock_for(&active_path);
+        for i in 0..=MAX_REPO_OP_LOCKS {
+            let _ = locks.lock_for(&PathBuf::from(format!("/tmp/idle-repo-{i}")));
+        }
+        {
+            let map = locks.inner.lock().unwrap();
+            assert!(map.contains_key(&active_path));
+            assert!(map.len() < MAX_REPO_OP_LOCKS);
+        }
+        drop(active_lock);
+
+        let payload = vec![b'x'; 32 * 1024];
+        let bounded = read_pipe_bounded(std::io::Cursor::new(payload), 1024)
+            .await
+            .unwrap();
+        assert_eq!(bounded.len(), 1024);
     }
 }

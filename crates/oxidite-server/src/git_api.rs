@@ -257,6 +257,7 @@ fn validate_relative_repo_path(raw: &str) -> Result<PathBuf, StatusCode> {
 }
 
 const LOCAL_GIT_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_LOCAL_GIT_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) async fn run_git_output(cwd: PathBuf, args: Vec<String>) -> Result<Output, StatusCode> {
     let mut cmd = tokio::process::Command::new("git");
@@ -276,10 +277,14 @@ pub(crate) async fn run_git_output(cwd: PathBuf, args: Vec<String>) -> Result<Ou
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    tokio::time::timeout(LOCAL_GIT_CMD_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    let child = cmd.spawn().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tokio::time::timeout(
+        LOCAL_GIT_CMD_TIMEOUT,
+        crate::git_network::wait_with_bounded_output(child, MAX_LOCAL_GIT_OUTPUT_BYTES),
+    )
+    .await
+    .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 pub(crate) async fn resolve_git_toplevel(
