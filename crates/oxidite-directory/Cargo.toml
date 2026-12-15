@@ -1,16 +1,17 @@
 [package]
 name = "oxidite-directory"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Session directory, leases, and fencing tokens for Oxidite"
 license = "MIT"
 
 [dependencies]
 oxidite-proto = { path = "../oxidite-proto" }
-tokio = { version = "1.40", features = ["full"] }
 async-trait = "0.1"
-uuid = { version = "1.10", features = ["v4", "serde"] }
 thiserror = "2.0"
-tracing = "0.1"
 parking_lot = "0.12"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid"] }
+
+[dev-dependencies]
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "time"] }
+uuid = { version = "1.10", features = ["v4", "serde"] }

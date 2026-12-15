@@ -3246,22 +3246,19 @@ dependencies = [
 
 [[package]]
 name = "oxidite-console"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
- "anyhow",
  "eframe",
  "oxidite-server",
  "serde",
  "serde_json",
  "tokio",
- "tracing",
- "tracing-subscriber",
  "winresource",
 ]
 
 [[package]]
 name = "oxidite-directory"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "oxidite-proto",
@@ -3269,15 +3266,13 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "oxidite-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
- "bytes",
  "rmp-serde",
  "serde",
  "serde_bytes",
@@ -3287,7 +3282,7 @@ dependencies = [
 
 [[package]]
 name = "oxidite-pty"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "portable-pty",
  "thiserror 2.0.21",
@@ -3296,12 +3291,11 @@ dependencies = [
 
 [[package]]
 name = "oxidite-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
  "axum",
- "bytes",
  "futures-util",
  "hyper",
  "hyper-util",
@@ -3331,10 +3325,9 @@ dependencies = [
 
 [[package]]
 name = "oxidite-session"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
- "bytes",
  "oxidite-proto",
  "oxidite-pty",
  "oxidite-vt",
@@ -3343,28 +3336,25 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "oxidite-ssh"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "oxidite-proto",
  "oxidite-session",
  "parking_lot",
  "russh",
- "thiserror 2.0.21",
  "tokio",
- "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "oxidite-theme"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glyphon",
  "serde",
@@ -3374,11 +3364,9 @@ dependencies = [
 
 [[package]]
 name = "oxidite-vt"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bitflags 2.13.2",
- "serde",
- "thiserror 2.0.21",
  "unicode-width 0.2.2",
  "vte",
 ]

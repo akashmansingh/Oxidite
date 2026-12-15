@@ -1,6 +1,6 @@
 [package]
 name = "oxidite-server"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Oxidite session server (oxidited) - Axum web server and WebSocket gateway"
 license = "MIT"
@@ -33,7 +33,6 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 rustls-pki-types = "1.16"
 anyhow = "1.0"
 thiserror = "2.0"
-bytes = "1.7"
 rand = "0.8"
 futures-util = "0.3"
 rust-embed = { version = "8.14", features = ["compression"] }
