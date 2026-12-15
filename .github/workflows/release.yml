@@ -70,7 +70,7 @@ jobs:
           echo "release_name=${rname}" >> "$GITHUB_OUTPUT"
 
   build-windows:
-    name: Build Windows Release (.msi + .exe + WinGet)
+    name: Build Windows Release (.msi + .exe)
     needs: [meta]
     runs-on: windows-latest
     steps:
@@ -83,7 +83,7 @@ jobs:
         shell: pwsh
         run: dotnet tool install --global wix --version 5.0.2
 
-      - name: Build Single-File Binary, Per-User MSI & WinGet Manifests
+      - name: Build Single-File Binary & Per-User MSI
         shell: pwsh
         run: |
           ./scripts/build-release.ps1 -Version "${{ needs.meta.outputs.version }}" -BuildMsi
@@ -97,7 +97,6 @@ jobs:
             dist/v${{ needs.meta.outputs.version }}/oxidite-console-windows-x64.exe
             dist/v${{ needs.meta.outputs.version }}/oxidite-${{ needs.meta.outputs.version }}-x64.msi
             dist/v${{ needs.meta.outputs.version }}/SHA256SUMS.windows.txt
-            dist/v${{ needs.meta.outputs.version }}/winget/*.yaml
 
   build-linux:
     name: Build Linux Release (.deb + .tar.gz)
@@ -213,7 +212,6 @@ jobs:
           name: macos-release
           path: |
             dist/macos/oxidite-*.dmg
-            dist/macos/oxidite-*.tar.gz
             dist/macos/SHA256SUMS.macos.txt
 
   publish:
@@ -222,6 +220,10 @@ jobs:
     needs: [meta, build-windows, build-linux, build-linux-arm64, build-macos]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -238,6 +240,60 @@ jobs:
           done
           cat artifacts/SHA256SUMS.txt
 
+      - name: Build structured release notes
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          prev_tag="$(git tag --sort=-creatordate | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+' | grep -Fxv "$TAG" | head -n1 || true)"
+          if [ -n "$prev_tag" ]; then
+            range="${prev_tag}..HEAD"
+          else
+            range="HEAD"
+          fi
+
+          feats="$(git log "$range" --no-merges --grep='^feat' --pretty='- %s (%h)' || true)"
+          fixes="$(git log "$range" --no-merges --grep='^fix\|^security' --pretty='- %s (%h)' || true)"
+          other="$(git log "$range" --no-merges --invert-grep --grep='^feat\|^fix\|^security' --pretty='- %s (%h)' | head -n 20 || true)"
+
+          {
+            echo "## What's Changed"
+            echo ""
+            if [ -n "$feats" ]; then
+              echo "### New Features"
+              echo "$feats"
+              echo ""
+            fi
+            if [ -n "$fixes" ]; then
+              echo "### Bug Fixes & Security"
+              echo "$fixes"
+              echo ""
+            fi
+            if [ -n "$other" ]; then
+              echo "### Performance, Packaging & Other Changes"
+              echo "$other"
+              echo ""
+            fi
+            cat <<EOF
+          ## How to Install
+
+          ### Windows (\`oxidite-${VER}-x64.msi\`)
+          1. Download and run \`oxidite-${VER}-x64.msi\` (no admin rights required — installs to \`%LOCALAPPDATA%\\Oxidite\\bin\`).
+          2. Launch **Oxidite Console** from the Start Menu and toggle the **Gateway** switch ON.
+          3. Click **Launch Terminal** to open the browser terminal, or click **Enable Phone (QR)** to pair your phone over Tailscale.
+
+          ### macOS (\`oxidite-${TAG}-macos-arm64.dmg\`)
+          1. Open \`oxidite-${TAG}-macos-arm64.dmg\` and drag **Oxidite.app** to **Applications**.
+          2. Launch **Oxidite** (on first launch, right-click → **Open** if Gatekeeper prompts for an unsigned app) and toggle the **Gateway** switch ON.
+          3. Click **Launch Terminal** or **Enable Phone (QR)** to pair mobile devices.
+
+          ### Linux (\`oxidite_${VER}_amd64.deb\` / \`install.sh\`)
+          1. Install the package with \`sudo apt install ./oxidite_${VER}_amd64.deb\` (or run \`curl -fsSL https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.sh | bash\`).
+          2. Start \`oxidited\` (or launch **Oxidite Console** from your app menu).
+          3. Open \`http://127.0.0.1:3030\` in your browser and pair with the printed/shown gateway token.
+          EOF
+          } > release_notes.md
+
       - name: Publish Release Assets
         uses: softprops/action-gh-release@v2
         with:
@@ -245,6 +301,7 @@ jobs:
           name: ${{ needs.meta.outputs.release_name }}
           prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.meta.outputs.make_latest }}
+          body_path: release_notes.md
           generate_release_notes: true
           files: |
             artifacts/**/*
