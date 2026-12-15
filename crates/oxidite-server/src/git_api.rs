@@ -1043,7 +1043,7 @@ pub async fn git_worktree_handler(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    let lock = repo_op_locks().lock_for(&repo_root);
+    let lock = repo_op_locks().lock_for(&main_root);
     let _guard = lock.try_lock().map_err(|_| StatusCode::CONFLICT)?;
 
     if tokio::fs::try_exists(&target)
