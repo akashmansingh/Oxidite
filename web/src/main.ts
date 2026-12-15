@@ -39,6 +39,7 @@ import {
   shiftEnterSequence,
   type OscProgress,
 } from "./term-links";
+import { RIB_MENU_ITEMS, nextMenuIndex, ribLayout } from "./rib-overflow";
 import { isValidWorktreeBranch, suggestWorktreeBranch, worktreeErrorMessage } from "./worktree";
 import { ActivityTracker, type ActivityState } from "./agent-activity";
 import { loadSshPresets, removeSshPreset, saveSshPreset } from "./ssh-presets";
@@ -4052,6 +4053,75 @@ function openShortcutsHelp(): void {
   if (!helpDlg.open) helpDlg.showModal();
 }
 $("#help-btn").onclick = openShortcutsHelp;
+
+// Tab bar overflow: when the terminal pane is narrow, Find / Attach / Share / Cmd / ? fold into a
+// "More actions" menu. Items click the original buttons, so there is one code path per action.
+{
+  const tabbar = $<HTMLElement>(".tabbar");
+  const more = $<HTMLButtonElement>("#rib-more");
+  const menu = $<HTMLElement>("#rib-menu");
+  const closeMenu = (restoreFocus: boolean): void => {
+    if (menu.hidden) return;
+    menu.hidden = true;
+    more.setAttribute("aria-expanded", "false");
+    if (restoreFocus) more.focus();
+  };
+  const items = (): HTMLButtonElement[] => Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+  const buildMenu = (): void => {
+    menu.replaceChildren();
+    for (const it of RIB_MENU_ITEMS) {
+      const target = document.getElementById(it.id);
+      if (!target) continue;
+      const b = el("button", "rib-item");
+      b.type = "button";
+      b.setAttribute("role", "menuitem");
+      b.tabIndex = -1;
+      b.append(el("span", "rib-item-label", it.label));
+      if (it.hint) b.append(el("kbd", "rib-item-hint", it.hint));
+      b.onclick = () => {
+        closeMenu(false);
+        target.click();
+      };
+      menu.append(b);
+    }
+  };
+  const openMenu = (): void => {
+    buildMenu();
+    menu.hidden = false;
+    more.setAttribute("aria-expanded", "true");
+    items()[0]?.focus();
+  };
+  more.onclick = () => (menu.hidden ? openMenu() : closeMenu(true));
+  menu.addEventListener("keydown", (ev) => {
+    const list = items();
+    const at = list.indexOf(document.activeElement as HTMLButtonElement);
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeMenu(true);
+    } else if (ev.key === "Tab") {
+      closeMenu(false);
+    } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(ev.key)) {
+      ev.preventDefault();
+      list[nextMenuIndex(at, list.length, ev.key)]?.focus();
+    }
+  });
+  document.addEventListener("pointerdown", (ev) => {
+    if (!menu.hidden && ev.target instanceof Node && !menu.contains(ev.target) && !more.contains(ev.target)) closeMenu(false);
+  });
+  const applyLayout = (width: number): void => {
+    const compact = ribLayout(width) === "compact";
+    tabbar.dataset.rib = compact ? "compact" : "full";
+    more.hidden = !compact;
+    if (!compact) closeMenu(false);
+  };
+  applyLayout(tabbar.clientWidth);
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver((entries) => {
+      for (const e of entries) applyLayout(e.contentRect.width);
+    }).observe(tabbar);
+  }
+}
+
 
 renderActivity();
 $("#ws-fallback").hidden = true;

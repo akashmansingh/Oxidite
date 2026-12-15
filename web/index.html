@@ -51,18 +51,20 @@
       <button id="sb" class="ib" type="button" data-icon="sidebarLeft" title="Toggle sidebar" aria-label="Toggle sidebar" aria-pressed="true"></button>
       <div id="tabs" role="tablist" aria-label="Open sessions"></div>
       <div class="rib" role="toolbar" aria-label="Terminal layout">
-        <button id="term-find-btn" class="ib txt" type="button" title="Search scrollback (Ctrl+Shift+F)" aria-label="Search scrollback">Find</button>
-        <button id="attach-btn" class="ib txt" type="button" title="Attach file or screenshot into terminal/agent" aria-label="Attach file">Attach</button>
-        <button id="share-btn" class="ib txt" type="button" title="Share live session link" aria-label="Share session">Share</button>
-        <i class="rib-sep" aria-hidden="true"></i>
+        <button id="term-find-btn" class="ib txt rib-c" type="button" title="Search scrollback (Ctrl+Shift+F)" aria-label="Search scrollback">Find</button>
+        <button id="attach-btn" class="ib txt rib-c" type="button" title="Attach file or screenshot into terminal/agent" aria-label="Attach file">Attach</button>
+        <button id="share-btn" class="ib txt rib-c" type="button" title="Share live session link" aria-label="Share session">Share</button>
+        <i class="rib-sep rib-c" aria-hidden="true"></i>
         <button id="sp" class="ib" type="button" data-icon="split" title="Split terminal (Alt+Shift+D)" aria-label="Split the terminal" aria-pressed="false"></button>
         <button id="dt" class="ib" type="button" data-icon="diff" title="Toggle diff pane" aria-label="Toggle diff pane" aria-pressed="true"></button>
         <button id="cg" class="ib" type="button" data-icon="sidebarRight" title="Toggle changes pane" aria-label="Toggle changes pane" aria-pressed="true"></button>
         <i class="rib-sep" aria-hidden="true"></i>
-        <button id="cmd-btn" class="ib txt" type="button" title="Command palette (Ctrl+Shift+P)" aria-label="Open command palette">Cmd</button>
-        <button id="help-btn" class="ib txt" type="button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+        <button id="cmd-btn" class="ib txt rib-c" type="button" title="Command palette (Ctrl+Shift+P)" aria-label="Open command palette">Cmd</button>
+        <button id="help-btn" class="ib txt rib-c" type="button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+        <button id="rib-more" class="ib rib-more" type="button" title="More actions" aria-label="More actions" aria-haspopup="menu" aria-expanded="false" aria-controls="rib-menu" hidden></button>
         <button id="fs" class="ib" type="button" data-icon="expand" title="Focus mode" aria-label="Toggle focus mode" aria-pressed="false"></button>
       </div>
+      <div id="rib-menu" class="rib-menu" role="menu" aria-label="More actions" hidden></div>
     </div>
     <div id="panes"><p class="empty"><b>Nothing attached</b><span class="empty-wide">Pick a session on the left, or press + to start one.</span><span class="empty-narrow">Tap Sessions in the top-left to pick or start one.</span></p></div>
   </section>
