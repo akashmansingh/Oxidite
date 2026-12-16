@@ -459,7 +459,11 @@ impl SessionActor {
                                 (Some(_), None) => false,
                             };
                             if allowed {
-                                let _ = self.backend.write(&bytes).await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    self.backend.write(&bytes),
+                                )
+                                .await;
                             }
                         }
                         ActorCmd::Resize { size } => {
@@ -1135,5 +1139,69 @@ mod tests {
         let _ = tx.send(ActorCmd::Kill).await;
         let _ = actor_handle.await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn stalled_backend_write_does_not_block_kill_resize_or_attach() {
+        struct SlowWriteBackend {
+            rx: Option<mpsc::Receiver<BackendEvent>>,
+        }
+        #[async_trait]
+        impl Backend for SlowWriteBackend {
+            async fn write(&mut self, _bytes: &[u8]) -> crate::Result<()> {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(())
+            }
+            async fn resize(&mut self, _size: TermSize) -> crate::Result<()> {
+                Ok(())
+            }
+            fn events(&mut self) -> mpsc::Receiver<BackendEvent> {
+                self.rx.take().expect("events once")
+            }
+            async fn kill(&mut self) -> crate::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_out_tx, out_rx) = mpsc::channel(8);
+        let (tx, rx) = mpsc::channel(32);
+        let (actor, _) = SessionActor::new(
+            SessionId::new_v4(),
+            TermSize { rows: 24, cols: 80 },
+            Box::new(SlowWriteBackend { rx: Some(out_rx) }),
+            rx,
+        );
+        let actor_handle = tokio::spawn(actor.run());
+
+        tx.send(ActorCmd::Input {
+            client_id: None,
+            bytes: vec![b'x'; 64 * 1024],
+        })
+        .await
+        .unwrap();
+
+        let (resp_tx, resp_rx) = oneshot::channel();
+        tx.send(ActorCmd::Attach {
+            mode: AttachMode::Viewer,
+            last_offset: None,
+            client_id: Some(7),
+            resp: resp_tx,
+        })
+        .await
+        .unwrap();
+        let attach_res = tokio::time::timeout(Duration::from_secs(2), resp_rx).await;
+        assert!(attach_res.is_ok(), "viewer Attach stalled on blocked write");
+
+        tx.send(ActorCmd::Resize {
+            size: TermSize {
+                rows: 40,
+                cols: 120,
+            },
+        })
+        .await
+        .unwrap();
+        tx.send(ActorCmd::Kill).await.unwrap();
+        let join_res = tokio::time::timeout(Duration::from_secs(2), actor_handle).await;
+        assert!(join_res.is_ok(), "Kill stalled on blocked write");
     }
 }

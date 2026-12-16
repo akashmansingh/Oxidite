@@ -4,11 +4,13 @@ use super::{Backend, BackendEvent, Result, SessionError};
 use async_trait::async_trait;
 use oxidite_proto::TermSize;
 use oxidite_pty::{PtySize, PtyWriter, spawn_in_directory};
+use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 pub struct LocalPtyBackend {
     writer: Arc<Mutex<PtyWriter>>,
+    write_tx: mpsc::Sender<Vec<u8>>,
     reader_rx: Option<mpsc::Receiver<BackendEvent>>,
     child_pid: Option<u32>,
     shell_kind: Option<&'static str>,
@@ -27,11 +29,27 @@ impl LocalPtyBackend {
             px_h: 0,
         };
 
-        let (writer, mut reader) =
+        let (mut writer, mut reader) =
             spawn_in_directory(cmd, pty_size, cwd.as_deref().map(std::path::Path::new))
                 .map_err(|e| SessionError::Backend(e.to_string()))?;
 
         let (tx, rx) = mpsc::channel(128);
+        let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(64);
+        let mut raw_writer = writer
+            .take_write_half()
+            .ok_or_else(|| SessionError::Backend("PTY write half unavailable".into()))?;
+
+        std::thread::Builder::new()
+            .name("pty-writer-bridge".into())
+            .spawn(move || {
+                while let Some(bytes) = write_rx.blocking_recv() {
+                    if raw_writer.write_all(&bytes).is_err() {
+                        break;
+                    }
+                    let _ = raw_writer.flush();
+                }
+            })
+            .map_err(SessionError::Io)?;
 
         std::thread::Builder::new()
             .name("pty-reader-bridge".into())
@@ -55,6 +73,7 @@ impl LocalPtyBackend {
         let child_pid = writer.process_id();
         Ok(Self {
             writer: Arc::new(Mutex::new(writer)),
+            write_tx,
             reader_rx: Some(rx),
             child_pid,
             shell_kind,
@@ -65,19 +84,27 @@ impl LocalPtyBackend {
 #[async_trait]
 impl Backend for LocalPtyBackend {
     async fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        let writer = self.writer.clone();
         let data = bytes.to_vec();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = writer
-                .lock()
-                .map_err(|_| SessionError::Backend("PTY writer lock poisoned".into()))?;
-            guard
-                .write(&data)
-                .map_err(|e| SessionError::Backend(e.to_string()))?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| SessionError::Backend(e.to_string()))?
+        match self.write_tx.try_send(data) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(SessionError::Backend("PTY writer thread closed".into()))
+            }
+            Err(mpsc::error::TrySendError::Full(data)) => {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    self.write_tx.send(data),
+                )
+                .await
+                {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(_)) => Err(SessionError::Backend("PTY writer thread closed".into())),
+                    Err(_) => Err(SessionError::Backend(
+                        "PTY input buffer full; child process is not reading stdin".into(),
+                    )),
+                }
+            }
+        }
     }
 
     async fn resize(&mut self, size: TermSize) -> Result<()> {
