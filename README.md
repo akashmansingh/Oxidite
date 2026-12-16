@@ -1,168 +1,148 @@
 # Oxidite
 
-A browser- and mobile-accessible persistent terminal workspace backed by a single-file Rust gateway (`oxidited`) and a native Rust GPU desktop control panel (`oxidite-console`).
+Run terminal sessions on your computer and access them from any browser or phone. Your shells stay alive on your machine even when you close a tab, put your laptop to sleep, or switch from Wi-Fi to mobile data.
 
 ![Oxidite Terminal Workspace](docs/assets/terminal.png)
 
 > [!NOTE]
-> Oxidite is in **public beta (`v0.2.0-beta`)**. Core sessions, device pairing, and installers are ready for daily testing; APIs and UI polish may still evolve before `v1.0`.
+> Current release: **v0.4.0**. Installers are available for Windows, macOS, and Linux.
 
-## Features
+## What You Get
 
-- Persistent server-owned PTY and native `russh` SSH sessions that survive disconnects and network switches
-- Instant horizontal and vertical split panes without losing background sessions when switching tabs
-- Built-in Git sidebar (`Diff`, `Stage`, `Commit`, `Branches`, `Fetch` / `Pull` / `Push`), file tree, and Markdown previewer
-- Coding agent detection (`Claude Code`, `Codex`, `Cursor`, `Devin`, `Antigravity`) and responsive project overview banner
-- Native Rust GPU desktop console (`oxidite-console`, zero WebView2/Chromium) with 1-click private Tailscale setup, diagnostics, and live QR pairing
-- Installable mobile PWA with touch key bar (`Tab`, sticky `Ctrl`, `Esc`, `Shift+Enter`, arrows, `Scroll-Lock`) and adaptive low-RAM scrollback
-- Optional PostgreSQL clustering with session leases, cross-node routing, and SSH + `tmux` orphan adoption
-- Windows (`.msi`), macOS (`.dmg`), and Linux (`.deb` / `.tar.gz`) releases
+- **Sessions that don't die:** Close your browser or lose Wi-Fi and your running commands keep going. Reopen anytime and pick up right where you left off.
+- **Built-in workspace tools:** Split panes side by side, browse files, preview Markdown, and review, stage, and commit Git changes in one window.
+- **Works with AI coding tools:** Automatically detects tools like Claude Code, Codex, Cursor, Devin, and Antigravity and shows when they are busy or waiting for your input.
+- **Lightweight desktop control panel:** A fast native app (`oxidite-console`) to turn your server on/off, check system health, and pair your phone in one click.
+- **Phone-friendly app:** Scan a QR code to open your terminal on your phone with touch shortcut keys (`Tab`, `Ctrl`, `Esc`, arrows) and 12 color themes.
+- **Optional multi-machine support:** Connect to remote computers over SSH or share sessions across multiple servers.
 
 ---
 
-```text
-01 — TERMINAL ──────────────────────────────────────────────────────
-```
+### 01 — Terminal Workspace
 
-**Sessions stay alive when tabs close.** Shells run inside `oxidited`, not inside your browser. Disconnect, switch from Wi-Fi to 5G, or pick up on your phone and resume seamlessly from an 8 MiB `O(1)` ring buffer or ANSI repaint snapshot.
+Your terminals run in the background (`oxidited`), not inside a browser tab.
 
-- **Command Blocks & Raw Mode:** Clean Warp-style blocks with tab autocomplete by default, switching automatically to raw terminal mode for full-screen TUIs (`vim`, `htop`) and coding agents.
-- **Workspace Cockpit:** Browse worktrees, preview Rendered/Raw Markdown, stage and commit diffs, and detect active repo stacks without leaving the terminal.
+- **Clean Command View:** Commands and their outputs are grouped into tidy blocks with tab autocomplete, and automatically switch to full-screen mode for apps like `vim`, `htop`, or AI assistants.
+- **Side-by-Side Git & Files:** View live uncommitted diffs, commit history, branches, and repository files right next to your terminal.
 
-```text
-02 — CONSOLE ───────────────────────────────────────────────────────
-```
+---
+
+### 02 — Desktop Control Panel
 
 ![Oxidite Desktop Console](docs/assets/console.png)
 
-**One control panel for your gateway.** `oxidite-console` renders natively in pure Rust on the GPU (`eframe`/`egui`) with zero WebView2 or WebKitGTK dependency, pitch-black dark mode, and pure-white light mode.
+One simple control panel (`oxidite-console`) to manage everything on your computer:
 
-- Start/stop `oxidited`, inspect live sessions, paired devices, and cluster nodes with search, filter pills, and pagination.
-- Run built-in diagnostics (Gateway, Tailscale, Tailscale Serve, Native GPU Renderer) and toggle Windows logon startup.
-- Enable **Private Phone Access** in one click — configures `tailscale serve` HTTPS on your private tailnet (never public Funnel) and generates a live pairing QR code.
-
-```text
-03 — PHONE & QR PAIRING ────────────────────────────────────────────
-```
-
-<p align="center">
-  <img src="docs/assets/mobile.png" alt="Oxidite Mobile PWA View" width="320" />
-</p>
-
-**Scan once, unlock with a PIN.** No copying links over chat apps and no native SSH client required.
-
-- Open **Pair New Device (QR)** in `oxidite-console` (or run `oxidited pair`) and scan with your phone camera while connected to your private Tailscale tailnet.
-- Each QR code carries only a single-use pairing grant (10-minute auto-refresh) and permanently disables the moment your phone connects.
-- Install as a standalone PWA (**Add to Home Screen** on Android or iOS) for full-screen terminal access and protected vault storage.
+- **Start & Stop:** Toggle the background server on or off, view open sessions and connected devices, and manage launch-on-startup.
+- **Built-in Diagnostics:** Check if the server, Tailscale, and private HTTPS access are working—and fix issues from inside the app.
+- **One-Click Phone Access:** Turn on private Tailscale access and generate a single-use QR code to connect your phone safely.
 
 ---
 
-## Shortcuts
+### 03 — Phone & QR Pairing
 
-Oxidite uses browser-safe `Alt+Shift` bindings and a universal `Ctrl+B` prefix chord so shortcuts never collide with browser tab/window keys (`Ctrl+W`, `Ctrl+T`, `Alt+Left`).
+![Oxidite Mobile App](docs/assets/mobile.png)
 
-| Action | Primary | Prefix (`Ctrl+B`, then…) |
+**Scan once, unlock with a PIN.** No copying long links or typing passwords on a small screen.
+
+- Open **Enable Phone (QR)** or **Pair New Device (QR)** in the desktop console and scan the code with your phone's camera.
+- Each QR code works only once and expires automatically after 10 minutes.
+- Choose a 6-digit PIN on your phone and install Oxidite to your Home Screen for a full-screen mobile terminal.
+
+---
+
+## Keyboard Shortcuts
+
+Oxidite uses `Alt+Shift` shortcuts (and `Ctrl+B` prefix chords) so they never clash with your browser's own shortcuts like `Ctrl+W` or `Ctrl+T`.
+
+| Action | Shortcut | Prefix (`Ctrl+B`, then...) |
 |---|---|---|
-| Split pane right (instant) | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> | <kbd>%</kbd> or <kbd>\|</kbd> |
-| Split pane down (instant) | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> | <kbd>"</kbd> or <kbd>-</kbd> |
-| Toggle horizontal / vertical split | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> | <kbd>e</kbd> |
+| Split pane right | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> | <kbd>%</kbd> or <kbd>\|</kbd> |
+| Split pane down | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> | <kbd>"</kbd> or <kbd>-</kbd> |
+| Switch horizontal / vertical split | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> | <kbd>e</kbd> |
 | Unsplit panes (keep both running) | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>U</kbd> | <kbd>u</kbd> |
-| Move focus across panes / tabs | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>→</kbd> | <kbd>o</kbd> or <kbd>←</kbd> / <kbd>→</kbd> |
+| Move between panes / tabs | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>→</kbd> | <kbd>o</kbd> or <kbd>←</kbd> / <kbd>→</kbd> |
 | Jump to tab 1–9 | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>1</kbd>–<kbd>9</kbd> | <kbd>1</kbd>–<kbd>9</kbd> |
-| New session dialog | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd> | <kbd>c</kbd> |
+| New session | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd> | <kbd>c</kbd> |
 | Close focused pane / tab | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>W</kbd> | <kbd>x</kbd> |
 | Toggle Raw / Blocks mode | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> | <kbd>r</kbd> |
 | Toggle focus mode | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> | <kbd>z</kbd> |
-| Clear buffer | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>K</kbd> | <kbd>k</kbd> |
-| Settings | <kbd>Ctrl</kbd>+<kbd>,</kbd> | <kbd>,</kbd> |
+| Clear screen buffer | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>K</kbd> | <kbd>k</kbd> |
+| Open Settings | <kbd>Ctrl</kbd>+<kbd>,</kbd> | <kbd>,</kbd> |
 | Font size up / down / reset | <kbd>Ctrl</kbd>+<kbd>=</kbd> / <kbd>-</kbd> / <kbd>0</kbd> | — |
 
-- Copy: <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> · Paste: <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> · <kbd>Ctrl</kbd>+<kbd>C</kbd> stays shell interrupt when nothing is selected.
-- Pressing <kbd>Ctrl</kbd>+<kbd>B</kbd> twice forwards a literal `Ctrl+B` to your shell. Full list: [Keyboard Shortcuts →](docs/KEYBOARD_SHORTCUTS.md)
+- **Copy / Paste:** <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> (<kbd>Ctrl</kbd>+<kbd>C</kbd> still stops a running command when nothing is selected).
+- Full list: [Keyboard Shortcuts](docs/KEYBOARD_SHORTCUTS.md)
 
 ---
 
-## Private by design
+## Private & Secure by Default
 
-Your gateway stays bound to `127.0.0.1:3030` with zero open inbound firewall ports and zero telemetry. Your Local Vault PIN never leaves your browser or phone, and keystrokes, output bytes, tokens, and SSH keys are never logged. [The threat model →](docs/threat-model.md)
-
-- **Encrypted local device vault:** Paired `od1.` tokens are encrypted locally in IndexedDB with AES-256-GCM (PBKDF2-SHA-256, 310,000 iterations, origin + deviceId AAD) with progressive backoff and 10-failure auto-wipe.
-- **Persistent owner-only master token:** Stored at `~/.oxidite/gateway.token` (`0600` on Unix, owner-only NTFS ACL on Windows) and never auto-printed on restarts. Run `oxidited token` or `oxidited rotate-token` when needed.
-- **Hardened server defaults:** Argon2id device hashing, strict exact-origin CORS/WebSocket validation, private Tailscale proxy boundary guards, and blocked workspace access to `~/.oxidite`, `~/.ssh`, `~/.gnupg`, and `~/.aws`.
+- **Stays on your computer:** By default, Oxidite only listens locally (`127.0.0.1:3030`) with no open internet ports and zero tracking or telemetry.
+- **Private phone access:** Remote access runs strictly over your private Tailscale network—never exposed to the public web.
+- **Your PIN never leaves your device:** Device tokens are encrypted locally in your browser/phone with your 6-digit PIN, and keystrokes or terminal output are never logged.
+- Technical details: [Threat Model](docs/threat-model.md) · [Failure Guarantees](docs/guarantees.md)
 
 ---
 
-## Install & Releases
+## Install
 
-Download installers from [GitHub Releases](https://github.com/akashmansingh/Oxidite/releases) (all assets verified via `SHA256SUMS.txt`), or use the one-line installers below.
+Download the latest installer from [GitHub Releases](https://github.com/akashmansingh/Oxidite/releases), or run the quick install command for your system:
 
 <details open>
-<summary><strong>Installing on Windows, macOS, and Linux</strong></summary>
+<summary><strong>Windows, macOS, and Linux</strong></summary>
 
-Beta installers are not signed with a paid certificate yet, so your OS may show a first-run warning.
-
-- **Windows (`.msi` or portable):**
+- **Windows (Installer `.msi` or portable):**
   ```powershell
-  # Guided installer (checks Tailscale, verifies SHA-256, adds Start Menu & Desktop shortcuts)
   irm https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.ps1 | iex
-
-  # Or install the per-user .msi beta directly
-  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.ps1))) -Beta -Msi -Launch
   ```
-  If SmartScreen appears, choose **More info → Run anyway**.
+  If Windows SmartScreen appears on first launch, click **More info → Run anyway**.
 
-- **Linux (`.deb` or binary):**
+- **Linux (Debian / Ubuntu `.deb` or binary):**
   ```bash
-  # Debian / Ubuntu (.deb includes oxidited, oxidite-console, desktop entry & systemd user service)
-  curl -sSfL https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.sh | bash -s -- --beta --deb
-
-  # Portable binary + optional systemd user unit
-  curl -sSfL https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.sh | bash -s -- --beta --with-systemd
+  curl -sSfL https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.sh | bash -s -- --deb
   ```
 
 - **macOS (Apple Silicon `.dmg`):**
   ```bash
-  curl -sSfL https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.sh | bash -s -- --beta --dmg
+  curl -sSfL https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.sh | bash -s -- --dmg
   ```
   Drag **Oxidite Console.app** into Applications, then right-click → **Open** on first launch.
 
 </details>
 
 <details>
-<summary><strong>Connecting your phone (PWA + private Tailscale)</strong></summary>
+<summary><strong>How to connect your phone (5 quick steps)</strong></summary>
 
 1. Install [Tailscale](https://tailscale.com/download) on both your computer and your phone, and sign into the same account.
-2. Open **Oxidite Console** on your computer and click **Enable Phone Access (QR)**.
-3. If prompted once, toggle **MagicDNS** and **HTTPS Certificates** in your Tailscale DNS settings, then click **Retry**.
-4. Scan the QR code with your phone camera, confirm your device name, and choose a 6-digit Local Vault PIN.
-5. Install the page as an app (**Install App** on Android Chrome, or **Share → Add to Home Screen** on iOS Safari).
+2. Open **Oxidite Console** on your computer and click **Enable Phone (QR)**.
+3. If prompted once, enable **MagicDNS** and **HTTPS Certificates** in your Tailscale DNS settings, then click **Retry**.
+4. Scan the QR code with your phone camera, confirm your device name, and pick a 6-digit PIN.
+5. Tap **Install App** on Android Chrome (or **Share → Add to Home Screen** on iOS Safari).
 
 </details>
 
 <details>
-<summary><strong>Building from source & multi-node Docker</strong></summary>
+<summary><strong>Build from source &amp; multi-node Docker (for developers)</strong></summary>
 
-Requires **Rust 1.90+** (edition 2024) and **Bun** (or Node.js 20+):
+Requires **Rust 1.90+** and **Bun** (or Node.js 20+):
 
 ```bash
-# 1. Build the embedded web bundle
 cd web && bun install --frozen-lockfile && bun run build && cd ..
-
-# 2. Build oxidited (single-file gateway) and oxidite-console (desktop app)
 cargo build --release --locked -p oxidite-server --bin oxidited
 cargo build --release --locked -p oxidite-console --bin oxidite-console
 ```
 
-For local development with Vite hot-reload on Windows:
+Local dev with hot-reload on Windows:
 
 ```powershell
 .\scripts\dev.ps1
 ```
 
-For the multi-node PostgreSQL + two-gateway Docker demo:
+Multi-node PostgreSQL + two-gateway Docker demo:
 
 ```bash
-cp .env.example .env   # set secrets in .env (gitignored)
+cp .env.example .env
 docker compose -f deploy/docker-compose.yml up -d --build postgres gateway-1 gateway-2
 ```
 
@@ -170,11 +150,7 @@ docker compose -f deploy/docker-compose.yml up -d --build postgres gateway-1 gat
 
 ---
 
-## Documentation
+## Documentation & License
 
-- [Architecture](docs/architecture.md) · [Failure Guarantees](docs/guarantees.md) · [Threat Model](docs/threat-model.md)
-- [Multi-Node Clustering](docs/multi-node.md) · [Configuration](docs/config.md) · [Keyboard Shortcuts](docs/KEYBOARD_SHORTCUTS.md) · [Changelog](docs/CHANGELOG.md)
-
-## License
-
-[MIT](LICENSE)
+- [Architecture](docs/architecture.md) · [Configuration](docs/config.md) · [Multi-Node Clustering](docs/multi-node.md) · [Changelog](docs/CHANGELOG.md)
+- Licensed under the [MIT License](LICENSE)
