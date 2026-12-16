@@ -1749,7 +1749,11 @@ async fn upload_session_attachment_handler(
         )
     })?
     .map_err(|err| {
-        if err.to_string().to_ascii_lowercase().contains("length limit") {
+        if err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("length limit")
+        {
             api_error::ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 api_error::ApiErrorCode::PayloadTooLarge,

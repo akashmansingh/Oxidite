@@ -794,7 +794,10 @@ async fn test_git_non_ascii_filenames_stage_diff_and_stats() {
     )
     .await;
     assert_eq!(status, 200, "diff failed: {diff_body}");
-    assert!(diff_body.contains("+line2"), "expected diff hunk: {diff_body}");
+    assert!(
+        diff_body.contains("+line2"),
+        "expected diff hunk: {diff_body}"
+    );
 
     let _ = std::fs::remove_dir_all(&temp_root);
 }
