@@ -494,12 +494,9 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
     {
         security.ssh_key_dir = Some(std::path::PathBuf::from(ssh_dir.trim()));
     }
-    if security.allow_non_loopback_pty
-        && security.is_non_loopback()
-        && security.workspace_roots.is_empty()
-    {
+    if security.is_non_loopback() && security.workspace_roots.is_empty() {
         tracing::warn!(
-            "OXIDITE_ALLOW_LOCAL_PTY is enabled on a non-loopback bind without OXIDITE_WORKSPACE_ROOTS confinement"
+            "Gateway bound to non-loopback address without OXIDITE_WORKSPACE_ROOTS confinement; set OXIDITE_WORKSPACE_ROOTS to restrict host filesystem and Git access"
         );
     }
 

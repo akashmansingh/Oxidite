@@ -143,4 +143,8 @@ impl Backend for LocalPtyBackend {
     fn shell_kind(&self) -> Option<&'static str> {
         self.shell_kind
     }
+
+    fn is_local(&self) -> bool {
+        true
+    }
 }

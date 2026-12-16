@@ -1140,16 +1140,9 @@ async fn fs_list_handler(
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    let cwd = match git_api::resolve_session_cwd(&state, &user_id, q.session.as_deref()).await? {
-        Some(dir) => dir,
-        None => {
-            let sec = state.security.clone();
-            tokio::task::spawn_blocking(move || sec.resolve_default_cwd())
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .ok_or(StatusCode::BAD_REQUEST)?
-        }
-    };
+    let cwd = git_api::resolve_session_cwd(&state, &user_id, q.session.as_deref())
+        .await?
+        .ok_or(StatusCode::FORBIDDEN)?;
 
     let target = match raw_opt {
         Some(raw) => {
@@ -1218,16 +1211,9 @@ async fn fs_read_handler(
     if security::has_ntfs_ads(raw) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let cwd = match git_api::resolve_session_cwd(&state, &user_id, q.session.as_deref()).await? {
-        Some(dir) => dir,
-        None => {
-            let sec = state.security.clone();
-            tokio::task::spawn_blocking(move || sec.resolve_default_cwd())
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .ok_or(StatusCode::BAD_REQUEST)?
-        }
-    };
+    let cwd = git_api::resolve_session_cwd(&state, &user_id, q.session.as_deref())
+        .await?
+        .ok_or(StatusCode::FORBIDDEN)?;
     let raw_owned = raw.to_string();
     let sec = state.security.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<FsReadResponse, StatusCode> {

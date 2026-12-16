@@ -199,9 +199,12 @@ impl SessionActor {
         self.stalled_since = None;
     }
 
-    /// Fast non-blocking CWD sync from parsed OSC 7 / 9;9 sequences (safe on hot output path).
+    /// Fast non-blocking CWD sync from parsed OSC 7 / 9;9 sequences (only for local backends).
     fn sync_osc_cwd(&mut self) {
-        if self.terminal.cwd.is_some() && self.terminal.cwd != self.last_osc_cwd {
+        if self.backend.is_local()
+            && self.terminal.cwd.is_some()
+            && self.terminal.cwd != self.last_osc_cwd
+        {
             self.last_osc_cwd = self.terminal.cwd.clone();
             self.active_cwd = self.terminal.cwd.clone();
         }
@@ -1102,5 +1105,35 @@ mod tests {
 
         let _ = tx.send(ActorCmd::Kill).await;
         let _ = actor_handle.await;
+    }
+
+    #[tokio::test]
+    async fn non_local_backend_ignores_osc7_cwd_sequences() {
+        let (tx, rx) = mpsc::channel(32);
+        let (backend, out_tx, _in_rx) = DummyBackend::new();
+        assert!(!backend.is_local());
+        let (actor, _) = SessionActor::new(
+            SessionId::new_v4(),
+            TermSize { rows: 24, cols: 80 },
+            Box::new(backend),
+            rx,
+        );
+        let actor_handle = tokio::spawn(actor.run());
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("oxidite-actor-osc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let url_path = tmp_dir.to_string_lossy().replace('\\', "/");
+        let osc7 = format!("\x1b]7;file://localhost/{url_path}\x07").into_bytes();
+        out_tx.send(BackendEvent::Output(osc7)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (cwd_tx, cwd_rx) = oneshot::channel();
+        tx.send(ActorCmd::GetCwd { resp: cwd_tx }).await.unwrap();
+        assert_eq!(cwd_rx.await.unwrap(), None);
+
+        let _ = tx.send(ActorCmd::Kill).await;
+        let _ = actor_handle.await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
