@@ -1702,8 +1702,9 @@ async fn upload_session_attachment_handler(
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     Path(session_id_str): Path<String>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Result<Json<AttachmentUploadResponse>, api_error::ApiError> {
+    const ATTACHMENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
     let rl_key =
         security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "session_attachment");
     if !state
@@ -1723,16 +1724,44 @@ async fn upload_session_attachment_handler(
     if state.manager.get(sid).is_none() {
         return Err(api_error::ApiError::not_found("Session not found"));
     }
-    if body.is_empty() {
-        return Err(api_error::ApiError::bad_request(
-            "Attachment body cannot be empty",
-        ));
-    }
-    if body.len() > MAX_ATTACHMENT_BYTES {
+    if let Some(len) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        && len > MAX_ATTACHMENT_BYTES
+    {
         return Err(api_error::ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             api_error::ApiErrorCode::PayloadTooLarge,
             "Attachment exceeds 25 MiB limit",
+        ));
+    }
+    let body = tokio::time::timeout(
+        ATTACHMENT_READ_TIMEOUT,
+        axum::body::to_bytes(body, MAX_ATTACHMENT_BYTES),
+    )
+    .await
+    .map_err(|_| {
+        api_error::ApiError::new(
+            StatusCode::REQUEST_TIMEOUT,
+            api_error::ApiErrorCode::BadRequest,
+            "Attachment upload timed out",
+        )
+    })?
+    .map_err(|err| {
+        if err.to_string().to_ascii_lowercase().contains("length limit") {
+            api_error::ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                api_error::ApiErrorCode::PayloadTooLarge,
+                "Attachment exceeds 25 MiB limit",
+            )
+        } else {
+            api_error::ApiError::bad_request("Failed to read attachment body")
+        }
+    })?;
+    if body.is_empty() {
+        return Err(api_error::ApiError::bad_request(
+            "Attachment body cannot be empty",
         ));
     }
 

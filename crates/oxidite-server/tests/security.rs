@@ -1117,6 +1117,27 @@ async fn test_session_attachment_upload_sanitizes_filename_and_enforces_auth() {
         "expected 401 on unauthenticated upload: {raw_unauth}"
     );
 
+    // 1b. Unauthenticated partial 25 MiB slow-body upload must return 401 immediately without buffering
+    let mut s_slow = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let declared_25m = 25 * 1024 * 1024;
+    let req_slow = format!(
+        "POST /api/v1/sessions/{sid}/attachments HTTP/1.1\r\nHost: {addr}\r\nX-Filename: slow.bin\r\nContent-Length: {declared_25m}\r\nConnection: close\r\n\r\npartial"
+    );
+    s_slow.write_all(req_slow.as_bytes()).await.unwrap();
+    let mut buf_slow = [0u8; 512];
+    let n_slow = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        s_slow.read(&mut buf_slow),
+    )
+    .await
+    .expect("server must reject unauthenticated upload without waiting for full 25 MiB body")
+    .unwrap();
+    let resp_slow = String::from_utf8_lossy(&buf_slow[..n_slow]);
+    assert!(
+        resp_slow.starts_with("HTTP/1.1 401"),
+        "expected immediate 401 on partial unauthenticated upload: {resp_slow}"
+    );
+
     // 2. Authenticated upload with traversal + NTFS ADS filename is sanitized and written safely
     let payload = b"oxidite-attachment-bytes";
     let mut s_ok = tokio::net::TcpStream::connect(addr).await.unwrap();
