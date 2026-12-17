@@ -3757,18 +3757,20 @@ async function initAuth(): Promise<void> {
     return;
   }
 
+  // Handle share_ links before the local vault-unlock branch so enrolled browsers don't discard hashTok.
+  if (hashTok && hashTok.startsWith("share_")) {
+    applyAuthenticatedToken(hashTok);
+    return;
+  }
+
   // If this device already has a local encrypted PIN vault, always prefer fast PIN unlock
   if (DeviceVault.isAvailable() && window.isSecureContext && (await DeviceVault.hasEnrolledDevice())) {
     await promptUnlock();
     return;
   }
 
-  // Share link or legacy #tok= launch (held strictly in memory, never written to sessionStorage)
+  // Legacy #tok= launch (held strictly in memory, never written to sessionStorage)
   if (hashTok) {
-    if (hashTok.startsWith("share_")) {
-      applyAuthenticatedToken(hashTok);
-      return;
-    }
     try {
       const verifyRes = await fetch("/api/sessions", {
         headers: { Authorization: `Bearer ${hashTok}` },
