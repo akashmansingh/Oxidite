@@ -232,13 +232,46 @@ fn parse_line_at_cursor(line: &str, cursor_chars: usize) -> ParsedLine {
     }
 }
 
+fn is_safe_unquoted_path_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '_' | '.' | '/' | '\\' | '~' | '+' | '@' | '%' | '=' | ':' | ',' | '-'
+        )
+}
+
 fn format_path_value(raw_path: &str, quote_char: Option<char>) -> String {
-    if let Some(q) = quote_char {
-        format!("{q}{raw_path}{q}")
-    } else if raw_path.contains(' ') {
-        format!("'{raw_path}'")
-    } else {
-        raw_path.to_string()
+    let clean: String = raw_path.chars().filter(|c| !c.is_control()).collect();
+    match quote_char {
+        Some('"') => {
+            let mut escaped = String::with_capacity(clean.len() + 4);
+            escaped.push('"');
+            for c in clean.chars() {
+                if matches!(c, '"' | '$' | '`') {
+                    escaped.push('\\');
+                }
+                escaped.push(c);
+            }
+            escaped.push('"');
+            escaped
+        }
+        Some('\'') => {
+            let inner = if cfg!(windows) {
+                clean.replace('\'', "''")
+            } else {
+                clean.replace('\'', "'\\''")
+            };
+            format!("'{inner}'")
+        }
+        _ if clean.chars().all(is_safe_unquoted_path_char) => clean,
+        _ => {
+            let inner = if cfg!(windows) {
+                clean.replace('\'', "''")
+            } else {
+                clean.replace('\'', "'\\''")
+            };
+            format!("'{inner}'")
+        }
     }
 }
 
@@ -735,6 +768,20 @@ mod tests {
             format_path_value("Program Files\\", Some('"')),
             "\"Program Files\\\""
         );
+        assert_eq!(
+            format_path_value("a;touch PWNED;b", None),
+            "'a;touch PWNED;b'"
+        );
+        assert_eq!(format_path_value("x`id`y", None), "'x`id`y'");
+        assert_eq!(
+            format_path_value("a$(id>PWNED2)c", None),
+            "'a$(id>PWNED2)c'"
+        );
+        assert!(
+            format_path_value("it's", Some('\'')).contains("''")
+                || format_path_value("it's", Some('\'')).contains("'\\''")
+        );
+        assert_eq!(format_path_value("bad\nname", None), "badname");
     }
 
     #[test]
