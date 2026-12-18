@@ -181,11 +181,19 @@ pub fn load_dotenv_file(path: &Path) -> usize {
     loaded
 }
 
-/// Loads `.env` from the current working directory and `~/.oxidite/.env` if present.
+/// Loads `~/.oxidite/.env` by default (never silently loading an untrusted `./.env` from the
+/// current working directory unless `OXIDITE_LOAD_LOCAL_DOTENV=1` is explicitly set).
 pub fn load_dotenv_from_default_locations() {
-    let _ = load_dotenv_file(Path::new(".env"));
     let home_env = default_oxidite_dir().join(".env");
     let _ = load_dotenv_file(&home_env);
+    if matches!(
+        std::env::var("OXIDITE_LOAD_LOCAL_DOTENV")
+            .as_deref()
+            .map(str::trim),
+        Ok("1" | "true" | "TRUE")
+    ) {
+        let _ = load_dotenv_file(Path::new(".env"));
+    }
 }
 
 /// Resolves the active persisted gateway token path (`OXIDITE_TOKEN_FILE` or `~/.oxidite/gateway.token`).
@@ -260,10 +268,16 @@ pub fn load_or_create_persisted_token(path: &Path) -> Result<(String, bool)> {
 }
 
 fn write_token_atomically(path: &Path, token: &str) -> Result<()> {
+    use std::io::Write as _;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let tmp_name = format!(
         ".{}.{}.tmp",
@@ -273,7 +287,16 @@ fn write_token_atomically(path: &Path, token: &str) -> Result<()> {
         uuid::Uuid::new_v4()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    std::fs::write(&tmp_path, format!("{token}\n"))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    file.write_all(format!("{token}\n").as_bytes())?;
+    drop(file);
     restrict_token_file_permissions(&tmp_path);
     // Ensure any pre-existing target file has owner Full Control so atomic replace never fails.
     if path.exists() {

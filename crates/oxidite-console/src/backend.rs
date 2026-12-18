@@ -280,6 +280,11 @@ fn load_or_create_gateway_token() -> Result<String, String> {
         && !parent.as_os_str().is_empty()
     {
         let _ = std::fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let token = generate_csprng_gateway_token()?;
     let mut nonce = [0u8; 8];
@@ -291,8 +296,21 @@ fn load_or_create_gateway_token() -> Result<String, String> {
     }
     let tmp_name = format!(".gateway.{}.{}.tmp", std::process::id(), nonce_hex);
     let tmp_path = path.with_file_name(tmp_name);
-    std::fs::write(&tmp_path, format!("{token}\n"))
-        .map_err(|e| format!("failed to write token file: {e}"))?;
+    {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to write token file: {e}"))?;
+        f.write_all(format!("{token}\n").as_bytes())
+            .map_err(|e| format!("failed to write token file: {e}"))?;
+    }
     restrict_console_token_permissions(&tmp_path);
     if path.exists() {
         restrict_console_token_permissions(&path);
