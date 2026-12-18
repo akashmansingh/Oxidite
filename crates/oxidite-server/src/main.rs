@@ -15,6 +15,49 @@ fn read_cli_master_token() -> Result<String> {
     Ok(tok)
 }
 
+fn send_pair_http_request(
+    mut stream: TcpStream,
+    addr: std::net::SocketAddr,
+    host_header: &str,
+    token: &str,
+    tls_cert_path: Option<&str>,
+) -> Result<String> {
+    let body = r#"{"ttl_secs":600}"#;
+    let req = format!(
+        "POST /api/v1/devices/grant HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut raw = String::new();
+    if let Some(cert_path) = tls_cert_path {
+        use rustls_pki_types::pem::PemObject;
+        use rustls_pki_types::{CertificateDer, ServerName};
+        use tokio_rustls::rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+
+        let mut roots = RootCertStore::empty();
+        let certs = CertificateDer::pem_file_iter(cert_path)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        anyhow::ensure!(!certs.is_empty(), "No certificates found in {cert_path}");
+        for cert in certs {
+            roots.add(cert)?;
+        }
+        let cfg = std::sync::Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let server_name = ServerName::from(addr.ip());
+        let conn = ClientConnection::new(cfg, server_name)?;
+        let mut tls_stream = StreamOwned::new(conn, stream);
+        tls_stream.write_all(req.as_bytes())?;
+        tls_stream.flush()?;
+        tls_stream.read_to_string(&mut raw)?;
+    } else {
+        stream.write_all(req.as_bytes())?;
+        stream.read_to_string(&mut raw)?;
+    }
+    Ok(raw)
+}
+
 fn run_pair_subcommand() -> Result<()> {
     let token = read_cli_master_token()?;
     let host = std::env::var("OXIDITE_HOST")
@@ -22,34 +65,41 @@ fn run_pair_subcommand() -> Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "127.0.0.1".into());
-    let connect_host = if host == "localhost" || host == "0.0.0.0" {
+    let trimmed_host = host.trim_matches(['[', ']']);
+    let connect_host = if trimmed_host.eq_ignore_ascii_case("localhost") || trimmed_host == "0.0.0.0"
+    {
         "127.0.0.1"
+    } else if trimmed_host == "::" {
+        "::1"
     } else {
-        host.as_str()
+        trimmed_host
     };
     let port: u16 = std::env::var("OXIDITE_PORT")
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(3030);
 
-    let addr: std::net::SocketAddr = format!("{connect_host}:{port}").parse()?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| {
+    let tls_cert = std::env::var("OXIDITE_TLS_CERT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let socket_host = if connect_host.contains(':') {
+        format!("[{connect_host}]")
+    } else {
+        connect_host.to_string()
+    };
+    let host_port = format!("{socket_host}:{port}");
+    let scheme = if tls_cert.is_some() { "https" } else { "http" };
+    let addr: std::net::SocketAddr = host_port.parse()?;
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| {
         anyhow::anyhow!(
-            "Could not connect to running oxidited at http://{addr} ({e}). Start `oxidited` or Oxidite Console first."
+            "Could not connect to running oxidited at {scheme}://{addr} ({e}). Start `oxidited` or Oxidite Console first."
         )
     })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
-    let body = r#"{"ttl_secs":600}"#;
-    let req = format!(
-        "POST /api/v1/devices/grant HTTP/1.1\r\nHost: {connect_host}:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(req.as_bytes())?;
-
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw)?;
+    let raw = send_pair_http_request(stream, addr, &host_port, &token, tls_cert.as_deref())?;
     let (head, resp_body) = raw
         .split_once("\r\n\r\n")
         .ok_or_else(|| anyhow::anyhow!("Malformed HTTP response from oxidited"))?;
@@ -79,7 +129,7 @@ fn run_pair_subcommand() -> Result<()> {
     } else if let Some(share) = parsed.get("share_url").and_then(|v| v.as_str()) {
         share.to_string()
     } else {
-        format!("http://{connect_host}:{port}/#pair={grant}")
+        format!("{scheme}://{host_port}/#pair={grant}")
     };
 
     println!();
