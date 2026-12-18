@@ -159,6 +159,11 @@ pub enum ClientMsg {
         backend: BackendSpec,
         size: TermSize,
     },
+    CreateWithId {
+        request_id: String,
+        backend: BackendSpec,
+        size: TermSize,
+    },
     Attach {
         session: SessionId,
         last_offset: Option<Offset>,
@@ -286,6 +291,18 @@ mod tests {
         let bytes = pack_client_msg(&input_msg).unwrap();
         let decoded = unpack_client_msg(&bytes).unwrap();
         assert_eq!(input_msg, decoded);
+
+        let create_msg = ClientMsg::CreateWithId {
+            request_id: "req-abc-123".into(),
+            backend: BackendSpec::LocalPty {
+                shell: None,
+                cwd: None,
+            },
+            size: TermSize { rows: 24, cols: 80 },
+        };
+        let bytes = pack_client_msg(&create_msg).unwrap();
+        let decoded = unpack_client_msg(&bytes).unwrap();
+        assert_eq!(create_msg, decoded);
     }
 
     #[test]

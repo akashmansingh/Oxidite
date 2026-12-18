@@ -29,6 +29,7 @@ export class Connection {
   private authPaused = false;
   private tokenDirty = false;
   private creating = false;
+  private createRequestId: string | null = null;
   private lastPong = 0;
   private pendingPingAt: number | null = null;
   private pingT?: number;
@@ -52,7 +53,11 @@ export class Connection {
   }
 
   open(t: { id: string } | { spec: BackendSpec }): void {
-    if ("id" in t) this.id = t.id; else this.spec = t.spec;
+    if ("id" in t) { this.id = t.id; this.createRequestId = null; }
+    else {
+      this.spec = t.spec;
+      this.createRequestId = globalThis.crypto?.randomUUID?.() ?? `cr-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    }
     this.connect();
   }
   input(b: Uint8Array): void { this.tx(pack("Input", b)); }
@@ -180,10 +185,11 @@ export class Connection {
         if (this.id) this.attach();
         else if (!this.creating) {
           this.creating = true;
-          this.tx(pack("Create", { backend: this.spec, size: this.size() }));
+          const reqId = this.createRequestId ?? (this.createRequestId = globalThis.crypto?.randomUUID?.() ?? `cr-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+          this.tx(pack("CreateWithId", { request_id: reqId, backend: this.spec, size: this.size() }));
         }
         break;
-      case "Created": this.creating = false; this.id = idStr(m.session); this.h.created(this.id); this.attach(); break;
+      case "Created": this.creating = false; this.createRequestId = null; this.id = idStr(m.session); this.h.created(this.id); this.attach(); break;
       case "Attached": if ((m.start as Record<string, unknown>)["Snapshot"]) this.h.reset();
         this.h.attached?.(typeof m.client_id === "string" ? m.client_id : null);
         this.h.state("Running"); break;
