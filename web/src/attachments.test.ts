@@ -32,4 +32,10 @@ describe("attachments path formatting", () => {
       }),
     ).toBe("'/tmp/oxidite-attachments/123/screen shot.png'");
   });
+
+  test("doubles typographic single quotes for PowerShell paths", () => {
+    expect(quoteShellPath("C:\\tmp\\a\u2019; calc; \u2019b.png", true)).toBe(
+      "'C:\\tmp\\a\u2019\u2019; calc; \u2019\u2019b.png'",
+    );
+  });
 });

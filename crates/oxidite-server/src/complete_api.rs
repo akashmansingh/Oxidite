@@ -240,6 +240,21 @@ fn is_safe_unquoted_path_char(c: char) -> bool {
         )
 }
 
+fn escape_single_quoted_path(clean: &str) -> String {
+    if cfg!(windows) {
+        let mut out = String::with_capacity(clean.len() + 4);
+        for c in clean.chars() {
+            out.push(c);
+            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                out.push(c);
+            }
+        }
+        format!("'{out}'")
+    } else {
+        format!("'{}'", clean.replace('\'', "'\\''"))
+    }
+}
+
 fn format_path_value(raw_path: &str, quote_char: Option<char>) -> String {
     let clean: String = raw_path.chars().filter(|c| !c.is_control()).collect();
     match quote_char {
@@ -255,23 +270,9 @@ fn format_path_value(raw_path: &str, quote_char: Option<char>) -> String {
             escaped.push('"');
             escaped
         }
-        Some('\'') => {
-            let inner = if cfg!(windows) {
-                clean.replace('\'', "''")
-            } else {
-                clean.replace('\'', "'\\''")
-            };
-            format!("'{inner}'")
-        }
+        Some('\'') => escape_single_quoted_path(&clean),
         _ if clean.chars().all(is_safe_unquoted_path_char) => clean,
-        _ => {
-            let inner = if cfg!(windows) {
-                clean.replace('\'', "''")
-            } else {
-                clean.replace('\'', "'\\''")
-            };
-            format!("'{inner}'")
-        }
+        _ => escape_single_quoted_path(&clean),
     }
 }
 

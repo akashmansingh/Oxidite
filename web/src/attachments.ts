@@ -52,7 +52,8 @@ export function quoteShellPath(path: string, isPowerShell: boolean): string {
     return clean;
   }
   if (isPowerShell) {
-    return `'${clean.replace(/'/g, "''")}'`;
+    // PowerShell treats ASCII `'` and typographic single quotes (U+2018..U+201B) identically as delimiters.
+    return `'${clean.replace(/['\u2018\u2019\u201A\u201B]/g, (q) => q + q)}'`;
   }
   return `'${clean.replace(/'/g, "'\\''")}'`;
 }
