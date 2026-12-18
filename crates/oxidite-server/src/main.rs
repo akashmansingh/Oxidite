@@ -66,14 +66,14 @@ fn run_pair_subcommand() -> Result<()> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "127.0.0.1".into());
     let trimmed_host = host.trim_matches(['[', ']']);
-    let connect_host = if trimmed_host.eq_ignore_ascii_case("localhost") || trimmed_host == "0.0.0.0"
-    {
-        "127.0.0.1"
-    } else if trimmed_host == "::" {
-        "::1"
-    } else {
-        trimmed_host
-    };
+    let connect_host =
+        if trimmed_host.eq_ignore_ascii_case("localhost") || trimmed_host == "0.0.0.0" {
+            "127.0.0.1"
+        } else if trimmed_host == "::" {
+            "::1"
+        } else {
+            trimmed_host
+        };
     let port: u16 = std::env::var("OXIDITE_PORT")
         .ok()
         .and_then(|s| s.trim().parse().ok())

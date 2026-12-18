@@ -277,7 +277,11 @@ fn http_request(
     token: Option<&str>,
     json_body: Option<&str>,
 ) -> Result<(u16, Vec<u8>), ApiClientError> {
-    if gateway_url.trim().to_ascii_lowercase().starts_with("https://") {
+    if gateway_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+    {
         return Err(ApiClientError {
             code: "TLS_UNSUPPORTED".into(),
             message: "oxidite-console expects a local loopback http:// gateway URL".into(),
