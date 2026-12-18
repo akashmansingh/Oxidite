@@ -35,12 +35,15 @@ jobs:
       - name: Compute version & pre-release flags
         id: ver
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            raw="${{ inputs.version }}"
+            raw="$INPUT_VERSION"
             ver="${raw#v}"
             tag="v${ver}"
-            if [ "${{ inputs.prerelease }}" = "true" ] || [[ "$ver" == *-* ]]; then
+            if [ "$INPUT_PRERELEASE" = "true" ] || [[ "$ver" == *-* ]]; then
               pre="true"
             else
               pre="false"

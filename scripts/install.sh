@@ -137,25 +137,24 @@ verify_sha256() {
     local asset_name="$2"
     local checksums_url="$3"
     local tmp_dir="$4"
-    [ -n "$checksums_url" ] || return 0
+    [ -n "$checksums_url" ] || die "Release archive does not provide SHA256SUMS.txt; refusing unverified install of ${asset_name}."
     local sums_path="${tmp_dir}/SHA256SUMS.txt"
-    if curl -fsSL "$checksums_url" -o "$sums_path" 2>/dev/null; then
-        local expected
-        expected="$(grep -F "$asset_name" "$sums_path" | awk '{print $1}' | head -n1 || true)"
-        [ -n "$expected" ] || return 0
-        local actual=""
-        if command -v sha256sum >/dev/null 2>&1; then
-            actual="$(sha256sum "$file_path" | awk '{print $1}')"
-        elif command -v shasum >/dev/null 2>&1; then
-            actual="$(shasum -a 256 "$file_path" | awk '{print $1}')"
-        fi
-        if [ -n "$actual" ]; then
-            if [ "$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')" ]; then
-                die "SHA-256 verification failed for ${asset_name} (expected ${expected}, got ${actual})."
-            fi
-            log "Verified SHA-256 checksum for ${asset_name}."
-        fi
+    curl -fsSL "$checksums_url" -o "$sums_path" 2>/dev/null || die "Failed to download SHA256SUMS.txt from release."
+    local expected
+    expected="$(grep -F "$asset_name" "$sums_path" | awk '{print $1}' | head -n1 || true)"
+    [ -n "$expected" ] || die "No SHA-256 entry found for ${asset_name} in SHA256SUMS.txt."
+    local actual=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$file_path" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "$file_path" | awk '{print $1}')"
+    else
+        die "Neither sha256sum nor shasum is installed; cannot verify checksum for ${asset_name}."
     fi
+    if [ "$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')" ]; then
+        die "SHA-256 verification failed for ${asset_name} (expected ${expected}, got ${actual})."
+    fi
+    log "Verified SHA-256 checksum for ${asset_name}."
 }
 
 if [ "$UNINSTALL" -eq 1 ]; then
