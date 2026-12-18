@@ -603,7 +603,7 @@ async fn handle_ws(
                         active_user_sessions += 1;
                     }
                 }
-                if !is_admin && active_user_sessions >= state.security.max_sessions_per_user {
+                if !is_cluster && active_user_sessions >= state.security.max_sessions_per_user {
                     let _ = server_tx
                         .send(ServerMsg::Error {
                             code: ErrorCode::BackendError,
