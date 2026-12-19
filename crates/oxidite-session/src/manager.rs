@@ -15,6 +15,8 @@ use tokio::sync::mpsc;
 const MAX_RETAINED_EXITED_SESSIONS: usize = 256;
 const EXITED_SESSION_TTL: Duration = Duration::from_secs(300);
 
+type CreateRequestCache = Arc<RwLock<HashMap<(String, String), (SessionId, Instant)>>>;
+
 #[derive(Clone)]
 pub struct SessionHandle {
     pub id: SessionId,
@@ -28,6 +30,7 @@ pub struct SessionManager {
     /// User-chosen display names; entries live exactly as long as their session.
     labels: Arc<RwLock<HashMap<SessionId, String>>>,
     exited: Arc<RwLock<HashMap<SessionId, (SessionState, Instant)>>>,
+    create_requests: CreateRequestCache,
     idle_timeout: Duration,
     on_session_exit: Option<Arc<dyn Fn(SessionId) + Send + Sync>>,
 }
@@ -45,6 +48,7 @@ impl SessionManager {
             cwds: Arc::new(RwLock::new(HashMap::new())),
             labels: Arc::new(RwLock::new(HashMap::new())),
             exited: Arc::new(RwLock::new(HashMap::new())),
+            create_requests: Arc::new(RwLock::new(HashMap::new())),
             idle_timeout: super::actor::DEFAULT_IDLE_TIMEOUT,
             on_session_exit: None,
         }
@@ -206,6 +210,38 @@ impl SessionManager {
 
     pub fn list(&self) -> Vec<SessionId> {
         self.sessions.read().keys().copied().collect()
+    }
+
+    pub fn lookup_create_request(&self, user_id: &str, request_id: &str) -> Option<SessionId> {
+        let now = Instant::now();
+        let mut map = self.create_requests.write();
+        map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= EXITED_SESSION_TTL);
+        let key = (user_id.to_string(), request_id.to_string());
+        let sid = map.get(&key).map(|(sid, _)| *sid)?;
+        if self.get(sid).is_some() {
+            Some(sid)
+        } else {
+            map.remove(&key);
+            None
+        }
+    }
+
+    pub fn record_create_request(&self, user_id: String, request_id: String, sid: SessionId) {
+        if request_id.is_empty() || request_id.len() > 128 {
+            return;
+        }
+        let now = Instant::now();
+        let mut map = self.create_requests.write();
+        map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= EXITED_SESSION_TTL);
+        if map.len() >= MAX_RETAINED_EXITED_SESSIONS
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+        map.insert((user_id, request_id), (sid, now));
     }
 
     pub fn remove(&self, id: SessionId) {

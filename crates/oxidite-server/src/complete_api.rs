@@ -232,13 +232,67 @@ fn parse_line_at_cursor(line: &str, cursor_chars: usize) -> ParsedLine {
     }
 }
 
-fn format_path_value(raw_path: &str, quote_char: Option<char>) -> String {
-    if let Some(q) = quote_char {
-        format!("{q}{raw_path}{q}")
-    } else if raw_path.contains(' ') {
-        format!("'{raw_path}'")
+/// Characters that never need quoting. A backslash is a path separator on Windows, but on POSIX
+/// shells it is an escape character, so a filename containing one must be quoted there.
+fn is_safe_unquoted_path_char(c: char, windows: bool) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '_' | '.' | '/' | '~' | '+' | '@' | '%' | '=' | ':' | ',' | '-'
+        )
+        || (windows && c == '\\')
+}
+
+fn escape_single_quoted_path(clean: &str, windows: bool) -> String {
+    if windows {
+        let mut out = String::with_capacity(clean.len() + 4);
+        for c in clean.chars() {
+            out.push(c);
+            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                out.push(c);
+            }
+        }
+        format!("'{out}'")
     } else {
-        raw_path.to_string()
+        format!("'{}'", clean.replace('\'', "'\\''"))
+    }
+}
+
+fn format_path_value(raw_path: &str, quote_char: Option<char>) -> String {
+    format_path_value_for(raw_path, quote_char, cfg!(windows))
+}
+
+fn format_path_value_for(raw_path: &str, quote_char: Option<char>, windows: bool) -> String {
+    let clean: String = raw_path.chars().filter(|c| !c.is_control()).collect();
+    match quote_char {
+        Some('"') => {
+            // Inside POSIX double quotes `\` and `!` (history expansion) cannot be neutralised
+            // reliably: `\\` followed by `$(..)` re-enables the substitution. Re-emit such names
+            // single-quoted instead, which has no special characters except the quote itself.
+            if !windows && clean.chars().any(|c| matches!(c, '\\' | '!')) {
+                return escape_single_quoted_path(&clean, windows);
+            }
+            // PowerShell escapes with a backtick; POSIX shells with a backslash.
+            let esc = if windows { '`' } else { '\\' };
+            let mut escaped = String::with_capacity(clean.len() + 4);
+            escaped.push('"');
+            for c in clean.chars() {
+                if matches!(c, '"' | '$' | '`') {
+                    escaped.push(esc);
+                }
+                escaped.push(c);
+            }
+            escaped.push('"');
+            escaped
+        }
+        Some('\'') => escape_single_quoted_path(&clean, windows),
+        _ if clean
+            .chars()
+            .all(|c| is_safe_unquoted_path_char(c, windows)) =>
+        {
+            clean
+        }
+        _ => escape_single_quoted_path(&clean, windows),
     }
 }
 
@@ -726,15 +780,63 @@ mod tests {
 
     #[test]
     fn format_path_quotes_spaces_and_preserves_clean_paths() {
-        assert_eq!(format_path_value("crates\\", None), "crates\\");
+        // Windows: backslash is a separator and PowerShell escapes with a backtick.
+        assert_eq!(format_path_value_for("crates\\", None, true), "crates\\");
         assert_eq!(
-            format_path_value("Program Files\\", None),
+            format_path_value_for("Program Files\\", None, true),
             "'Program Files\\'"
         );
         assert_eq!(
-            format_path_value("Program Files\\", Some('"')),
+            format_path_value_for("Program Files\\", Some('"'), true),
             "\"Program Files\\\""
         );
+        assert_eq!(
+            format_path_value_for("a$(id)b", Some('"'), true),
+            "\"a`$(id)b\""
+        );
+        assert_eq!(
+            format_path_value_for("it\u{2019}s", None, true),
+            "'it\u{2019}\u{2019}s'"
+        );
+
+        // POSIX
+        assert_eq!(format_path_value_for("crates/", None, false), "crates/");
+        assert_eq!(
+            format_path_value_for("a;touch PWNED;b", None, false),
+            "'a;touch PWNED;b'"
+        );
+        assert_eq!(format_path_value_for("x`id`y", None, false), "'x`id`y'");
+        assert_eq!(
+            format_path_value_for("a$(id>PWNED2)c", None, false),
+            "'a$(id>PWNED2)c'"
+        );
+        assert_eq!(
+            format_path_value_for("a$(id)b", Some('"'), false),
+            "\"a\\$(id)b\""
+        );
+        assert_eq!(
+            format_path_value_for("it's", Some('\''), false),
+            "'it'\\''s'"
+        );
+        assert_eq!(format_path_value("bad\nname", None), "badname");
+    }
+
+    #[test]
+    fn format_path_posix_backslash_and_bang_cannot_reenable_expansion() {
+        // `"a\\$(cmd)"` would leave `$(cmd)` live in bash; a backslash in the name must force
+        // single quoting in every quoting context.
+        for q in [None, Some('"'), Some('\'')] {
+            assert_eq!(
+                format_path_value_for("a\\$(touch PWNED3)", q, false),
+                "'a\\$(touch PWNED3)'"
+            );
+            assert_eq!(
+                format_path_value_for("b\\`touch PWNED4`", q, false),
+                "'b\\`touch PWNED4`'"
+            );
+        }
+        assert_eq!(format_path_value_for("d\\e", None, false), "'d\\e'");
+        assert_eq!(format_path_value_for("c!x", Some('"'), false), "'c!x'");
     }
 
     #[test]

@@ -566,13 +566,25 @@ fn read_capped_string(path: &Path, limit: usize) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(max_bytes.min(256));
+    file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Reads HEAD from `.git/HEAD` or resolves a worktree/submodule `.git` file (`gitdir: ...`).
 fn read_git_branch(root: &Path) -> Option<String> {
     let dot_git = root.join(".git");
-    let head_path = if dot_git.is_dir() {
+    let dot_git_meta = fs::symlink_metadata(&dot_git).ok()?;
+    let head_path = if dot_git_meta.is_dir() {
         dot_git.join("HEAD")
-    } else if dot_git.is_file() {
-        let pointer = fs::read_to_string(&dot_git).ok()?;
+    } else if dot_git_meta.is_file() {
+        let pointer = read_bounded_regular_file(&dot_git, 512)?;
         let rel = pointer.trim().strip_prefix("gitdir:")?.trim();
         let target = Path::new(rel);
         if target.is_absolute() {
@@ -584,7 +596,7 @@ fn read_git_branch(root: &Path) -> Option<String> {
         return None;
     };
 
-    let head = fs::read_to_string(head_path).ok()?;
+    let head = read_bounded_regular_file(&head_path, 256)?;
     let trimmed = head.trim();
     if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
         Some(branch.to_string())
@@ -1680,6 +1692,24 @@ require (
         for tool in ["maven", "bundler", "composer", "dotnet"] {
             assert!(pm.contains(tool), "missing package manager {tool} in {pm}");
         }
+
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn read_git_branch_rejects_non_regular_head_and_caps_read() {
+        let root = make_temp_project("head-bounds");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        // Oversized HEAD (>256 bytes) is safely bounded without OOM
+        let mut big = String::from("ref: refs/heads/main");
+        big.push_str(&" ".repeat(4096));
+        fs::write(root.join(".git").join("HEAD"), big).unwrap();
+        assert_eq!(read_git_branch(&root).as_deref(), Some("main"));
+
+        // Non-regular HEAD (e.g., directory) is rejected
+        fs::remove_file(root.join(".git").join("HEAD")).unwrap();
+        fs::create_dir_all(root.join(".git").join("HEAD")).unwrap();
+        assert_eq!(read_git_branch(&root), None);
 
         let _ = fs::remove_dir_all(root.parent().unwrap());
     }

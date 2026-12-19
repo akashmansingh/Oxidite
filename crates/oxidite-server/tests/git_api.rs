@@ -727,3 +727,77 @@ async fn test_git_worktree_requires_auth_and_respects_workspace_roots() {
 
     let _ = std::fs::remove_dir_all(&temp_root);
 }
+
+#[tokio::test]
+async fn test_git_non_ascii_filenames_stage_diff_and_stats() {
+    let temp_root = std::env::temp_dir().join(format!("oxidite-git-utf8-{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::remove_dir_all(&temp_root);
+    init_temp_repo(&temp_root);
+
+    let name = "caf\u{00e9}-r\u{00e9}sum\u{00e9}.txt";
+    let file_path = temp_root.join(name);
+    std::fs::write(&file_path, "line1\n").unwrap();
+    let add_out = std::process::Command::new("git")
+        .args(["add", "--", name])
+        .current_dir(&temp_root)
+        .output()
+        .unwrap();
+    assert!(add_out.status.success());
+    let commit_out = std::process::Command::new("git")
+        .args(["commit", "-m", "add utf8 file"])
+        .current_dir(&temp_root)
+        .output()
+        .unwrap();
+    assert!(commit_out.status.success());
+
+    // Modify the non-ASCII file so it shows in diff --numstat and status
+    std::fs::write(&file_path, "line1\nline2\nline3\n").unwrap();
+
+    let manager = SessionManager::new();
+    let sid = uuid::Uuid::new_v4();
+    manager.set_cwd(sid, temp_root.clone());
+    let (state, token) = test_state(manager);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, create_app(state)).await.unwrap();
+    });
+
+    // 1. /api/v1/git/changes must report exact non-ASCII path (not octal escapes) + numstat
+    let (status, changes_body) =
+        http_get(addr, &format!("/api/v1/git/changes?session={sid}"), &token).await;
+    assert_eq!(status, 200, "changes: {changes_body}");
+    let changes_json: serde_json::Value = serde_json::from_str(&changes_body).unwrap();
+    let files = changes_json["files"].as_array().expect("files array");
+    let entry = files
+        .iter()
+        .find(|f| f["path"].as_str() == Some(name))
+        .unwrap_or_else(|| panic!("expected exact UTF-8 path {name}, got: {changes_body}"));
+    assert_eq!(entry["add"].as_u64(), Some(2));
+    assert_eq!(entry["del"].as_u64(), Some(0));
+
+    // 2. /api/v1/git/stage must succeed for the exact non-ASCII path
+    let (status, stage_body) = http_post(
+        addr,
+        "/api/v1/git/stage",
+        &token,
+        serde_json::json!({ "session": sid.to_string(), "paths": [name], "staged": true }),
+    )
+    .await;
+    assert_eq!(status, 200, "stage failed: {stage_body}");
+
+    // 3. /api/v1/git/diff must return diff lines for the staged non-ASCII path
+    let (status, diff_body) = http_get(
+        addr,
+        &format!("/api/v1/git/diff?session={sid}&path=caf%C3%A9-r%C3%A9sum%C3%A9.txt&staged=true"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, 200, "diff failed: {diff_body}");
+    assert!(
+        diff_body.contains("+line2"),
+        "expected diff hunk: {diff_body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}

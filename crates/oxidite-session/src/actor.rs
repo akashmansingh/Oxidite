@@ -53,6 +53,7 @@ pub struct SessionActor {
     pub active_cwd: Option<std::path::PathBuf>,
     last_os_cwd: Option<std::path::PathBuf>,
     last_osc_cwd: Option<std::path::PathBuf>,
+    last_input_drop_notice: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +153,7 @@ impl SessionActor {
             active_cwd: None,
             last_os_cwd: None,
             last_osc_cwd: None,
+            last_input_drop_notice: None,
         };
         (actor, client_tx)
     }
@@ -199,9 +201,12 @@ impl SessionActor {
         self.stalled_since = None;
     }
 
-    /// Fast non-blocking CWD sync from parsed OSC 7 / 9;9 sequences (safe on hot output path).
+    /// Fast non-blocking CWD sync from parsed OSC 7 / 9;9 sequences (only for local backends).
     fn sync_osc_cwd(&mut self) {
-        if self.terminal.cwd.is_some() && self.terminal.cwd != self.last_osc_cwd {
+        if self.backend.is_local()
+            && self.terminal.cwd.is_some()
+            && self.terminal.cwd != self.last_osc_cwd
+        {
             self.last_osc_cwd = self.terminal.cwd.clone();
             self.active_cwd = self.terminal.cwd.clone();
         }
@@ -456,7 +461,26 @@ impl SessionActor {
                                 (Some(_), None) => false,
                             };
                             if allowed {
-                                let _ = self.backend.write(&bytes).await;
+                                let written = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    self.backend.write(&bytes),
+                                )
+                                .await;
+                                if !matches!(written, Ok(Ok(()))) {
+                                    // Never lose input silently: tell the attached clients, at
+                                    // most once per second so a long paste cannot flood them.
+                                    let now = Instant::now();
+                                    let due = self.last_input_drop_notice.is_none_or(|t| {
+                                        now.saturating_duration_since(t) >= Duration::from_secs(1)
+                                    });
+                                    if due {
+                                        self.last_input_drop_notice = Some(now);
+                                        let _ = self.client_tx.send(ServerMsg::Error {
+                                            code: oxidite_proto::ErrorCode::BufferExceeded,
+                                            message: "Input was discarded: the program is not reading input fast enough".into(),
+                                        });
+                                    }
+                                }
                             }
                         }
                         ActorCmd::Resize { size } => {
@@ -1102,5 +1126,99 @@ mod tests {
 
         let _ = tx.send(ActorCmd::Kill).await;
         let _ = actor_handle.await;
+    }
+
+    #[tokio::test]
+    async fn non_local_backend_ignores_osc7_cwd_sequences() {
+        let (tx, rx) = mpsc::channel(32);
+        let (backend, out_tx, _in_rx) = DummyBackend::new();
+        assert!(!backend.is_local());
+        let (actor, _) = SessionActor::new(
+            SessionId::new_v4(),
+            TermSize { rows: 24, cols: 80 },
+            Box::new(backend),
+            rx,
+        );
+        let actor_handle = tokio::spawn(actor.run());
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("oxidite-actor-osc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let url_path = tmp_dir.to_string_lossy().replace('\\', "/");
+        let osc7 = format!("\x1b]7;file://localhost/{url_path}\x07").into_bytes();
+        out_tx.send(BackendEvent::Output(osc7)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (cwd_tx, cwd_rx) = oneshot::channel();
+        tx.send(ActorCmd::GetCwd { resp: cwd_tx }).await.unwrap();
+        assert_eq!(cwd_rx.await.unwrap(), None);
+
+        let _ = tx.send(ActorCmd::Kill).await;
+        let _ = actor_handle.await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn stalled_backend_write_does_not_block_kill_resize_or_attach() {
+        struct SlowWriteBackend {
+            rx: Option<mpsc::Receiver<BackendEvent>>,
+        }
+        #[async_trait]
+        impl Backend for SlowWriteBackend {
+            async fn write(&mut self, _bytes: &[u8]) -> crate::Result<()> {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(())
+            }
+            async fn resize(&mut self, _size: TermSize) -> crate::Result<()> {
+                Ok(())
+            }
+            fn events(&mut self) -> mpsc::Receiver<BackendEvent> {
+                self.rx.take().expect("events once")
+            }
+            async fn kill(&mut self) -> crate::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_out_tx, out_rx) = mpsc::channel(8);
+        let (tx, rx) = mpsc::channel(32);
+        let (actor, _) = SessionActor::new(
+            SessionId::new_v4(),
+            TermSize { rows: 24, cols: 80 },
+            Box::new(SlowWriteBackend { rx: Some(out_rx) }),
+            rx,
+        );
+        let actor_handle = tokio::spawn(actor.run());
+
+        tx.send(ActorCmd::Input {
+            client_id: None,
+            bytes: vec![b'x'; 64 * 1024],
+        })
+        .await
+        .unwrap();
+
+        let (resp_tx, resp_rx) = oneshot::channel();
+        tx.send(ActorCmd::Attach {
+            mode: AttachMode::Viewer,
+            last_offset: None,
+            client_id: Some(7),
+            resp: resp_tx,
+        })
+        .await
+        .unwrap();
+        let attach_res = tokio::time::timeout(Duration::from_secs(2), resp_rx).await;
+        assert!(attach_res.is_ok(), "viewer Attach stalled on blocked write");
+
+        tx.send(ActorCmd::Resize {
+            size: TermSize {
+                rows: 40,
+                cols: 120,
+            },
+        })
+        .await
+        .unwrap();
+        tx.send(ActorCmd::Kill).await.unwrap();
+        let join_res = tokio::time::timeout(Duration::from_secs(2), actor_handle).await;
+        assert!(join_res.is_ok(), "Kill stalled on blocked write");
     }
 }

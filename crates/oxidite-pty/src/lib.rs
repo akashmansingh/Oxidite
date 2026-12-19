@@ -310,7 +310,7 @@ pub enum PtyError {
 /// Write side of the PTY master.
 pub struct PtyWriter {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Option<Box<dyn Write + Send>>,
     child: Box<dyn Child + Send + Sync>,
 }
 
@@ -321,10 +321,21 @@ impl std::fmt::Debug for PtyWriter {
 }
 
 impl PtyWriter {
+    /// Extracts the raw write handle so a dedicated writer thread can write without locking `master`/`child`.
+    pub fn take_write_half(&mut self) -> Option<Box<dyn Write + Send>> {
+        self.writer.take()
+    }
+
     /// Writes bytes to the shell.
     pub fn write(&mut self, bytes: &[u8]) -> Result<usize, PtyError> {
-        let n = self.writer.write(bytes)?;
-        self.writer.flush()?;
+        let writer = self.writer.as_mut().ok_or_else(|| {
+            PtyError::Write(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "PTY write half has been moved",
+            ))
+        })?;
+        let n = writer.write(bytes)?;
+        writer.flush()?;
         Ok(n)
     }
 
@@ -892,7 +903,7 @@ pub fn spawn_in_directory(
 
     let pty_writer = PtyWriter {
         master: pair.master,
-        writer,
+        writer: Some(writer),
         child,
     };
 

@@ -216,14 +216,15 @@ try {
         Write-Step "Downloading $AssetName ($releaseTag)..."
         Invoke-WebRequest -Uri $assetsByName[$AssetName] -OutFile $DestPath -UseBasicParsing
 
-        if ($expectedHashes.ContainsKey($AssetName)) {
-            $actual = (Get-FileHash -Path $DestPath -Algorithm SHA256).Hash.ToUpperInvariant()
-            $expected = $expectedHashes[$AssetName]
-            if ($actual -ne $expected) {
-                throw "SHA-256 mismatch for $AssetName (expected $expected, got $actual)."
-            }
-            Write-Step "Verified SHA-256 for $AssetName."
+        if (-not $expectedHashes.ContainsKey($AssetName)) {
+            throw "No SHA-256 checksum entry found for $AssetName in SHA256SUMS.txt."
         }
+        $actual = (Get-FileHash -Path $DestPath -Algorithm SHA256).Hash.ToUpperInvariant()
+        $expected = $expectedHashes[$AssetName]
+        if ($actual -ne $expected) {
+            throw "SHA-256 mismatch for $AssetName (expected $expected, got $actual)."
+        }
+        Write-Step "Verified SHA-256 for $AssetName."
     }
 
     if ($Msi) {

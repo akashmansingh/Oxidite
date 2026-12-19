@@ -50,6 +50,10 @@ pub trait Backend: Send {
     fn shell_kind(&self) -> Option<&'static str> {
         None
     }
+    /// Returns true when the backend spawns processes on the local gateway host (false for SSH/remote).
+    fn is_local(&self) -> bool {
+        false
+    }
 }
 
 pub mod actor;

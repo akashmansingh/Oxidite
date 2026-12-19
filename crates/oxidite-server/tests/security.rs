@@ -1117,6 +1117,27 @@ async fn test_session_attachment_upload_sanitizes_filename_and_enforces_auth() {
         "expected 401 on unauthenticated upload: {raw_unauth}"
     );
 
+    // 1b. Unauthenticated partial 25 MiB slow-body upload must return 401 immediately without buffering
+    let mut s_slow = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let declared_25m = 25 * 1024 * 1024;
+    let req_slow = format!(
+        "POST /api/v1/sessions/{sid}/attachments HTTP/1.1\r\nHost: {addr}\r\nX-Filename: slow.bin\r\nContent-Length: {declared_25m}\r\nConnection: close\r\n\r\npartial"
+    );
+    s_slow.write_all(req_slow.as_bytes()).await.unwrap();
+    let mut buf_slow = [0u8; 512];
+    let n_slow = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        s_slow.read(&mut buf_slow),
+    )
+    .await
+    .expect("server must reject unauthenticated upload without waiting for full 25 MiB body")
+    .unwrap();
+    let resp_slow = String::from_utf8_lossy(&buf_slow[..n_slow]);
+    assert!(
+        resp_slow.starts_with("HTTP/1.1 401"),
+        "expected immediate 401 on partial unauthenticated upload: {resp_slow}"
+    );
+
     // 2. Authenticated upload with traversal + NTFS ADS filename is sanitized and written safely
     let payload = b"oxidite-attachment-bytes";
     let mut s_ok = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1149,4 +1170,95 @@ async fn test_session_attachment_upload_sanitizes_filename_and_enforces_auth() {
     if let Some(handle) = manager.get(sid) {
         let _ = handle.tx.send(oxidite_session::actor::ActorCmd::Kill).await;
     }
+}
+
+#[tokio::test]
+async fn test_non_local_session_blocks_osc_cwd_and_fs_read_fallback() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp_dir = std::env::temp_dir().join(format!("oxidite-remote-osc-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let secret_file = tmp_dir.join("secret.txt");
+    std::fs::write(&secret_file, "host-secret-value").unwrap();
+
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            if let oxidite_session::actor::ActorCmd::GetCwd { resp } = cmd {
+                let _ = resp.send(None);
+            }
+        }
+    });
+
+    let manager = SessionManager::new();
+    let sid = uuid::Uuid::new_v4();
+    manager.insert_handle(
+        sid,
+        oxidite_session::manager::SessionHandle {
+            id: sid,
+            tx: cmd_tx.clone(),
+        },
+    );
+
+    let token = "remote-sec-test-token".to_string();
+    let state = AppState {
+        manager: manager.clone(),
+        token: token.clone(),
+        static_dir: "web/dist".into(),
+        known_hosts: oxidite_ssh::KnownHostsStore::new(),
+        security: SecurityConfig {
+            allow_non_loopback_pty: false,
+            ..SecurityConfig::default()
+        },
+        auth: UserStore::new(),
+        shares: oxidite_server::share::ShareStore::new(),
+        rate_limiter: RateLimiter::new(),
+        metrics: oxidite_server::metrics::MetricsCollector::new(),
+        node_id: "node-remote-sec".into(),
+        directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
+        devices: oxidite_server::devices::DeviceStore::default(),
+        device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            create_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    // fs/list on non-local session without cwd must return 403 (never fall back to default cwd)
+    let mut s_list = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req_list = format!(
+        "GET /api/v1/fs/list?session={sid} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    s_list.write_all(req_list.as_bytes()).await.unwrap();
+    let mut raw_list = String::new();
+    s_list.read_to_string(&mut raw_list).await.unwrap();
+    assert!(
+        raw_list.starts_with("HTTP/1.1 403"),
+        "expected 403 for fs/list on non-local session: {raw_list}"
+    );
+
+    // fs/read on non-local session must also return 403 even with absolute path
+    let secret_str = secret_file.to_string_lossy();
+    let mut s_read = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req_read = format!(
+        "GET /api/v1/fs/read?session={sid}&path={secret_str} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    s_read.write_all(req_read.as_bytes()).await.unwrap();
+    let mut raw_read = String::new();
+    s_read.read_to_string(&mut raw_read).await.unwrap();
+    assert!(
+        raw_read.starts_with("HTTP/1.1 403"),
+        "expected 403 for fs/read on non-local session: {raw_read}"
+    );
+    assert!(!raw_read.contains("host-secret-value"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

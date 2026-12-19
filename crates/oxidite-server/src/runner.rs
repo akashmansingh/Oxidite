@@ -181,11 +181,19 @@ pub fn load_dotenv_file(path: &Path) -> usize {
     loaded
 }
 
-/// Loads `.env` from the current working directory and `~/.oxidite/.env` if present.
+/// Loads `~/.oxidite/.env` by default (never silently loading an untrusted `./.env` from the
+/// current working directory unless `OXIDITE_LOAD_LOCAL_DOTENV=1` is explicitly set).
 pub fn load_dotenv_from_default_locations() {
-    let _ = load_dotenv_file(Path::new(".env"));
     let home_env = default_oxidite_dir().join(".env");
     let _ = load_dotenv_file(&home_env);
+    if matches!(
+        std::env::var("OXIDITE_LOAD_LOCAL_DOTENV")
+            .as_deref()
+            .map(str::trim),
+        Ok("1" | "true" | "TRUE")
+    ) {
+        let _ = load_dotenv_file(Path::new(".env"));
+    }
 }
 
 /// Resolves the active persisted gateway token path (`OXIDITE_TOKEN_FILE` or `~/.oxidite/gateway.token`).
@@ -248,22 +256,27 @@ pub fn load_or_create_persisted_token(path: &Path) -> Result<(String, bool)> {
         }
     }
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-
+    // `write_token_atomically` creates any missing parent directories with mode 0700.
     let generated = generate_csprng_token();
     write_token_atomically(path, &generated)?;
     Ok((generated, true))
 }
 
 fn write_token_atomically(path: &Path, token: &str) -> Result<()> {
+    use std::io::Write as _;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        // Only directories created here get 0700; an existing parent (for example a shared
+        // `/tmp` or `/etc/oxidite`) keeps its mode. The token file itself is created 0600.
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent)?;
     }
     let tmp_name = format!(
         ".{}.{}.tmp",
@@ -273,7 +286,16 @@ fn write_token_atomically(path: &Path, token: &str) -> Result<()> {
         uuid::Uuid::new_v4()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    std::fs::write(&tmp_path, format!("{token}\n"))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    file.write_all(format!("{token}\n").as_bytes())?;
+    drop(file);
     restrict_token_file_permissions(&tmp_path);
     // Ensure any pre-existing target file has owner Full Control so atomic replace never fails.
     if path.exists() {
@@ -494,12 +516,9 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
     {
         security.ssh_key_dir = Some(std::path::PathBuf::from(ssh_dir.trim()));
     }
-    if security.allow_non_loopback_pty
-        && security.is_non_loopback()
-        && security.workspace_roots.is_empty()
-    {
+    if security.is_non_loopback() && security.workspace_roots.is_empty() {
         tracing::warn!(
-            "OXIDITE_ALLOW_LOCAL_PTY is enabled on a non-loopback bind without OXIDITE_WORKSPACE_ROOTS confinement"
+            "Gateway bound to non-loopback address without OXIDITE_WORKSPACE_ROOTS confinement; set OXIDITE_WORKSPACE_ROOTS to restrict host filesystem and Git access"
         );
     }
 
@@ -834,6 +853,28 @@ mod tests {
         assert_eq!(third.len(), 68);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_creation_does_not_change_existing_parent_directory_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let shared = std::env::temp_dir().join(format!("oxidite_shared_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tok_path = shared.join("gateway.token");
+        load_or_create_persisted_token(&tok_path).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&shared), 0o755, "existing parent must keep its mode");
+        assert_eq!(mode(&tok_path), 0o600);
+
+        // A directory created for the token is private.
+        let nested = shared.join("new").join("gateway.token");
+        load_or_create_persisted_token(&nested).unwrap();
+        assert_eq!(mode(nested.parent().unwrap()), 0o700);
+
+        let _ = std::fs::remove_dir_all(&shared);
     }
 
     #[test]

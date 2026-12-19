@@ -126,9 +126,12 @@ describe("Connection", () => {
     });
 
     ws.triggerServerMsg({ Welcome: { server_version: "0.1.0" } });
-    expect(decode(ws.sent[1]!)).toEqual({
-      Create: { backend: { LocalPty: { shell: null, cwd: null } }, size: { rows: 24, cols: 80 } },
-    });
+    const createMsg = decode(ws.sent[1]!) as { CreateWithId?: { request_id: string; backend: unknown; size: unknown } };
+    expect(createMsg.CreateWithId).toBeDefined();
+    expect(typeof createMsg.CreateWithId!.request_id).toBe("string");
+    expect(createMsg.CreateWithId!.request_id.length).toBeGreaterThan(0);
+    expect(createMsg.CreateWithId!.backend).toEqual({ LocalPty: { shell: null, cwd: null } });
+    expect(createMsg.CreateWithId!.size).toEqual({ rows: 24, cols: 80 });
 
     const rawId = Uint8Array.from({ length: 16 }, (_, i) => i + 1);
     ws.triggerServerMsg({ Created: { session: rawId } });
@@ -209,7 +212,8 @@ describe("Connection", () => {
     // Open ws1, receive Welcome, send Create, then lose connection before Created arrives.
     ws1.triggerOpen();
     ws1.triggerServerMsg({ Welcome: { server_version: "0.1.0" } });
-    expect(decode(ws1.sent[1]!)).toHaveProperty("Create");
+    const firstCreate = decode(ws1.sent[1]!) as { CreateWithId?: { request_id: string } };
+    expect(firstCreate.CreateWithId).toBeDefined();
 
     // Simulate a failed reconnect attempt incrementing backoff, then forceReconnect.
     ws1.close();
@@ -222,10 +226,11 @@ describe("Connection", () => {
     ws2.triggerOpen();
     ws2.triggerServerMsg({ Welcome: { server_version: "0.1.0" } });
     expect((conn as any).attempt).toBe(0); // reset on Welcome
-    // Hello and pending Create are sent on ws2 when reconnecting before Created arrives.
+    // Hello and pending CreateWithId (with identical request_id) are sent on ws2 when reconnecting before Created arrives.
     expect(ws2.sent.length).toBe(2);
     expect(decode(ws2.sent[0]!)).toHaveProperty("Hello");
-    expect(decode(ws2.sent[1]!)).toHaveProperty("Create");
+    const retryCreate = decode(ws2.sent[1]!) as { CreateWithId?: { request_id: string } };
+    expect(retryCreate.CreateWithId?.request_id).toBe(firstCreate.CreateWithId?.request_id);
     conn.detach();
   });
 

@@ -262,6 +262,7 @@ const MAX_LOCAL_GIT_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) async fn run_git_output(cwd: PathBuf, args: Vec<String>) -> Result<Output, StatusCode> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(&cwd)
+        .args(["-c", "core.quotepath=false"])
         .args(&args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
@@ -323,20 +324,70 @@ fn folder_display_name(dir: &Path) -> Option<String> {
         })
 }
 
-fn parse_numstat(text: &str, into: &mut HashMap<String, (u32, u32)>) {
-    for line in text.lines() {
-        let mut parts = line.splitn(3, '\t');
+fn parse_numstat_z(bytes: &[u8], into: &mut HashMap<String, (u32, u32)>) {
+    let mut tokens = bytes.split(|&b| b == 0);
+    while let Some(tok) = tokens.next() {
+        if tok.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(tok);
+        let mut parts = s.splitn(3, '\t');
         let (Some(add_s), Some(del_s), Some(path_s)) = (parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
         let add = add_s.parse::<u32>().unwrap_or(0);
         let del = del_s.parse::<u32>().unwrap_or(0);
-        let path = path_s.trim_matches('"').to_string();
+        let path = if path_s.is_empty() {
+            // `-z` format for renames/copies emits `add\tdel\t\0old_path\0new_path\0`.
+            let _old = tokens.next();
+            let Some(new_p) = tokens.next() else {
+                continue;
+            };
+            String::from_utf8_lossy(new_p).into_owned()
+        } else {
+            path_s.to_string()
+        };
         let entry = into.entry(path).or_insert((0, 0));
         entry.0 += add;
         entry.1 += del;
     }
+}
+
+fn parse_status_porcelain_z(
+    bytes: &[u8],
+    numstats: &HashMap<String, (u32, u32)>,
+) -> Vec<GitFileChange> {
+    let mut files = Vec::new();
+    let mut tokens = bytes.split(|&b| b == 0);
+    while let Some(rec) = tokens.next() {
+        if rec.len() < 4 || rec[2] != b' ' {
+            continue;
+        }
+        let index_status = rec[0];
+        let worktree_status = rec[1];
+        let path = String::from_utf8_lossy(&rec[3..]).into_owned();
+        if matches!(index_status, b'R' | b'C') || matches!(worktree_status, b'R' | b'C') {
+            // `-z` rename/copy records emit `XY new_path\0orig_path\0`; consume orig_path.
+            let _ = tokens.next();
+        }
+        let is_staged = index_status != b' ' && index_status != b'?';
+        let (add, del) = numstats.get(&path).copied().unwrap_or((
+            if worktree_status == b'?' || index_status == b'A' {
+                1
+            } else {
+                0
+            },
+            0,
+        ));
+        files.push(GitFileChange {
+            path,
+            add,
+            del,
+            staged: is_staged,
+        });
+    }
+    files
 }
 
 pub async fn git_changes_handler(
@@ -394,61 +445,36 @@ pub async fn git_changes_handler(
     }
 
     let mut numstats: HashMap<String, (u32, u32)> = HashMap::new();
-    if let Ok(out) =
-        run_git_output(repo_root.clone(), vec!["diff".into(), "--numstat".into()]).await
-        && out.status.success()
-    {
-        parse_numstat(&String::from_utf8_lossy(&out.stdout), &mut numstats);
-    }
     if let Ok(out) = run_git_output(
         repo_root.clone(),
-        vec!["diff".into(), "--staged".into(), "--numstat".into()],
+        vec!["diff".into(), "--numstat".into(), "-z".into()],
     )
     .await
         && out.status.success()
     {
-        parse_numstat(&String::from_utf8_lossy(&out.stdout), &mut numstats);
+        parse_numstat_z(&out.stdout, &mut numstats);
+    }
+    if let Ok(out) = run_git_output(
+        repo_root.clone(),
+        vec![
+            "diff".into(),
+            "--staged".into(),
+            "--numstat".into(),
+            "-z".into(),
+        ],
+    )
+    .await
+        && out.status.success()
+    {
+        parse_numstat_z(&out.stdout, &mut numstats);
     }
 
     let status_output = run_git_output(
         repo_root.clone(),
-        vec!["status".into(), "--porcelain=v1".into()],
+        vec!["status".into(), "--porcelain=v1".into(), "-z".into()],
     )
     .await?;
-    let status_text = String::from_utf8_lossy(&status_output.stdout);
-
-    let mut files = Vec::new();
-    for line in status_text.lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let index_status = line.as_bytes()[0];
-        let worktree_status = line.as_bytes()[1];
-        let raw_path = line[3..].trim();
-        let path = raw_path
-            .rsplit_once(" -> ")
-            .map(|(_, new_p)| new_p)
-            .unwrap_or(raw_path)
-            .trim_matches('"')
-            .to_string();
-
-        let is_staged = index_status != b' ' && index_status != b'?';
-        let (add, del) = numstats.get(&path).copied().unwrap_or((
-            if worktree_status == b'?' || index_status == b'A' {
-                1
-            } else {
-                0
-            },
-            0,
-        ));
-
-        files.push(GitFileChange {
-            path,
-            add,
-            del,
-            staged: is_staged,
-        });
-    }
+    let files = parse_status_porcelain_z(&status_output.stdout, &numstats);
 
     let mut ahead = 0u32;
     let mut behind = 0u32;

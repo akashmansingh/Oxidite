@@ -1870,7 +1870,16 @@ async function loadChanges(): Promise<void> {
     $("#bname").textContent = branchLabel;
     $("#sum").textContent = ab ? `${ab}  +${add} \u2212${del}` : `+${add} \u2212${del}`;
     $("#count").textContent = String(r.files.length);
-    list.replaceChildren(...(r.files.length ? r.files.map(fileRow) : [el("p", "note", "No changes in this folder.")]));
+    if (r.files.length) {
+      const MAX_CHANGES_FILES = 10_000;
+      const shown = r.files.slice(0, MAX_CHANGES_FILES).map(fileRow);
+      if (r.files.length > MAX_CHANGES_FILES) {
+        shown.push(el("p", "note", `Showing first ${MAX_CHANGES_FILES.toLocaleString()} of ${r.files.length.toLocaleString()} changed files.`));
+      }
+      replaceChildrenChunked(list, shown);
+    } else {
+      list.replaceChildren(el("p", "note", "No changes in this folder."));
+    }
     gitCtx = { id: sessionId, branch: branchLabel, files: r.files.length, add, del };
     if (cur.id === sessionId) cur.blocks.updateActiveContext({ folder: cur.cwd ?? cur.ws, branch: branchLabel, files: r.files.length, add, del });
     paint();
@@ -1971,6 +1980,17 @@ function hl(text: string): DocumentFragment {
   return f;
 }
 
+const MAX_RENDERED_ROWS = 20_000;
+
+function replaceChildrenChunked(container: Element, nodes: Node[]): void {
+  container.replaceChildren();
+  const frag = document.createDocumentFragment();
+  for (const node of nodes) {
+    frag.appendChild(node);
+  }
+  container.appendChild(frag);
+}
+
 /** Unified diff -> side-by-side rows. Deletions and additions in a hunk are paired line by line. */
 function renderDiff(text: string): void {
   const out = $("#diff"),
@@ -1986,7 +2006,12 @@ function renderDiff(text: string): void {
     c.append(hl(t));
     return c;
   };
+  let truncatedRows = false;
   const row = (ln: number | "", lt: string | undefined, rn: number | "", rt: string | undefined, ctx = false): void => {
+    if (rows.length >= MAX_RENDERED_ROWS) {
+      truncatedRows = true;
+      return;
+    }
     const d = el("div", "drow");
     d.append(
       cell("n", String(ln)),
@@ -1998,6 +2023,10 @@ function renderDiff(text: string): void {
   };
   const flush = (): void => {
     for (let i = 0; i < Math.max(dels.length, adds.length); i++) {
+      if (rows.length >= MAX_RENDERED_ROWS) {
+        truncatedRows = true;
+        break;
+      }
       const a = dels[i],
         b = adds[i];
       row(a !== undefined ? ++l : "", a, b !== undefined ? ++r : "", b);
@@ -2006,6 +2035,10 @@ function renderDiff(text: string): void {
     adds = [];
   };
   for (const line of text.split("\n")) {
+    if (rows.length >= MAX_RENDERED_ROWS) {
+      truncatedRows = true;
+      break;
+    }
     const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
     if (m) {
       flush();
@@ -2024,7 +2057,10 @@ function renderDiff(text: string): void {
     }
   }
   flush();
-  if (rows.length) out.replaceChildren(...rows);
+  if (truncatedRows) {
+    rows.push(el("div", "hunk", `Diff too large — showing first ${MAX_RENDERED_ROWS.toLocaleString()} rows.`));
+  }
+  if (rows.length) replaceChildrenChunked(out, rows);
   else note(out, "No textual changes in this file.");
 }
 
@@ -2738,18 +2774,22 @@ function renderActiveFileView(): void {
   }
 
   const lines = fileViewState.content.split(/\r?\n/);
-  const rows = lines.map((line, idx) => {
+  const visibleCount = Math.min(lines.length, MAX_RENDERED_ROWS);
+  const rows: HTMLElement[] = [];
+  for (let idx = 0; idx < visibleCount; idx++) {
     const r = el("div", "drow preview");
     const ln = el("span", "n", String(idx + 1));
     const code = el("span", "c");
-    code.append(hl(line));
+    code.append(hl(lines[idx]!));
     r.append(ln, code);
-    return r;
-  });
-  if (fileViewState.truncated) {
+    rows.push(r);
+  }
+  if (lines.length > MAX_RENDERED_ROWS) {
+    rows.push(el("div", "hunk", `Preview truncated — showing first ${MAX_RENDERED_ROWS.toLocaleString()} of ${lines.length.toLocaleString()} lines.`));
+  } else if (fileViewState.truncated) {
     rows.push(el("div", "hunk", "Preview truncated at 256 KiB"));
   }
-  out.replaceChildren(...rows);
+  replaceChildrenChunked(out, rows);
   out.scrollTop = 0;
 }
 
@@ -3623,8 +3663,12 @@ let activeTermGrantId: string | null = null;
 let termGrantPollTimer: number | undefined;
 let termGrantTickTimer: number | undefined;
 let termGrantExpiresAt = 0;
+let termGrantGeneration = 0;
+let termGrantInFlight = false;
 
 function stopTermGrantLifecycle(revokeUnused = false): void {
+  termGrantGeneration += 1;
+  termGrantInFlight = false;
   window.clearInterval(termGrantPollTimer);
   window.clearInterval(termGrantTickTimer);
   termGrantPollTimer = undefined;
@@ -3644,14 +3688,23 @@ function fmtCountdown(secs: number): string {
 }
 
 async function issueTermPairQr(): Promise<void> {
+  if (termGrantInFlight) return;
   const devErr = $("#dev-err");
   devErr.hidden = true;
   stopTermGrantLifecycle(true);
+  termGrantInFlight = true;
+  const gen = ++termGrantGeneration;
   try {
     const res = await api<{ grant_id?: string; grant: string; expires_in_secs: number; share_url?: string }>(
       "/api/v1/devices/grant",
       { ttl_secs: 600 },
     );
+    if (!devicesDlg.open || gen !== termGrantGeneration) {
+      if (res.grant_id && token) {
+        void api(`/api/v1/devices/grant/${encodeURIComponent(res.grant_id)}`, undefined, "DELETE").catch(() => {});
+      }
+      return;
+    }
     const pairUrl = res.share_url || buildPairShareUrl(location.origin, location.pathname, res.grant);
     const qrBox = $("#pair-qr");
     const statusEl = $("#pair-qr-status");
@@ -3672,9 +3725,10 @@ async function issueTermPairQr(): Promise<void> {
     activeTermGrantId = res.grant_id ?? null;
     termGrantExpiresAt = Date.now() + res.expires_in_secs * 1000;
     const updateTick = () => {
+      if (gen !== termGrantGeneration) return;
       const rem = Math.ceil((termGrantExpiresAt - Date.now()) / 1000);
       statusEl.textContent = `Scan with your phone camera (single-use, auto-refreshes in ${fmtCountdown(rem)}).`;
-      if (rem <= 0 && devicesDlg.open) {
+      if (rem <= 0 && devicesDlg.open && !termGrantInFlight) {
         void issueTermPairQr();
       }
     };
@@ -3684,14 +3738,15 @@ async function issueTermPairQr(): Promise<void> {
     if (activeTermGrantId) {
       const trackedId = activeTermGrantId;
       termGrantPollTimer = window.setInterval(async () => {
-        if (!devicesDlg.open || activeTermGrantId !== trackedId) {
-          stopTermGrantLifecycle(false);
+        if (gen !== termGrantGeneration || !devicesDlg.open || activeTermGrantId !== trackedId) {
+          if (gen === termGrantGeneration) stopTermGrantLifecycle(false);
           return;
         }
         try {
           const st = await api<{ status: string; device_label?: string }>(
             `/api/v1/devices/grant/${encodeURIComponent(trackedId)}`,
           );
+          if (gen !== termGrantGeneration || activeTermGrantId !== trackedId) return;
           if (st.status === "consumed") {
             stopTermGrantLifecycle(false);
             qrBox.classList.add("is-disabled");
@@ -3704,7 +3759,7 @@ async function issueTermPairQr(): Promise<void> {
             $<HTMLButtonElement>("#copy-pair-link").disabled = true;
             $<HTMLButtonElement>("#copy-pair-grant").disabled = true;
             void loadDevicesList();
-          } else if (st.status === "expired") {
+          } else if (st.status === "expired" && !termGrantInFlight) {
             void issueTermPairQr();
           }
         } catch {
@@ -3713,8 +3768,14 @@ async function issueTermPairQr(): Promise<void> {
       }, 2000);
     }
   } catch {
-    devErr.textContent = "Failed to generate pairing QR/link. Verify gateway access.";
-    devErr.hidden = false;
+    if (gen === termGrantGeneration) {
+      devErr.textContent = "Failed to generate pairing QR/link. Verify gateway access.";
+      devErr.hidden = false;
+    }
+  } finally {
+    if (gen === termGrantGeneration) {
+      termGrantInFlight = false;
+    }
   }
 }
 
@@ -3757,18 +3818,20 @@ async function initAuth(): Promise<void> {
     return;
   }
 
+  // Handle share_ links before the local vault-unlock branch so enrolled browsers don't discard hashTok.
+  if (hashTok && hashTok.startsWith("share_")) {
+    applyAuthenticatedToken(hashTok);
+    return;
+  }
+
   // If this device already has a local encrypted PIN vault, always prefer fast PIN unlock
   if (DeviceVault.isAvailable() && window.isSecureContext && (await DeviceVault.hasEnrolledDevice())) {
     await promptUnlock();
     return;
   }
 
-  // Share link or legacy #tok= launch (held strictly in memory, never written to sessionStorage)
+  // Legacy #tok= launch (held strictly in memory, never written to sessionStorage)
   if (hashTok) {
-    if (hashTok.startsWith("share_")) {
-      applyAuthenticatedToken(hashTok);
-      return;
-    }
     try {
       const verifyRes = await fetch("/api/sessions", {
         headers: { Authorization: `Bearer ${hashTok}` },

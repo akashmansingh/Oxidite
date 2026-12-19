@@ -245,6 +245,7 @@ async fn handle_ws(
     let mut current_session: Option<SessionId> = None;
     let mut current_tx: Option<mpsc::Sender<ActorCmd>> = None;
     let mut pending_ssh_sid: Option<SessionId> = None;
+    let mut pending_ssh_req_id: Option<String> = None;
     // Set while this connection is bridged to a session hosted on another node.
     let mut remote: Option<cluster::RemoteLink> = None;
     let mut next_link_id: u64 = 0;
@@ -378,6 +379,11 @@ async fn handle_ws(
                             state
                                 .manager
                                 .create_with_backend(sid, size, Box::new(backend));
+                            if let Some(req_id) = pending_ssh_req_id.take() {
+                                state
+                                    .manager
+                                    .record_create_request(user_id.clone(), req_id, sid);
+                            }
                             let _ = state
                                 .directory
                                 .claim(sid, state.node_id.clone(), lease_keeper::SESSION_LEASE_TTL)
@@ -413,6 +419,7 @@ async fn handle_ws(
                             let _ = server_tx.send(ServerMsg::Created { session: sid }).await;
                         }
                         Err(message) => {
+                            pending_ssh_req_id = None;
                             // A rejected SSH host key or credential is a backend failure, not a
                             // gateway auth failure: `Unauthorized` makes the web client discard the
                             // user's gateway device token and re-prompt for unlock.
@@ -467,6 +474,15 @@ async fn handle_ws(
                     .await;
                 continue;
             }
+        };
+
+        let (create_request_id, client_msg) = match client_msg {
+            ClientMsg::CreateWithId {
+                request_id,
+                backend,
+                size,
+            } => (Some(request_id), ClientMsg::Create { backend, size }),
+            other => (None, other),
         };
 
         if is_cluster
@@ -578,6 +594,18 @@ async fn handle_ws(
 
         match client_msg {
             ClientMsg::Create { backend, size } => {
+                if let Some(ref req_id) = create_request_id
+                    && let Some(existing_sid) =
+                        state.manager.lookup_create_request(&user_id, req_id)
+                {
+                    current_session = Some(existing_sid);
+                    let _ = server_tx
+                        .send(ServerMsg::Created {
+                            session: existing_sid,
+                        })
+                        .await;
+                    continue;
+                }
                 let size = oxidite_proto::TermSize {
                     cols: size.cols.clamp(1, 500),
                     rows: size.rows.clamp(1, 200),
@@ -603,7 +631,7 @@ async fn handle_ws(
                         active_user_sessions += 1;
                     }
                 }
-                if !is_admin && active_user_sessions >= state.security.max_sessions_per_user {
+                if !is_cluster && active_user_sessions >= state.security.max_sessions_per_user {
                     let _ = server_tx
                         .send(ServerMsg::Error {
                             code: ErrorCode::BackendError,
@@ -732,6 +760,13 @@ async fn handle_ws(
                             .await
                         {
                             Ok(sid) => {
+                                if let Some(req_id) = create_request_id {
+                                    state.manager.record_create_request(
+                                        user_id.clone(),
+                                        req_id,
+                                        sid,
+                                    );
+                                }
                                 if let Some(cwd_path) = resolved_cwd {
                                     state.manager.set_cwd(sid, cwd_path);
                                 }
@@ -824,6 +859,7 @@ async fn handle_ws(
 
                         let sid = oxidite_proto::SessionId::new_v4();
                         pending_ssh_sid = Some(sid);
+                        pending_ssh_req_id = create_request_id;
                         pending_ssh_meta = Some((
                             sid,
                             host.clone(),
