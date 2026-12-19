@@ -98,14 +98,27 @@ impl LocalPtyBackend {
 impl Backend for LocalPtyBackend {
     async fn write(&mut self, bytes: &[u8]) -> Result<()> {
         let len = bytes.len();
-        let reserved =
-            self.queued_input_bytes
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                    queued
-                        .checked_add(len)
-                        .filter(|total| *total <= MAX_QUEUED_INPUT_BYTES)
-                });
-        if reserved.is_err() {
+        // Reserve `len` bytes of queue capacity. A plain compare-exchange loop keeps this working
+        // across toolchains (`fetch_update` is being renamed to `try_update`).
+        let mut queued = self.queued_input_bytes.load(Ordering::Acquire);
+        let reserved = loop {
+            let Some(total) = queued
+                .checked_add(len)
+                .filter(|total| *total <= MAX_QUEUED_INPUT_BYTES)
+            else {
+                break false;
+            };
+            match self.queued_input_bytes.compare_exchange_weak(
+                queued,
+                total,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break true,
+                Err(current) => queued = current,
+            }
+        };
+        if !reserved {
             return Err(SessionError::Backend(
                 "PTY input buffer full; the program is not reading input, so this input was discarded"
                     .into(),
