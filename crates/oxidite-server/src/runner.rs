@@ -256,12 +256,7 @@ pub fn load_or_create_persisted_token(path: &Path) -> Result<(String, bool)> {
         }
     }
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-
+    // `write_token_atomically` creates any missing parent directories with mode 0700.
     let generated = generate_csprng_token();
     write_token_atomically(path, &generated)?;
     Ok((generated, true))
@@ -272,12 +267,16 @@ fn write_token_atomically(path: &Path, token: &str) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        // Only directories created here get 0700; an existing parent (for example a shared
+        // `/tmp` or `/etc/oxidite`) keeps its mode. The token file itself is created 0600.
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
         }
+        builder.create(parent)?;
     }
     let tmp_name = format!(
         ".{}.{}.tmp",
@@ -854,6 +853,28 @@ mod tests {
         assert_eq!(third.len(), 68);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_creation_does_not_change_existing_parent_directory_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let shared = std::env::temp_dir().join(format!("oxidite_shared_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tok_path = shared.join("gateway.token");
+        load_or_create_persisted_token(&tok_path).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&shared), 0o755, "existing parent must keep its mode");
+        assert_eq!(mode(&tok_path), 0o600);
+
+        // A directory created for the token is private.
+        let nested = shared.join("new").join("gateway.token");
+        load_or_create_persisted_token(&nested).unwrap();
+        assert_eq!(mode(nested.parent().unwrap()), 0o700);
+
+        let _ = std::fs::remove_dir_all(&shared);
     }
 
     #[test]

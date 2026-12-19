@@ -1697,6 +1697,54 @@ fn prune_stale_attachments(root: &std::path::Path) {
 /// Saves a dropped desktop file, pasted screenshot, or mobile attachment into an isolated host
 /// directory (never inside `~/.oxidite`) and returns its canonical host path so the terminal or
 /// coding agent can read it directly.
+/// A stalled upload is dropped after this long without receiving any body bytes.
+const ATTACHMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hard ceiling for a whole upload, so a trickling client cannot hold a request open forever.
+const ATTACHMENT_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Reads a request body into memory, bounded in size and time. The timeout is per chunk (idle)
+/// rather than for the whole body, so a slow but steady uplink can finish a large upload.
+async fn read_body_with_idle_timeout(
+    body: axum::body::Body,
+    max_bytes: usize,
+    idle: Duration,
+    total: Duration,
+) -> Result<Vec<u8>, api_error::ApiError> {
+    use futures_util::StreamExt as _;
+    let timed_out = || {
+        api_error::ApiError::new(
+            StatusCode::REQUEST_TIMEOUT,
+            api_error::ApiErrorCode::BadRequest,
+            "Attachment upload timed out",
+        )
+    };
+    let deadline = tokio::time::Instant::now() + total;
+    let mut stream = body.into_data_stream();
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let wait = idle.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        match tokio::time::timeout(wait, stream.next()).await {
+            Err(_) => return Err(timed_out()),
+            Ok(None) => return Ok(out),
+            Ok(Some(Err(_))) => {
+                return Err(api_error::ApiError::bad_request(
+                    "Failed to read attachment body",
+                ));
+            }
+            Ok(Some(Ok(chunk))) => {
+                if out.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(api_error::ApiError::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        api_error::ApiErrorCode::PayloadTooLarge,
+                        "Attachment exceeds 25 MiB limit",
+                    ));
+                }
+                out.extend_from_slice(&chunk);
+            }
+        }
+    }
+}
+
 async fn upload_session_attachment_handler(
     State(state): State<AppState>,
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
@@ -1704,7 +1752,6 @@ async fn upload_session_attachment_handler(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Result<Json<AttachmentUploadResponse>, api_error::ApiError> {
-    const ATTACHMENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
     let rl_key =
         security::rate_limit_key_for_peer(peer.map(|c| c.0), &headers, "session_attachment");
     if !state
@@ -1736,33 +1783,13 @@ async fn upload_session_attachment_handler(
             "Attachment exceeds 25 MiB limit",
         ));
     }
-    let body = tokio::time::timeout(
-        ATTACHMENT_READ_TIMEOUT,
-        axum::body::to_bytes(body, MAX_ATTACHMENT_BYTES),
+    let body = read_body_with_idle_timeout(
+        body,
+        MAX_ATTACHMENT_BYTES,
+        ATTACHMENT_IDLE_TIMEOUT,
+        ATTACHMENT_TOTAL_TIMEOUT,
     )
-    .await
-    .map_err(|_| {
-        api_error::ApiError::new(
-            StatusCode::REQUEST_TIMEOUT,
-            api_error::ApiErrorCode::BadRequest,
-            "Attachment upload timed out",
-        )
-    })?
-    .map_err(|err| {
-        if err
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("length limit")
-        {
-            api_error::ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                api_error::ApiErrorCode::PayloadTooLarge,
-                "Attachment exceeds 25 MiB limit",
-            )
-        } else {
-            api_error::ApiError::bad_request("Failed to read attachment body")
-        }
-    })?;
+    .await?;
     if body.is_empty() {
         return Err(api_error::ApiError::bad_request(
             "Attachment body cannot be empty",
@@ -1789,7 +1816,7 @@ async fn upload_session_attachment_handler(
     let nonce: u32 = rand::random();
     let stored_name = format!("{ts_ms}-{nonce:08x}-{filename}");
     let size = body.len();
-    let data = body.to_vec();
+    let data = body;
 
     let saved_path = tokio::task::spawn_blocking(move || -> std::io::Result<std::path::PathBuf> {
         use std::io::Write;
@@ -2039,4 +2066,71 @@ async fn list_nodes_handler(
         query.offset,
         query.envelope.unwrap_or(false),
     ))
+}
+
+#[cfg(test)]
+mod upload_body_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn paced_body(chunks: usize, gap: Duration, stall_after: bool) -> axum::body::Body {
+        let s = futures_util::stream::unfold(0usize, move |i| async move {
+            if i < chunks {
+                tokio::time::sleep(gap).await;
+                Some((
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'x'; 1000])),
+                    i + 1,
+                ))
+            } else if stall_after {
+                std::future::pending::<()>().await;
+                None
+            } else {
+                None
+            }
+        });
+        axum::body::Body::from_stream(s)
+    }
+
+    #[tokio::test]
+    async fn slow_but_steady_upload_outlives_the_idle_timeout() {
+        // 6 chunks x 80 ms = 480 ms total, longer than the 300 ms idle timeout.
+        let body = paced_body(6, Duration::from_millis(80), false);
+        let out = read_body_with_idle_timeout(
+            body,
+            1 << 20,
+            Duration::from_millis(300),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.len(), 6000);
+    }
+
+    #[tokio::test]
+    async fn stalled_upload_times_out_with_408() {
+        let body = paced_body(2, Duration::from_millis(10), true);
+        let err = read_body_with_idle_timeout(
+            body,
+            1 << 20,
+            Duration::from_millis(200),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::REQUEST_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn oversize_upload_is_rejected_with_413() {
+        let body = paced_body(5, Duration::from_millis(1), false);
+        let err = read_body_with_idle_timeout(
+            body,
+            2500,
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }

@@ -53,6 +53,7 @@ pub struct SessionActor {
     pub active_cwd: Option<std::path::PathBuf>,
     last_os_cwd: Option<std::path::PathBuf>,
     last_osc_cwd: Option<std::path::PathBuf>,
+    last_input_drop_notice: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +153,7 @@ impl SessionActor {
             active_cwd: None,
             last_os_cwd: None,
             last_osc_cwd: None,
+            last_input_drop_notice: None,
         };
         (actor, client_tx)
     }
@@ -459,11 +461,26 @@ impl SessionActor {
                                 (Some(_), None) => false,
                             };
                             if allowed {
-                                let _ = tokio::time::timeout(
+                                let written = tokio::time::timeout(
                                     Duration::from_millis(250),
                                     self.backend.write(&bytes),
                                 )
                                 .await;
+                                if !matches!(written, Ok(Ok(()))) {
+                                    // Never lose input silently: tell the attached clients, at
+                                    // most once per second so a long paste cannot flood them.
+                                    let now = Instant::now();
+                                    let due = self.last_input_drop_notice.is_none_or(|t| {
+                                        now.saturating_duration_since(t) >= Duration::from_secs(1)
+                                    });
+                                    if due {
+                                        self.last_input_drop_notice = Some(now);
+                                        let _ = self.client_tx.send(ServerMsg::Error {
+                                            code: oxidite_proto::ErrorCode::BufferExceeded,
+                                            message: "Input was discarded: the program is not reading input fast enough".into(),
+                                        });
+                                    }
+                                }
                             }
                         }
                         ActorCmd::Resize { size } => {

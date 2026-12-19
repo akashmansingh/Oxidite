@@ -279,12 +279,15 @@ fn load_or_create_gateway_token() -> Result<String, String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        let _ = std::fs::create_dir_all(parent);
+        // Only newly created directories get 0700; an existing parent keeps its mode.
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
         }
+        let _ = builder.create(parent);
     }
     let token = generate_csprng_gateway_token()?;
     let mut nonce = [0u8; 8];
