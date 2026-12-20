@@ -153,7 +153,7 @@ fn plan_linux(
     let sh = find("sh").unwrap_or_else(|| "sh".into());
     let (method, display_command, mut steps) = if let Some(fetch) = fetch {
         (
-            "the Tailscale install script",
+            "script",
             format!("curl -fsSL {TAILSCALE_INSTALL_SCRIPT_URL} | sh"),
             vec![Step {
                 argv: with_root(vec![sh, "-c".into(), script_runner(&fetch)]),
@@ -253,7 +253,7 @@ mod tests {
             Some("akash"),
         )
         .unwrap();
-        assert_eq!(plan.method, "the Tailscale install script");
+        assert_eq!(plan.method, "script");
         assert_eq!(
             plan.display_command,
             "curl -fsSL https://tailscale.com/install.sh | sh"
