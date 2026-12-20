@@ -1672,8 +1672,8 @@ pub(crate) fn run_diagnostics_blocking() -> DiagnosticsReport {
         id: "renderer".into(),
         title: "Native Rust GPU Renderer".into(),
         status: "ok".into(),
-        summary: "Active (eframe / egui GPU — zero WebView2)".into(),
-        detail: "Console renders natively in Rust without Edge WebView2 or WebKitGTK.".into(),
+        summary: "Active (eframe / egui GPU)".into(),
+        detail: "Console renders natively in Rust.".into(),
         fix_id: None,
         fix_label: None,
     });
@@ -2506,7 +2506,7 @@ pub(crate) fn maybe_run_cli_setup() -> bool {
     let report = check_prerequisites_blocking();
     let missing: Vec<_> = report.items.iter().filter(|i| !i.installed).collect();
     if missing.is_empty() {
-        println!("All Oxidite prerequisites (Tailscale, Edge WebView2) are already installed.");
+        println!("All Oxidite prerequisites (Tailscale) are already installed.");
         return true;
     }
 
