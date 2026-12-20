@@ -5,6 +5,7 @@ mod backend;
 #[cfg(target_os = "linux")]
 mod linux_desktop;
 mod qr;
+mod tailscale_install;
 mod theme;
 mod ui;
 
