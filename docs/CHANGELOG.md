@@ -7,6 +7,7 @@ Fourth release. Replaces the Tauri launcher with a pure-Rust GPU `oxidite-consol
 ### Native Desktop Console & Cross-OS Support
 - Replaced Tauri/WebView2 with pure-Rust native GPU `oxidite-console` (`eframe` / `egui`) in Render-style layout with Overview (`GET /api/v1/overview`), live device connectivity, full-width `Ctrl+K` palette, masked Gateway Access Token (`Show`/`Hide` + `Copy Token`), and smooth animations.
 - Added Tailscale tray (`tailscale-ipn.exe`) startup & `BackendState == "Running"` verification, cross-OS startup task management (Windows Task Scheduler XML, Linux systemd, macOS LaunchAgent), Linux clipboard backends, macOS live CWD (`lsof`) and agent (`ps`) probes, and Linux arm64 builds.
+- Linux dock/taskbar now shows the Oxidite logo (window app id `oxidite-console`, per-user desktop entry + icons on first run, `StartupWMClass` and SVG icon in the `.deb`); Tailscale install is chosen per OS (winget on Windows, `brew install --cask tailscale-app` on macOS, the official install script via polkit with sudo/snap fallbacks on Linux) instead of winget everywhere.
 
 ### Terminal & Agent UX
 - Added 25 MiB authenticated session attachment uploads (`POST /api/v1/sessions/:id/attachments`), drag-drop files, screenshot pasting, and shell-safe path insertion.
