@@ -13,6 +13,8 @@ use std::time::Duration;
 use oxidite_server::runner::{RunningGateway, start_from_env};
 use serde::{Deserialize, Serialize};
 
+use crate::tailscale_install::{InstallPlan, Os, plan_tailscale_install};
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -75,14 +77,16 @@ pub struct PrerequisiteStatus {
     pub name: String,
     pub installed: bool,
     pub version: Option<String>,
-    pub winget_id: String,
-    pub winget_command: String,
+    /// Package manager the console would use here (for example `winget`, `Homebrew`), if any.
+    pub install_method: Option<String>,
+    /// The command that would run, or why automatic installation is unavailable.
+    pub install_command: String,
     pub required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrerequisitesReport {
-    pub winget_available: bool,
+    pub installer_available: bool,
     pub items: Vec<PrerequisiteStatus>,
 }
 
@@ -369,7 +373,8 @@ pub(crate) fn gateway_base_url() -> String {
 
 const CMD_FAST_TIMEOUT: Duration = Duration::from_secs(12);
 const CMD_TAILSCALE_ACTION_TIMEOUT: Duration = Duration::from_secs(45);
-const CMD_WINGET_TIMEOUT: Duration = Duration::from_secs(180);
+// Installs may wait on a polkit/UAC prompt and a download.
+const CMD_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Builds a hidden child command with all sensitive Oxidite secret env vars stripped
 /// so third-party utilities (`tailscale`, `winget`, `schtasks`, `icacls`, `reg`) never inherit secrets.
@@ -832,7 +837,7 @@ pub(crate) fn stop_gateway_with_state(state: &ConsoleRuntimeState) -> FixActionR
 
 /// Parses `tailscale serve status --json` to extract the real `https://<machine>.ts.net` URL.
 pub(crate) fn detect_tailscale_serve_url() -> Option<String> {
-    let (st_ok, st_out, _) = run_capture("tailscale", &["status", "--json"]).ok()?;
+    let (st_ok, st_out, _) = run_capture(&tailscale_program(), &["status", "--json"]).ok()?;
     if !st_ok || st_out.is_empty() {
         return None;
     }
@@ -840,7 +845,7 @@ pub(crate) fn detect_tailscale_serve_url() -> Option<String> {
     if st_val.get("BackendState").and_then(|v| v.as_str()) != Some("Running") {
         return None;
     }
-    let (ok, stdout, _) = run_capture("tailscale", &["serve", "status", "--json"]).ok()?;
+    let (ok, stdout, _) = run_capture(&tailscale_program(), &["serve", "status", "--json"]).ok()?;
     if !ok || stdout.is_empty() {
         return None;
     }
@@ -863,7 +868,8 @@ const TAILSCALE_DNS_ADMIN_URL: &str = "https://login.tailscale.com/admin/dns";
 
 /// Returns true if Tailscale Funnel (public internet exposure) is unexpectedly active.
 fn detect_tailscale_funnel_active() -> bool {
-    let Ok((ok, stdout, _)) = run_capture("tailscale", &["funnel", "status", "--json"]) else {
+    let Ok((ok, stdout, _)) = run_capture(&tailscale_program(), &["funnel", "status", "--json"])
+    else {
         return false;
     };
     if !ok || stdout.trim().is_empty() {
@@ -883,7 +889,7 @@ pub(crate) fn inspect_phone_access_status() -> PhoneAccessStatus {
         .map(|(c, _)| c == 200)
         .unwrap_or(false);
 
-    let tailscale_installed = run_capture("tailscale", &["version"])
+    let tailscale_installed = run_capture(&tailscale_program(), &["version"])
         .map(|(ok, _, _)| ok)
         .unwrap_or(false);
 
@@ -891,7 +897,7 @@ pub(crate) fn inspect_phone_access_status() -> PhoneAccessStatus {
     let mut tailscale_dns_name: Option<String> = None;
 
     if tailscale_installed
-        && let Ok((true, out, _)) = run_capture("tailscale", &["status", "--json"])
+        && let Ok((true, out, _)) = run_capture(&tailscale_program(), &["status", "--json"])
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&out)
     {
         let backend_state = val
@@ -975,7 +981,7 @@ fn extract_tailscale_login_url(text: &str) -> Option<String> {
 }
 
 fn inspect_tailscale_json_state() -> (Option<String>, Option<String>, Vec<String>) {
-    let Ok((true, json_out, _)) = run_capture("tailscale", &["status", "--json"]) else {
+    let Ok((true, json_out, _)) = run_capture(&tailscale_program(), &["status", "--json"]) else {
         return (None, None, Vec::new());
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_out) else {
@@ -1101,7 +1107,7 @@ pub(crate) fn ensure_tailscale_connected_blocking() -> (bool, String, String, Ph
     }
 
     match run_capture_timeout(
-        "tailscale",
+        &tailscale_program(),
         &["up", "--timeout=8s"],
         CMD_TAILSCALE_ACTION_TIMEOUT,
     ) {
@@ -1216,7 +1222,7 @@ pub(crate) fn enable_phone_access_with_state(
     let serve_was_missing = initial.tailscale_serve_url.is_none();
 
     match run_capture_timeout(
-        "tailscale",
+        &tailscale_program(),
         &["serve", "--bg", &port_str],
         CMD_TAILSCALE_ACTION_TIMEOUT,
     ) {
@@ -1270,9 +1276,9 @@ pub(crate) fn enable_phone_access_with_state(
 
     // Safety invariant: keep Oxidite strictly on the private Tailnet (never public Funnel).
     if detect_tailscale_funnel_active() {
-        let _ = run_capture("tailscale", &["funnel", "reset"]);
+        let _ = run_capture(&tailscale_program(), &["funnel", "reset"]);
         let _ = run_capture_timeout(
-            "tailscale",
+            &tailscale_program(),
             &["serve", "--bg", &port_str],
             CMD_TAILSCALE_ACTION_TIMEOUT,
         );
@@ -1344,40 +1350,124 @@ fn parse_reg_pv_value(stdout: &str) -> Option<String> {
     None
 }
 
-#[allow(dead_code)]
-fn detect_webview2_version() -> Option<String> {
+/// Locates an executable. GUI launches (Finder, desktop launchers) get a minimal `PATH`, so also
+/// look in the usual Homebrew, sbin and snap directories.
+fn find_program(name: &str) -> Option<String> {
     #[cfg(windows)]
     {
-        const KEYS: &[&str] = &[
-            r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
-            r"HKLM\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
-            r"HKCU\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
-        ];
-        for key in KEYS {
-            if let Ok((true, out, _)) = run_capture("reg.exe", &["query", key, "/v", "pv"])
-                && let Some(ver) = parse_reg_pv_value(&out)
-            {
-                return Some(ver);
-            }
-        }
-        None
+        // `winget` is an app-execution alias that is not a regular file; ask it directly.
+        run_capture(name, &["--version"])
+            .ok()
+            .filter(|(ok, _, _)| *ok)
+            .map(|_| name.to_string())
     }
     #[cfg(not(windows))]
     {
-        Some("System WebView".to_string())
+        use std::os::unix::fs::PermissionsExt;
+        const EXTRA_DIRS: &[&str] = &[
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/sbin",
+            "/sbin",
+            "/snap/bin",
+        ];
+        let path_dirs = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .unwrap_or_default();
+        path_dirs
+            .into_iter()
+            .chain(EXTRA_DIRS.iter().map(PathBuf::from))
+            .map(|dir| dir.join(name))
+            .find(|p| {
+                p.metadata()
+                    .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+            })
+            .map(|p| p.to_string_lossy().into_owned())
     }
 }
 
-fn check_winget_available() -> bool {
-    #[cfg(windows)]
+/// Path of the `tailscale` CLI. The macOS app (also installed by `brew install --cask
+/// tailscale-app`) keeps it inside the bundle instead of on `PATH`.
+fn tailscale_program() -> String {
+    if let Some(found) = find_program("tailscale") {
+        return found;
+    }
+    #[cfg(target_os = "macos")]
     {
-        run_capture("winget", &["--version"])
-            .map(|(ok, _, _)| ok)
+        let bundled = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+        if std::path::Path::new(bundled).is_file() {
+            return bundled.to_string();
+        }
+    }
+    "tailscale".to_string()
+}
+
+fn current_user_is_root() -> bool {
+    #[cfg(unix)]
+    {
+        run_capture("id", &["-u"])
+            .map(|(ok, out, _)| ok && out.trim() == "0")
             .unwrap_or(false)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(unix))]
     {
         false
+    }
+}
+
+/// How Tailscale would be installed on this machine, or why it cannot be done from the console.
+fn tailscale_install_plan() -> Result<InstallPlan, String> {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok();
+    plan_tailscale_install(
+        Os::current(),
+        &find_program,
+        current_user_is_root(),
+        user.as_deref(),
+    )
+}
+
+/// Runs the confirmed plan step by step. Optional steps (for example setting the Linux operator)
+/// never fail the install; the manual command is always included when something goes wrong.
+fn run_install_plan(plan: &InstallPlan, display_name: &str) -> FixActionResult {
+    let mut transcript = Vec::new();
+    for step in &plan.steps {
+        let (program, args) = step.argv.split_first().expect("install step has a program");
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match run_capture_timeout(program, &arg_refs, CMD_INSTALL_TIMEOUT) {
+            Ok((ok, out, err)) => {
+                let text = combine_out_err(&out, &err);
+                if !text.is_empty() {
+                    transcript.push(text);
+                }
+                if !ok && !step.optional {
+                    return FixActionResult {
+                        ok: false,
+                        message: format!("Installing {display_name} via {} failed.", plan.method),
+                        output: format!(
+                            "{}\n\nRun manually: {}",
+                            transcript.join("\n"),
+                            plan.display_command
+                        ),
+                    };
+                }
+            }
+            Err(e) if step.optional => transcript.push(e),
+            Err(e) => {
+                return FixActionResult {
+                    ok: false,
+                    message: e,
+                    output: format!("Run manually: {}", plan.display_command),
+                };
+            }
+        }
+    }
+    FixActionResult {
+        ok: true,
+        message: format!("Installed {display_name} via {}.", plan.method),
+        output: transcript.join("\n"),
     }
 }
 
@@ -1433,7 +1523,7 @@ pub(crate) fn run_diagnostics_blocking() -> DiagnosticsReport {
 
     // 2. Tailscale CLI & Login
     let mut ts_logged_in = false;
-    match run_capture("tailscale", &["version"]) {
+    match run_capture(&tailscale_program(), &["version"]) {
         Ok((true, ver_out, _)) => {
             let ver = ver_out
                 .lines()
@@ -1441,7 +1531,7 @@ pub(crate) fn run_diagnostics_blocking() -> DiagnosticsReport {
                 .unwrap_or("installed")
                 .trim()
                 .to_string();
-            match run_capture("tailscale", &["status", "--json"]) {
+            match run_capture(&tailscale_program(), &["status", "--json"]) {
                 Ok((true, status_json, _)) => {
                     let parsed: Option<serde_json::Value> = serde_json::from_str(&status_json).ok();
                     let backend_state = parsed
@@ -1515,15 +1605,24 @@ pub(crate) fn run_diagnostics_blocking() -> DiagnosticsReport {
             }
         }
         _ => {
+            let install_plan = tailscale_install_plan();
             checks.push(DiagnosticCheck {
                 id: "tailscale_cli".into(),
                 title: "Tailscale CLI & Login".into(),
                 status: "error".into(),
                 summary: "Tailscale CLI is not installed".into(),
-                detail: "Install Tailscale to reach Oxidite securely over HTTPS from mobile."
-                    .into(),
-                fix_id: Some("install_tailscale".into()),
-                fix_label: Some("Install Tailscale via winget".into()),
+                detail: match &install_plan {
+                    Ok(plan) => format!(
+                        "Install Tailscale to reach Oxidite securely over HTTPS from mobile. Runs: {}",
+                        plan.display_command
+                    ),
+                    Err(why) => why.clone(),
+                },
+                fix_id: install_plan.as_ref().ok().map(|_| "install_tailscale".into()),
+                fix_label: install_plan
+                    .as_ref()
+                    .ok()
+                    .map(|plan| format!("Install Tailscale via {}", plan.method)),
             });
         }
     }
@@ -1568,7 +1667,7 @@ pub(crate) fn run_diagnostics_blocking() -> DiagnosticsReport {
         });
     }
 
-    // 4. Native Rust GPU Renderer (Zero WebView2 / Zero Chromium overhead)
+    // 4. Native Rust GPU renderer
     checks.push(DiagnosticCheck {
         id: "renderer".into(),
         title: "Native Rust GPU Renderer".into(),
@@ -1593,11 +1692,14 @@ pub(crate) fn fix_diagnostic_issue_with_state(
 ) -> FixActionResult {
     match issue_id {
         "start_gateway" => start_gateway_with_state(state),
-        "install_tailscale" => run_winget_install("Tailscale.Tailscale", "Tailscale"),
-        "install_webview2" => run_winget_install(
-            "Microsoft.EdgeWebView2Runtime",
-            "Microsoft Edge WebView2 Runtime",
-        ),
+        "install_tailscale" => match tailscale_install_plan() {
+            Ok(plan) => run_install_plan(&plan, "Tailscale"),
+            Err(message) => FixActionResult {
+                ok: false,
+                message,
+                output: String::new(),
+            },
+        },
         "connect_tailscale" => {
             let (ok, message, output, _st) = ensure_tailscale_connected_blocking();
             FixActionResult {
@@ -1617,36 +1719,6 @@ pub(crate) fn fix_diagnostic_issue_with_state(
         other => FixActionResult {
             ok: false,
             message: format!("Unknown diagnostic fix '{other}'"),
-            output: String::new(),
-        },
-    }
-}
-
-fn run_winget_install(pkg_id: &str, display_name: &str) -> FixActionResult {
-    match run_capture_timeout(
-        "winget",
-        &[
-            "install",
-            "--id",
-            pkg_id,
-            "-e",
-            "--accept-package-agreements",
-            "--accept-source-agreements",
-        ],
-        CMD_WINGET_TIMEOUT,
-    ) {
-        Ok((ok, out, err)) => FixActionResult {
-            ok,
-            message: if ok {
-                format!("Installed {display_name} via winget.")
-            } else {
-                format!("winget install failed for {display_name}.")
-            },
-            output: combine_out_err(&out, &err),
-        },
-        Err(e) => FixActionResult {
-            ok: false,
-            message: e,
             output: String::new(),
         },
     }
@@ -2148,25 +2220,29 @@ pub(crate) fn register_startup_task_blocking() -> StartupTaskState {
 }
 
 // ---------------------------------------------------------------------------
-// Prerequisites Check & User-Confirmed winget Installer
+// Prerequisites Check & User-Confirmed Installer (winget / Homebrew / Linux package manager)
 // ---------------------------------------------------------------------------
 pub(crate) fn check_prerequisites_blocking() -> PrerequisitesReport {
-    let winget_available = check_winget_available();
-
-    let ts_version = run_capture("tailscale", &["version"])
+    let ts_version = run_capture(&tailscale_program(), &["version"])
         .ok()
         .filter(|(ok, _, _)| *ok)
         .map(|(_, out, _)| out.lines().next().unwrap_or("installed").trim().to_string());
 
+    let plan = tailscale_install_plan();
+    let (install_method, install_command) = match &plan {
+        Ok(p) => (Some(p.method.to_string()), p.display_command.clone()),
+        Err(why) => (None, why.clone()),
+    };
+
     PrerequisitesReport {
-        winget_available,
+        installer_available: plan.is_ok(),
         items: vec![PrerequisiteStatus {
             id: "tailscale".into(),
             name: "Tailscale VPN & Serve (Private Phone Access)".into(),
             installed: ts_version.is_some(),
             version: ts_version,
-            winget_id: "Tailscale.Tailscale".into(),
-            winget_command: "winget install --id Tailscale.Tailscale -e --accept-package-agreements --accept-source-agreements".into(),
+            install_method,
+            install_command,
             required: false,
         }],
     }
@@ -2178,11 +2254,14 @@ pub(crate) fn install_prerequisites_blocking(targets: &[String]) -> FixActionRes
 
     for t in targets {
         let res = match t.as_str() {
-            "tailscale" => run_winget_install("Tailscale.Tailscale", "Tailscale"),
-            "webview2" => run_winget_install(
-                "Microsoft.EdgeWebView2Runtime",
-                "Microsoft Edge WebView2 Runtime",
-            ),
+            "tailscale" => match tailscale_install_plan() {
+                Ok(plan) => run_install_plan(&plan, "Tailscale"),
+                Err(message) => FixActionResult {
+                    ok: false,
+                    message,
+                    output: String::new(),
+                },
+            },
             _ => continue,
         };
         if !res.ok {
@@ -2433,9 +2512,17 @@ pub(crate) fn maybe_run_cli_setup() -> bool {
 
     println!("Missing Oxidite prerequisites:");
     for item in &missing {
-        println!("  - {} ({})", item.name, item.winget_command);
+        println!("  - {} ({})", item.name, item.install_command);
     }
-    print!("Install missing prerequisites via winget now? [y/N]: ");
+    if !report.installer_available {
+        println!("Automatic installation is not available on this system; use the command above.");
+        return true;
+    }
+    let method = missing
+        .iter()
+        .find_map(|i| i.install_method.clone())
+        .unwrap_or_default();
+    print!("Install missing prerequisites via {method} now? [y/N]: ");
     let _ = std::io::stdout().flush();
 
     let mut answer = String::new();
