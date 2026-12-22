@@ -3463,7 +3463,7 @@ impl ConsoleApp {
                 )
                 .show(ctx, |ui| {
                     ui.label(
-                        RichText::new("Oxidite Console runs natively in pure Rust with zero WebView2 runtime required. Tailscale is recommended for private phone access.")
+                        RichText::new("Oxidite Console renders natively in Rust. Tailscale is recommended for private phone access.")
                             .size(12.5)
                             .color(p.text_secondary),
                     );
@@ -3475,7 +3475,7 @@ impl ConsoleApp {
                             let sub = item
                                 .version
                                 .clone()
-                                .unwrap_or_else(|| item.winget_id.clone());
+                                .unwrap_or_else(|| item.install_command.clone());
                             phone_step_row(
                                 ui,
                                 &item.name,
@@ -3500,15 +3500,22 @@ impl ConsoleApp {
                             if styled_button(ui, "Close", p.bg_btn, p.text, p.border).clicked() {
                                 close_clicked = true;
                             }
-                            if !missing.is_empty() && rep.winget_available {
+                            if !missing.is_empty() && rep.installer_available {
+                                let install_label = if self.prereq_busy {
+                                    "Installing...".to_string()
+                                } else {
+                                    format!(
+                                        "Install via {}",
+                                        rep.items
+                                            .iter()
+                                            .find_map(|i| i.install_method.clone())
+                                            .unwrap_or_else(|| "package manager".into())
+                                    )
+                                };
                                 ui.add_enabled_ui(!self.prereq_busy, |ui| {
                                     if styled_button(
                                         ui,
-                                        if self.prereq_busy {
-                                            "Installing..."
-                                        } else {
-                                            "Install via winget"
-                                        },
+                                        &install_label,
                                         p.accent,
                                         p.accent_text,
                                         p.accent,

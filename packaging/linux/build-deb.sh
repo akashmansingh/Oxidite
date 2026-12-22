@@ -19,6 +19,7 @@ GATEWAY_BIN="${OXIDITED_BIN:-target/release/oxidited}"
 CONSOLE_BIN="${OXIDITE_CONSOLE_BIN:-target/release/oxidite-console}"
 ICON_512="crates/oxidite-console/icons/icon-512.png"
 ICON_192="crates/oxidite-console/icons/icon-192.png"
+ICON_SVG="crates/oxidite-console/icons/icon.svg"
 
 [ -f "$GATEWAY_BIN" ] || { echo "Missing gateway binary: $GATEWAY_BIN" >&2; exit 1; }
 [ -f "$CONSOLE_BIN" ] || { echo "Missing console binary: $CONSOLE_BIN" >&2; exit 1; }
@@ -37,6 +38,7 @@ mkdir -p \
     "${PKG_ROOT}/usr/share/applications" \
     "${PKG_ROOT}/usr/share/icons/hicolor/512x512/apps" \
     "${PKG_ROOT}/usr/share/icons/hicolor/192x192/apps" \
+    "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps" \
     "${PKG_ROOT}/usr/lib/systemd/user" \
     "${PKG_ROOT}/usr/share/doc/oxidite"
 
@@ -44,6 +46,7 @@ install -m 0755 "$GATEWAY_BIN" "${PKG_ROOT}/usr/bin/oxidited"
 install -m 0755 "$CONSOLE_BIN" "${PKG_ROOT}/usr/bin/oxidite-console"
 [ -f "$ICON_512" ] && install -m 0644 "$ICON_512" "${PKG_ROOT}/usr/share/icons/hicolor/512x512/apps/oxidite.png"
 [ -f "$ICON_192" ] && install -m 0644 "$ICON_192" "${PKG_ROOT}/usr/share/icons/hicolor/192x192/apps/oxidite.png"
+[ -f "$ICON_SVG" ] && install -m 0644 "$ICON_SVG" "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps/oxidite.svg"
 [ -f "README.md" ] && install -m 0644 "README.md" "${PKG_ROOT}/usr/share/doc/oxidite/README.md"
 [ -f "docs/CHANGELOG.md" ] && install -m 0644 "docs/CHANGELOG.md" "${PKG_ROOT}/usr/share/doc/oxidite/CHANGELOG.md"
 [ -f "LICENSE" ] && install -m 0644 "LICENSE" "${PKG_ROOT}/usr/share/doc/oxidite/copyright"
@@ -58,6 +61,8 @@ Terminal=false
 Type=Application
 Categories=Development;System;TerminalEmulator;
 StartupNotify=true
+# Must equal the window app id set by oxidite-console so the dock uses this entry's icon.
+StartupWMClass=oxidite-console
 DESKTOP
 chmod 0644 "${PKG_ROOT}/usr/share/applications/oxidite-console.desktop"
 
