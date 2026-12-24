@@ -116,7 +116,8 @@ impl SessionManager {
         id: SessionId,
         raw: &str,
     ) -> std::result::Result<Option<String>, UnknownSession> {
-        if !self.sessions.read().contains_key(&id) {
+        let sessions = self.sessions.read();
+        if !sessions.contains_key(&id) {
             return Err(UnknownSession);
         }
         let clean = sanitize_session_label(raw);

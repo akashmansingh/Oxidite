@@ -62,17 +62,20 @@ impl SessionLog {
     /// Replays logged bytes across a given offset range [from, to).
     pub fn replay_range(&self, from: Offset, to: Option<Offset>) -> Vec<u8> {
         let mut out = Vec::new();
+        let mut effective_from = from;
 
-        // If starting from before compacted segments, seed from snapshot
+        // If starting from before compacted segments, seed from snapshot (only if within `to`).
         if let Some((snap_offset, ref snap_bytes)) = self.snapshot_checkpoint
             && from <= snap_offset
+            && to.is_none_or(|limit| limit >= snap_offset)
         {
             out.extend_from_slice(snap_bytes);
+            effective_from = snap_offset;
         }
 
         for seg in &self.segments {
             let seg_end = seg.start_offset + seg.bytes.len() as u64;
-            if seg_end <= from {
+            if seg_end <= effective_from {
                 continue;
             }
             if let Some(limit) = to
@@ -81,8 +84,8 @@ impl SessionLog {
                 break;
             }
 
-            let start_idx = if from > seg.start_offset {
-                (from - seg.start_offset) as usize
+            let start_idx = if effective_from > seg.start_offset {
+                (effective_from - seg.start_offset) as usize
             } else {
                 0
             };
@@ -181,5 +184,22 @@ mod tests {
         let cast = log.export_asciicast(80, 24);
         assert!(cast.contains("\"version\":2"));
         assert!(cast.contains("echo test"));
+    }
+
+    #[test]
+    fn test_compaction_straddling_segment_does_not_duplicate_prefix() {
+        let sid = SessionId::new_v4();
+        let mut log = SessionLog::new(sid, 64);
+        // Single segment spanning offsets [0, 10)
+        log.append(0, b"0123456789", 1000);
+        // Compact at offset 4 -> segment [0, 10) is retained because end 10 > 4
+        log.compact(4, b"[SNAP4]".to_vec());
+
+        // Asking for [0, None) must emit snapshot + bytes [4, 10), never [0, 4) twice.
+        assert_eq!(log.replay_range(0, None), b"[SNAP4]456789");
+        // Asking for [0, Some(3)) stops before snapshot offset 4, so must not emit SNAP4.
+        assert_eq!(log.replay_range(0, Some(3)), b"012");
+        // Asking for [4, Some(8)) emits snapshot + [4, 8).
+        assert_eq!(log.replay_range(4, Some(8)), b"[SNAP4]4567");
     }
 }

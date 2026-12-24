@@ -1081,13 +1081,16 @@ async fn handle_ws(
                                     })
                                     .await;
                             } else {
+                                let mut next_offset = last_offset.unwrap_or(0);
                                 for chunk in attach_res.replay_chunks {
+                                    let chunk_len = chunk.len() as u64;
                                     let _ = server_tx
                                         .send(ServerMsg::Output {
-                                            offset: last_offset.unwrap_or(0),
+                                            offset: next_offset,
                                             bytes: chunk,
                                         })
                                         .await;
+                                    next_offset = next_offset.saturating_add(chunk_len);
                                 }
                             }
 

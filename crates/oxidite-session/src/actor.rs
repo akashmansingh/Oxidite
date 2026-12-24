@@ -13,6 +13,7 @@ use tokio::time::Instant;
 
 pub const HIGH_WATERMARK: usize = 1024 * 1024; // 1 MiB
 pub const LOW_WATERMARK: usize = 256 * 1024; // 256 KiB
+pub const MAX_OUTPUT_FRAME_BYTES: usize = 64 * 1024; // 64 KiB wire protocol frame cap
 /// Multi-hour default suspension threshold (6 hours) only triggered when zero clients are
 /// attached AND no session activity has occurred for the full window.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
@@ -42,6 +43,7 @@ pub struct SessionActor {
     pub clients: HashMap<u64, ClientInfo>,
     pub next_client_id: u64,
     pub writer_unacked_bytes: usize,
+    writer_paused: bool,
     pub high_watermark: usize,
     pub low_watermark: usize,
     pub detached_at: Option<Instant>,
@@ -142,6 +144,7 @@ impl SessionActor {
             clients: HashMap::new(),
             next_client_id: 1,
             writer_unacked_bytes: 0,
+            writer_paused: false,
             high_watermark: HIGH_WATERMARK,
             low_watermark: LOW_WATERMARK,
             detached_at: None,
@@ -190,6 +193,11 @@ impl SessionActor {
     fn apply_writer_ack(&mut self, unacked: usize) {
         let progressed = unacked < self.writer_unacked_bytes;
         self.writer_unacked_bytes = unacked;
+        if unacked >= self.high_watermark {
+            self.writer_paused = true;
+        } else if unacked <= self.low_watermark {
+            self.writer_paused = false;
+        }
         if progressed {
             self.stalled_since = None;
         }
@@ -198,6 +206,7 @@ impl SessionActor {
 
     fn reset_writer_backpressure(&mut self) {
         self.writer_unacked_bytes = 0;
+        self.writer_paused = false;
         self.stalled_since = None;
     }
 
@@ -343,7 +352,13 @@ impl SessionActor {
                                     self.reset_writer_backpressure();
                                     AttachMode::Writer
                                 }
-                                AttachMode::Viewer => AttachMode::Viewer,
+                                AttachMode::Viewer => {
+                                    if self.active_writer == Some(cid) {
+                                        self.active_writer = None;
+                                        self.reset_writer_backpressure();
+                                    }
+                                    AttachMode::Viewer
+                                }
                             };
 
                             let head = self.replay.head_offset();
@@ -364,13 +379,20 @@ impl SessionActor {
 
                             let attach_res = if let Some(last) = last_offset {
                                 if last >= tail && last <= head {
-                                    let chunk = self.replay.get_from(last).unwrap_or_default();
+                                    let raw = self.replay.get_from(last).unwrap_or_default();
+                                    let replay_chunks = if raw.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        raw.chunks(MAX_OUTPUT_FRAME_BYTES)
+                                            .map(<[u8]>::to_vec)
+                                            .collect()
+                                    };
                                     AttachResult {
                                         client_id: cid,
                                         mode: actual_mode,
                                         start: ReplayStart::Replay { from: last },
                                         snapshot: None,
-                                        replay_chunks: vec![chunk],
+                                        replay_chunks,
                                         current_offset: head,
                                         rx: self.client_tx.subscribe(),
                                     }
@@ -421,6 +443,9 @@ impl SessionActor {
                             client.last_acked_offset = head;
                             client.unacked_bytes = 0;
                             client.is_stalled = false;
+                            if self.active_writer == Some(client_id) {
+                                self.reset_writer_backpressure();
+                            }
 
                             let snapshot_bytes =
                                 oxidite_vt::snapshot::serialize_snapshot(&self.terminal);
@@ -436,14 +461,16 @@ impl SessionActor {
                         }
                         ActorCmd::TakeoverWriter { client_id, resp } => {
                             self.last_activity_at = Instant::now();
-                            if let Some(prev_cid) = self.active_writer
-                                && prev_cid != client_id
-                                && let Some(prev) = self.clients.get_mut(&prev_cid)
-                            {
-                                prev.mode = AttachMode::Viewer;
-                            }
-                            if let Some(client) = self.clients.get_mut(&client_id) {
-                                client.mode = AttachMode::Writer;
+                            if self.clients.contains_key(&client_id) {
+                                if let Some(prev_cid) = self.active_writer
+                                    && prev_cid != client_id
+                                    && let Some(prev) = self.clients.get_mut(&prev_cid)
+                                {
+                                    prev.mode = AttachMode::Viewer;
+                                }
+                                if let Some(client) = self.clients.get_mut(&client_id) {
+                                    client.mode = AttachMode::Writer;
+                                }
                                 self.active_writer = Some(client_id);
                                 self.reset_writer_backpressure();
                                 self.broadcast_presence();
@@ -490,20 +517,26 @@ impl SessionActor {
                         }
                         ActorCmd::Ack { client_id, offset } => {
                             let head = self.replay.head_offset();
+                            let clamped = offset.min(head);
                             if let Some(cid) = client_id {
+                                let mut accepted = false;
                                 if let Some(client) = self.clients.get_mut(&cid) {
-                                    client.last_acked_offset = offset;
-                                    client.unacked_bytes = (head.saturating_sub(offset)) as usize;
-                                    if client.is_stalled && client.unacked_bytes < self.low_watermark {
+                                    if clamped <= client.last_acked_offset {
+                                        continue;
+                                    }
+                                    client.last_acked_offset = clamped;
+                                    client.unacked_bytes = (head.saturating_sub(clamped)) as usize;
+                                    if client.is_stalled && client.unacked_bytes <= self.low_watermark {
                                         client.is_stalled = false;
                                     }
+                                    accepted = true;
                                 }
-                                if self.active_writer == Some(cid) {
-                                    self.apply_writer_ack((head.saturating_sub(offset)) as usize);
+                                if accepted && self.active_writer == Some(cid) {
+                                    self.apply_writer_ack((head.saturating_sub(clamped)) as usize);
                                 }
                             } else {
                                 // Default / legacy fallback
-                                self.apply_writer_ack((head.saturating_sub(offset)) as usize);
+                                self.apply_writer_ack((head.saturating_sub(clamped)) as usize);
                             }
                         }
                         ActorCmd::Detach { client_id } => {
@@ -560,9 +593,10 @@ impl SessionActor {
                         }
                     }
                 }
-                // Invariant: Flow control throttles ONLY when an active writer exceeds high_watermark.
+                // Invariant: Flow control throttles ONLY when an active writer exceeds high_watermark,
+                // resuming once acks drain unacked bytes to or below low_watermark (hysteresis).
                 // Detached or viewer-only sessions drain freely without deadlocking background shells.
-                event_opt = backend_events.recv(), if self.active_writer.is_none() || self.writer_unacked_bytes < self.high_watermark => {
+                event_opt = backend_events.recv(), if self.active_writer.is_none() || !self.writer_paused => {
                     let Some(event) = event_opt else {
                         if !self.state.is_terminal() {
                             self.state = SessionState::Exited { code: None };
@@ -574,14 +608,20 @@ impl SessionActor {
                         BackendEvent::Output(mut bytes) => {
                             const MAX_COALESCE_BYTES: usize = 32 * 1024;
                             let mut trailing_event: Option<BackendEvent> = None;
+                            let mut trailing_output: Option<Vec<u8>> = None;
 
-                            // Coalesce immediately-queued burst chunks (up to 32 KiB) so high-throughput
-                            // commands produce far fewer WS/broadcast frames without adding latency to
-                            // interactive keystroke echoes.
+                            // Coalesce immediately-queued burst chunks up to MAX_OUTPUT_FRAME_BYTES
+                            // so high-throughput commands produce fewer frames without violating the
+                            // 64 KiB wire frame cap or adding latency to interactive echoes.
                             while bytes.len() < MAX_COALESCE_BYTES {
                                 match backend_events.try_recv() {
                                     Ok(BackendEvent::Output(more)) => {
-                                        bytes.extend_from_slice(&more);
+                                        if bytes.len().saturating_add(more.len()) <= MAX_OUTPUT_FRAME_BYTES {
+                                            bytes.extend_from_slice(&more);
+                                        } else {
+                                            trailing_output = Some(more);
+                                            break;
+                                        }
                                     }
                                     Ok(other) => {
                                         trailing_event = Some(other);
@@ -591,40 +631,71 @@ impl SessionActor {
                                 }
                             }
 
-                            self.last_activity_at = Instant::now();
-                            let start_offset = self.replay.head_offset();
-                            self.replay.append(&bytes);
-                            // Feed persistent VT parser so escape sequences split across reads stay intact.
-                            self.parser.advance(&mut self.terminal, &bytes);
-                            self.sync_osc_cwd();
-
-                            // If ConPTY/shell queries cursor position report (ESC [ 6 n),
-                            // reply immediately with the real cursor position.
-                            if bytes.windows(4).any(|w| w == b"\x1b[6n") {
-                                let row = self.terminal.grid.cursor.row + 1;
-                                let col = self.terminal.grid.cursor.col + 1;
-                                let cpr = format!("\x1b[{row};{col}R");
-                                let _ = self.backend.write(cpr.as_bytes()).await;
+                            let mut batches = vec![bytes];
+                            if let Some(extra) = trailing_output {
+                                batches.push(extra);
                             }
 
-                            if self.active_writer.is_some() {
-                                self.writer_unacked_bytes += bytes.len();
-                                self.update_stall_timer();
-                            }
+                            for batch in batches {
+                                let frames: Vec<Vec<u8>> = if batch.len() <= MAX_OUTPUT_FRAME_BYTES {
+                                    vec![batch]
+                                } else {
+                                    batch
+                                        .chunks(MAX_OUTPUT_FRAME_BYTES)
+                                        .map(<[u8]>::to_vec)
+                                        .collect()
+                                };
 
-                            // Update each client's unacked tracking
-                            for client in self.clients.values_mut() {
-                                client.unacked_bytes += bytes.len();
-                                if client.mode == AttachMode::Viewer && client.unacked_bytes > self.high_watermark {
-                                    // Mark slow viewer as stalled. It does not block the session!
-                                    client.is_stalled = true;
+                                for frame in frames {
+                                    self.last_activity_at = Instant::now();
+                                    let start_offset = self.replay.head_offset();
+                                    self.replay.append(&frame);
+                                    // Feed persistent VT parser so escape sequences split across reads stay intact.
+                                    self.parser.advance(&mut self.terminal, &frame);
+                                    self.sync_osc_cwd();
+
+                                    // If a local ConPTY/shell queries cursor position report (ESC [ 6 n),
+                                    // reply with the real cursor position under a short timeout.
+                                    if self.backend.is_local()
+                                        && frame.windows(4).any(|w| w == b"\x1b[6n")
+                                    {
+                                        let row = self.terminal.grid.cursor.row + 1;
+                                        let col = self.terminal.grid.cursor.col + 1;
+                                        let cpr = format!("\x1b[{row};{col}R");
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(250),
+                                            self.backend.write(cpr.as_bytes()),
+                                        )
+                                        .await;
+                                    }
+
+                                    if self.active_writer.is_some() {
+                                        self.writer_unacked_bytes =
+                                            self.writer_unacked_bytes.saturating_add(frame.len());
+                                        if self.writer_unacked_bytes >= self.high_watermark {
+                                            self.writer_paused = true;
+                                        }
+                                        self.update_stall_timer();
+                                    }
+
+                                    // Update each client's unacked tracking
+                                    for client in self.clients.values_mut() {
+                                        client.unacked_bytes =
+                                            client.unacked_bytes.saturating_add(frame.len());
+                                        if client.mode == AttachMode::Viewer
+                                            && client.unacked_bytes > self.high_watermark
+                                        {
+                                            // Mark slow viewer as stalled. It does not block the session!
+                                            client.is_stalled = true;
+                                        }
+                                    }
+
+                                    let _ = self.client_tx.send(ServerMsg::Output {
+                                        offset: start_offset,
+                                        bytes: frame,
+                                    });
                                 }
                             }
-
-                            let _ = self.client_tx.send(ServerMsg::Output {
-                                offset: start_offset,
-                                bytes,
-                            });
 
                             if let Some(ev) = trailing_event {
                                 match ev {
@@ -1220,5 +1291,193 @@ mod tests {
         tx.send(ActorCmd::Kill).await.unwrap();
         let join_res = tokio::time::timeout(Duration::from_secs(2), actor_handle).await;
         assert!(join_res.is_ok(), "Kill stalled on blocked write");
+    }
+
+    #[tokio::test]
+    async fn test_ack_ignores_non_monotonic_offsets_and_uses_hysteresis() {
+        let (backend, out_tx, _killed) = DummyBackend::new();
+        let (tx, rx) = mpsc::channel(64);
+        let (mut actor, _client_tx) = SessionActor::new(
+            SessionId::new_v4(),
+            TermSize { rows: 24, cols: 80 },
+            Box::new(backend),
+            rx,
+        );
+        actor.high_watermark = 100;
+        actor.low_watermark = 40;
+        let actor_handle = tokio::spawn(actor.run());
+
+        // Attach writer at offset 0.
+        let (attach_tx, attach_rx) = oneshot::channel();
+        tx.send(ActorCmd::Attach {
+            mode: AttachMode::Writer,
+            last_offset: Some(0),
+            client_id: Some(1),
+            resp: attach_tx,
+        })
+        .await
+        .unwrap();
+        let mut attach = attach_rx.await.unwrap();
+
+        // Emit 120 bytes -> exceeds high_watermark (100), so writer pauses.
+        out_tx
+            .send(BackendEvent::Output(vec![b'a'; 120]))
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(1), attach.rx.recv())
+            .await
+            .expect("first output should arrive")
+            .unwrap();
+        assert!(matches!(msg, ServerMsg::Output { offset: 0, .. }));
+
+        // Emit another 10 bytes — must stay paused until ack drains to <= low_watermark (40).
+        out_tx
+            .send(BackendEvent::Output(vec![b'b'; 10]))
+            .await
+            .unwrap();
+        let paused = tokio::time::timeout(Duration::from_millis(80), attach.rx.recv()).await;
+        assert!(
+            paused.is_err(),
+            "writer must remain paused above high_watermark"
+        );
+
+        // Ack to 60 -> unacked=60 (between low=40 and high=100), must stay paused due to hysteresis.
+        tx.send(ActorCmd::Ack {
+            client_id: Some(1),
+            offset: 60,
+        })
+        .await
+        .unwrap();
+        let still_paused = tokio::time::timeout(Duration::from_millis(80), attach.rx.recv()).await;
+        assert!(
+            still_paused.is_err(),
+            "writer must remain paused until unacked drops to <= low_watermark"
+        );
+
+        // Stale non-monotonic Ack (offset=10 < last_acked=60) must be ignored.
+        tx.send(ActorCmd::Ack {
+            client_id: Some(1),
+            offset: 10,
+        })
+        .await
+        .unwrap();
+        // Ack to 90 -> unacked=30 <= low_watermark (40), resumes.
+        tx.send(ActorCmd::Ack {
+            client_id: Some(1),
+            offset: 90,
+        })
+        .await
+        .unwrap();
+        let resumed = tokio::time::timeout(Duration::from_secs(1), attach.rx.recv())
+            .await
+            .expect("writer should resume at low_watermark")
+            .unwrap();
+        assert!(matches!(resumed, ServerMsg::Output { offset: 120, .. }));
+
+        tx.send(ActorCmd::Kill).await.unwrap();
+        actor_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_attach_replay_chunks_to_64kib() {
+        let (backend, out_tx, _killed) = DummyBackend::new();
+        let (tx, rx) = mpsc::channel(32);
+        let (actor, _) = SessionActor::new(
+            SessionId::new_v4(),
+            TermSize { rows: 24, cols: 80 },
+            Box::new(backend),
+            rx,
+        );
+        let actor_handle = tokio::spawn(actor.run());
+
+        // Emit 150 KiB in one burst while detached so replay holds > 2 frames.
+        out_tx
+            .send(BackendEvent::Output(vec![b'z'; 150 * 1024]))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (resp_tx, resp_rx) = oneshot::channel();
+        tx.send(ActorCmd::Attach {
+            mode: AttachMode::Viewer,
+            last_offset: Some(0),
+            client_id: Some(1),
+            resp: resp_tx,
+        })
+        .await
+        .unwrap();
+        let res = resp_rx.await.unwrap();
+        assert!(matches!(res.start, ReplayStart::Replay { from: 0 }));
+        assert_eq!(res.replay_chunks.len(), 3);
+        assert!(
+            res.replay_chunks
+                .iter()
+                .all(|c| c.len() <= MAX_OUTPUT_FRAME_BYTES)
+        );
+        let total: usize = res.replay_chunks.iter().map(Vec::len).sum();
+        assert_eq!(total, 150 * 1024);
+
+        tx.send(ActorCmd::Kill).await.unwrap();
+        actor_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_viewer_reattach_and_unknown_takeover() {
+        let (backend, _out_tx, _killed) = DummyBackend::new();
+        let (tx, rx) = mpsc::channel(32);
+        let (actor, _) = SessionActor::new(
+            SessionId::new_v4(),
+            TermSize { rows: 24, cols: 80 },
+            Box::new(backend),
+            rx,
+        );
+        let actor_handle = tokio::spawn(actor.run());
+
+        // Client 1 attaches as Writer.
+        let (r1, rx1) = oneshot::channel();
+        tx.send(ActorCmd::Attach {
+            mode: AttachMode::Writer,
+            last_offset: None,
+            client_id: Some(1),
+            resp: r1,
+        })
+        .await
+        .unwrap();
+        let _ = rx1.await.unwrap();
+
+        // TakeoverWriter with unknown client 99 must return false AND keep client 1 as active writer.
+        let (tk, tk_rx) = oneshot::channel();
+        tx.send(ActorCmd::TakeoverWriter {
+            client_id: 99,
+            resp: tk,
+        })
+        .await
+        .unwrap();
+        assert!(!tk_rx.await.unwrap());
+        let (w_tx, w_rx) = oneshot::channel();
+        tx.send(ActorCmd::GetActiveWriter { resp: w_tx })
+            .await
+            .unwrap();
+        assert_eq!(w_rx.await.unwrap(), Some(1));
+
+        // Client 1 re-attaching as Viewer must clear active_writer.
+        let (r2, rx2) = oneshot::channel();
+        tx.send(ActorCmd::Attach {
+            mode: AttachMode::Viewer,
+            last_offset: None,
+            client_id: Some(1),
+            resp: r2,
+        })
+        .await
+        .unwrap();
+        let _ = rx2.await.unwrap();
+        let (w_tx2, w_rx2) = oneshot::channel();
+        tx.send(ActorCmd::GetActiveWriter { resp: w_tx2 })
+            .await
+            .unwrap();
+        assert_eq!(w_rx2.await.unwrap(), None);
+
+        tx.send(ActorCmd::Kill).await.unwrap();
+        actor_handle.await.unwrap();
     }
 }
