@@ -79,18 +79,24 @@ impl SessionDirectory for InMemoryDirectory {
         }
 
         let mut token = self.token_gen.write();
-        *token += 1;
+        *token = token
+            .checked_add(1)
+            .ok_or_else(|| DirectoryError::Storage("Fencing token overflow".into()))?;
+        let expires_at = now
+            .checked_add(ttl)
+            .ok_or_else(|| DirectoryError::Storage("Lease TTL overflow".into()))?;
         let lease = Lease {
             session,
             node,
             fencing_token: *token,
-            expires_at: now + ttl,
+            expires_at,
         };
         leases.insert(session, lease.clone());
         Ok(lease)
     }
 
     async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<Lease> {
+        let now = Instant::now();
         let mut leases = self.leases.write();
         let existing = leases
             .get_mut(&lease.session)
@@ -102,8 +108,13 @@ impl SessionDirectory for InMemoryDirectory {
                 got: lease.fencing_token,
             });
         }
+        if existing.expires_at <= now || existing.node != lease.node {
+            return Err(DirectoryError::LeaseNotFound(lease.session));
+        }
 
-        existing.expires_at = Instant::now() + ttl;
+        existing.expires_at = now
+            .checked_add(ttl)
+            .ok_or_else(|| DirectoryError::Storage("Lease TTL overflow".into()))?;
         Ok(existing.clone())
     }
 
@@ -270,5 +281,26 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn test_in_memory_directory_rejects_expired_and_wrong_owner_renew() {
+        let dir = InMemoryDirectory::new();
+        let sid = SessionId::new_v4();
+        let lease = dir
+            .claim(sid, "node-1".into(), Duration::from_millis(20))
+            .await
+            .unwrap();
+
+        let mut wrong_owner = lease.clone();
+        wrong_owner.node = "node-2".into();
+        assert!(
+            dir.renew(&wrong_owner, Duration::from_secs(60))
+                .await
+                .is_err()
+        );
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(dir.renew(&lease, Duration::from_secs(60)).await.is_err());
     }
 }

@@ -117,25 +117,36 @@ impl SessionDirectory for PostgresDirectory {
             return Err(DirectoryError::AlreadyClaimed(session));
         };
         let fencing_token = token_from_db(row.try_get("fencing_token").map_err(storage)?)?;
+        let expires_at = Instant::now()
+            .checked_add(ttl)
+            .ok_or_else(|| DirectoryError::Storage("Lease TTL overflow".into()))?;
         Ok(Lease {
             session,
             node,
             fencing_token,
-            expires_at: Instant::now() + ttl,
+            expires_at,
         })
     }
 
     async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<Lease> {
+        let sent_at = Instant::now();
+        let expires_at = sent_at
+            .checked_add(ttl)
+            .ok_or_else(|| DirectoryError::Storage("Lease TTL overflow".into()))?;
         let token = token_to_db(lease.fencing_token)?;
         let updated = sqlx::query(
             "UPDATE session_leases
                 SET expires_at = NOW() + make_interval(secs => $3)
-              WHERE session_id = $1 AND fencing_token = $2
+              WHERE session_id = $1
+                AND fencing_token = $2
+                AND node_id = $4
+                AND expires_at > NOW()
           RETURNING node_id",
         )
         .bind(lease.session)
         .bind(token)
         .bind(ttl.as_secs_f64())
+        .bind(&lease.node)
         .fetch_optional(&self.pool)
         .await
         .map_err(storage)?;
@@ -145,16 +156,18 @@ impl SessionDirectory for PostgresDirectory {
                 session: lease.session,
                 node: row.try_get("node_id").map_err(storage)?,
                 fencing_token: lease.fencing_token,
-                expires_at: Instant::now() + ttl,
+                expires_at,
             });
         }
 
-        // Nothing matched: distinguish "no such lease" from "someone else holds it now".
-        let current = sqlx::query("SELECT fencing_token FROM session_leases WHERE session_id = $1")
-            .bind(lease.session)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(storage)?;
+        // Nothing matched: distinguish "no such/expired lease" from "someone else holds it now".
+        let current = sqlx::query(
+            "SELECT fencing_token FROM session_leases WHERE session_id = $1 AND expires_at > NOW()",
+        )
+        .bind(lease.session)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?;
         match current {
             None => Err(DirectoryError::LeaseNotFound(lease.session)),
             Some(row) => Err(DirectoryError::FencingMismatch {
