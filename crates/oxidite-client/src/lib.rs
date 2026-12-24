@@ -15,8 +15,11 @@ use thiserror::Error;
 
 pub use endpoint::{EndpointCandidate, EndpointProfile, SelectedEndpoint, TransportKind};
 pub use rest::{
-    ApiErrorResponse, DeviceRecord, GrantRecord, OverviewRecord, PaginatedEnvelope, RestClient,
-    SessionRecord,
+    ApiErrorResponse, CompleteResponse, CompletionItem, CreateShareResponse, DeviceRecord, FsEntry,
+    FsListResponse, FsReadResponse, GitBranchesResponse, GitChangesResponse, GitCommitSummary,
+    GitFileChange, GitOpResponse, GrantLifecycleState, GrantRecord, GrantStatusInfo, NodeRecord,
+    OverviewRecord, PaginatedEnvelope, RestClient, SessionRecord, ShellRecord, UserSettingsDto,
+    VersionRecord,
 };
 pub use session::{
     LinkState, SessionClientConfig, SessionClientHandle, SessionEvent, SessionTarget,

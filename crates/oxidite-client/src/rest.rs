@@ -135,15 +135,180 @@ pub struct EnrollResponse {
 pub struct NodeRecord {
     pub node_id: String,
     #[serde(default)]
-    pub address: String,
+    pub peer_url: String,
     #[serde(default)]
     pub healthy: bool,
+    #[serde(default)]
+    pub is_self: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ShellRecord {
     pub id: String,
     pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GrantLifecycleState {
+    Pending,
+    Consumed,
+    Expired,
+    Revoked,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GrantStatusInfo {
+    pub grant_id: String,
+    pub status: GrantLifecycleState,
+    pub expires_in_secs: u64,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub device_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserSettingsDto {
+    pub theme: String,
+    pub sync_with_os: bool,
+    pub dim_inactive_panes: bool,
+    pub font_family: String,
+    pub font_weight: String,
+    pub font_size: u16,
+    pub line_height: f32,
+    pub show_ligatures: bool,
+    pub cursor_style: String,
+    pub cursor_blink: bool,
+    pub gpu_rendering: bool,
+    pub tab_width_mode: String,
+    pub tab_spacing: u16,
+    pub new_tab_position: String,
+    pub always_show_tabs: bool,
+    pub use_active_title: bool,
+    pub pane_animations: bool,
+    pub trim_paste_whitespace: bool,
+    pub auto_copy_selection: bool,
+    pub word_delimiters: String,
+    pub snap_to_grid: bool,
+    pub ctrl_scroll_zoom: bool,
+    pub detect_urls: bool,
+}
+
+impl Default for UserSettingsDto {
+    fn default() -> Self {
+        Self {
+            theme: "onyx".to_string(),
+            sync_with_os: false,
+            dim_inactive_panes: false,
+            font_family: "JetBrains Mono".to_string(),
+            font_weight: "normal".to_string(),
+            font_size: 14,
+            line_height: 1.2,
+            show_ligatures: false,
+            cursor_style: "block".to_string(),
+            cursor_blink: true,
+            gpu_rendering: true,
+            tab_width_mode: "equal".to_string(),
+            tab_spacing: 6,
+            new_tab_position: "afterLast".to_string(),
+            always_show_tabs: true,
+            use_active_title: true,
+            pane_animations: true,
+            trim_paste_whitespace: true,
+            auto_copy_selection: false,
+            word_delimiters: "/\\()\"'-.,:;<>~!@#$%^&*|+=[]{}~?|".to_string(),
+            snap_to_grid: true,
+            ctrl_scroll_zoom: true,
+            detect_urls: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FsListResponse {
+    pub root: String,
+    pub entries: Vec<FsEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FsReadResponse {
+    pub path: String,
+    pub name: String,
+    pub content: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitFileChange {
+    pub path: String,
+    pub add: u32,
+    pub del: u32,
+    pub staged: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GitChangesResponse {
+    pub is_repo: bool,
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub ahead: u32,
+    #[serde(default)]
+    pub behind: u32,
+    #[serde(default)]
+    pub files: Vec<GitFileChange>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitCommitSummary {
+    pub hash: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GitBranchesResponse {
+    pub is_repo: bool,
+    #[serde(default)]
+    pub current: String,
+    #[serde(default)]
+    pub branches: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitOpResponse {
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompletionItem {
+    pub value: String,
+    pub display: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompleteResponse {
+    pub replace_start: usize,
+    pub replace_end: usize,
+    pub candidates: Vec<CompletionItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateShareResponse {
+    pub token: String,
+    pub mode: String,
+    pub expires_in_secs: u64,
 }
 
 /// Async REST client targeting one Oxidite gateway endpoint.
@@ -332,7 +497,287 @@ impl RestClient {
     }
 
     pub async fn list_shells(&self) -> Result<Vec<ShellRecord>, ClientError> {
-        self.get_json("/api/v1/shells").await
+        self.get_json("/api/v1/runtime/shells").await
+    }
+
+    pub async fn admin_shutdown(&self) -> Result<(), ClientError> {
+        let (status, body) = self
+            .request_raw("POST", "/api/v1/admin/shutdown", None, true)
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn suspend_session(&self, session_id: &str) -> Result<(), ClientError> {
+        let path = format!("/api/v1/sessions/{}/suspend", encode_path_seg(session_id));
+        let (status, body) = self.request_raw("POST", &path, None, true).await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn create_share(
+        &self,
+        session_id: &str,
+        mode: &str,
+        ttl_secs: u64,
+    ) -> Result<CreateShareResponse, ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            mode: &'a str,
+            ttl_secs: u64,
+        }
+        let path = format!("/api/v1/sessions/{}/share", encode_path_seg(session_id));
+        self.post_json(&path, &Body { mode, ttl_secs }).await
+    }
+
+    pub async fn grant_status(&self, grant_id: &str) -> Result<GrantStatusInfo, ClientError> {
+        let path = format!("/api/v1/devices/grant/{}", encode_path_seg(grant_id));
+        self.get_json(&path).await
+    }
+
+    pub async fn revoke_grant(&self, grant_id: &str) -> Result<(), ClientError> {
+        let path = format!("/api/v1/devices/grant/{}", encode_path_seg(grant_id));
+        let (status, body) = self.request_raw("DELETE", &path, None, true).await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn get_settings(&self) -> Result<UserSettingsDto, ClientError> {
+        self.get_json("/api/v1/settings").await
+    }
+
+    pub async fn put_settings(
+        &self,
+        settings: &UserSettingsDto,
+    ) -> Result<UserSettingsDto, ClientError> {
+        let (status, body) = self
+            .request_json("PUT", "/api/v1/settings", Some(settings), true)
+            .await?;
+        if (200..300).contains(&status) {
+            serde_json::from_slice(&body).map_err(ClientError::Json)
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn complete(
+        &self,
+        session_id: &str,
+        line: &str,
+        cursor: usize,
+    ) -> Result<CompleteResponse, ClientError> {
+        let path = format!(
+            "/api/v1/complete?session={}&line={}&cursor={cursor}",
+            encode_path_seg(session_id),
+            encode_path_seg(line),
+        );
+        self.get_json(&path).await
+    }
+
+    pub async fn fs_list(
+        &self,
+        session_id: &str,
+        dir: Option<&str>,
+    ) -> Result<FsListResponse, ClientError> {
+        let mut path = format!("/api/v1/fs/list?session={}", encode_path_seg(session_id));
+        if let Some(d) = dir {
+            path.push_str("&path=");
+            path.push_str(&encode_path_seg(d));
+        }
+        self.get_json(&path).await
+    }
+
+    pub async fn fs_read(
+        &self,
+        session_id: &str,
+        file_path: &str,
+    ) -> Result<FsReadResponse, ClientError> {
+        let path = format!(
+            "/api/v1/fs/read?session={}&path={}",
+            encode_path_seg(session_id),
+            encode_path_seg(file_path),
+        );
+        self.get_json(&path).await
+    }
+
+    pub async fn git_changes(&self, session_id: &str) -> Result<GitChangesResponse, ClientError> {
+        let path = format!(
+            "/api/v1/git/changes?session={}",
+            encode_path_seg(session_id)
+        );
+        self.get_json(&path).await
+    }
+
+    pub async fn git_diff(&self, session_id: &str, file_path: &str) -> Result<String, ClientError> {
+        let path = format!(
+            "/api/v1/git/diff?session={}&path={}",
+            encode_path_seg(session_id),
+            encode_path_seg(file_path),
+        );
+        let (status, body) = self.request_raw("GET", &path, None, true).await?;
+        if (200..300).contains(&status) {
+            Ok(String::from_utf8_lossy(&body).into_owned())
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn git_log(&self, session_id: &str) -> Result<Vec<GitCommitSummary>, ClientError> {
+        let path = format!("/api/v1/git/log?session={}", encode_path_seg(session_id));
+        self.get_json(&path).await
+    }
+
+    pub async fn git_branches(&self, session_id: &str) -> Result<GitBranchesResponse, ClientError> {
+        let path = format!(
+            "/api/v1/git/branches?session={}",
+            encode_path_seg(session_id)
+        );
+        self.get_json(&path).await
+    }
+
+    pub async fn git_stage(
+        &self,
+        session_id: &str,
+        paths: &[String],
+        staged: bool,
+    ) -> Result<(), ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            session: &'a str,
+            paths: &'a [String],
+            staged: bool,
+        }
+        let (status, body) = self
+            .request_json(
+                "POST",
+                "/api/v1/git/stage",
+                Some(&Body {
+                    session: session_id,
+                    paths,
+                    staged,
+                }),
+                true,
+            )
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn git_commit(
+        &self,
+        session_id: &str,
+        message: &str,
+        mode: &str,
+    ) -> Result<(), ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            session: &'a str,
+            message: &'a str,
+            mode: &'a str,
+        }
+        let (status, body) = self
+            .request_json(
+                "POST",
+                "/api/v1/git/commit",
+                Some(&Body {
+                    session: session_id,
+                    message,
+                    mode,
+                }),
+                true,
+            )
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn git_checkout(&self, session_id: &str, branch: &str) -> Result<(), ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            session: &'a str,
+            branch: &'a str,
+        }
+        let (status, body) = self
+            .request_json(
+                "POST",
+                "/api/v1/git/checkout",
+                Some(&Body {
+                    session: session_id,
+                    branch,
+                }),
+                true,
+            )
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn git_fetch(&self, session_id: &str) -> Result<(), ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            session: &'a str,
+        }
+        let (status, body) = self
+            .request_json(
+                "POST",
+                "/api/v1/git/fetch",
+                Some(&Body {
+                    session: session_id,
+                }),
+                true,
+            )
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn git_pull(&self, session_id: &str) -> Result<GitOpResponse, ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            session: &'a str,
+        }
+        self.post_json(
+            "/api/v1/git/pull",
+            &Body {
+                session: session_id,
+            },
+        )
+        .await
+    }
+
+    pub async fn git_push(&self, session_id: &str) -> Result<GitOpResponse, ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            session: &'a str,
+        }
+        self.post_json(
+            "/api/v1/git/push",
+            &Body {
+                session: session_id,
+            },
+        )
+        .await
     }
 
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {

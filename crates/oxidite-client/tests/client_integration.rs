@@ -1,9 +1,9 @@
 //! Integration tests exercising `oxidite-client` against a real in-process `oxidited` gateway.
 
 use oxidite_client::{
-    ClientError, EndpointCandidate, EndpointProfile, LinkState, RestClient, SessionClientConfig,
-    SessionClientHandle, SessionEvent, SessionTarget, TlsPolicy, TransportKind,
-    endpoint::race_endpoints,
+    ClientError, EndpointCandidate, EndpointProfile, GrantLifecycleState, LinkState, RestClient,
+    SessionClientConfig, SessionClientHandle, SessionEvent, SessionTarget, TlsPolicy,
+    TransportKind, endpoint::race_endpoints, rest::UserSettingsDto,
 };
 use oxidite_proto::{AttachMode, BackendSpec, ErrorCode, ReplayStart, TermSize};
 use oxidite_server::{AppState, create_app};
@@ -53,14 +53,41 @@ async fn rest_client_overview_and_device_lifecycle() {
     let overview = rest.overview().await.unwrap();
     assert_eq!(overview.sessions.total, 0);
 
+    let nodes = rest.list_nodes().await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert!(nodes[0].healthy);
+
+    let shells = rest.list_shells().await.unwrap();
+    assert!(!shells.is_empty());
+
+    let prefs = UserSettingsDto {
+        font_size: 16,
+        cursor_style: "bar".to_string(),
+        ..Default::default()
+    };
+    let saved = rest.put_settings(&prefs).await.unwrap();
+    assert_eq!(saved.font_size, 16);
+    assert_eq!(rest.get_settings().await.unwrap().cursor_style, "bar");
+
     let grant = rest.create_grant().await.unwrap();
     assert!(grant.grant.starts_with("eg_"));
+    let pending_status = rest.grant_status(&grant.grant_id).await.unwrap();
+    assert_eq!(pending_status.status, GrantLifecycleState::Pending);
 
     let enrolled = rest
         .enroll_device(&grant.grant, "Rust Client Test", None)
         .await
         .unwrap();
     assert!(enrolled.token.starts_with("od1."));
+    let consumed_status = rest.grant_status(&grant.grant_id).await.unwrap();
+    assert_eq!(consumed_status.status, GrantLifecycleState::Consumed);
+
+    let grant2 = rest.create_grant().await.unwrap();
+    rest.revoke_grant(&grant2.grant_id).await.unwrap();
+    assert_eq!(
+        rest.grant_status(&grant2.grant_id).await.unwrap().status,
+        GrantLifecycleState::Revoked
+    );
 
     rest.rename_device(&enrolled.device_id, "Renamed Laptop")
         .await
