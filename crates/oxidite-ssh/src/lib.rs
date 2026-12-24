@@ -12,7 +12,12 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
+
+const SSH_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const SSH_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_KBDINT_ROUNDS: usize = 8;
+const TMUX_MISSING_MARKER: &[u8] = b"[oxidite] Warning: tmux is not installed on this host";
 
 /// Formats the command used to start or re-attach to a remote tmux session,
 /// falling back cleanly to a login shell with a clear warning if tmux is missing.
@@ -31,10 +36,11 @@ fn tmux_or_fallback_shell_command(session_id: &str) -> String {
 /// Formats a normalized known-hosts lookup key for a host and port.
 #[must_use]
 pub fn host_key_id(host: &str, port: u16) -> String {
+    let lower = host.to_ascii_lowercase();
     if port == 22 {
-        host.to_string()
+        lower
     } else {
-        format!("[{host}]:{port}")
+        format!("[{lower}]:{port}")
     }
 }
 
@@ -54,14 +60,29 @@ impl Default for ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
+    /// Returns the exponential backoff ceiling for `attempt`, clamped to `max_delay`.
+    #[must_use]
+    pub fn backoff_ceiling(&self, attempt: u32) -> Duration {
+        let exp = attempt.min(6);
+        let ceiling_ms = self.base_delay.as_millis().saturating_mul(1u128 << exp);
+        let capped_ms = ceiling_ms.min(self.max_delay.as_millis());
+        Duration::from_millis(capped_ms.min(u128::from(u64::MAX)) as u64)
+    }
+
+    /// Computes a full-jitter backoff delay in `[min(250ms, ceiling), ceiling]`.
     #[must_use]
     pub fn backoff_delay(&self, attempt: u32) -> Duration {
-        let exp = attempt.min(6);
-        let ceiling = self.base_delay.as_millis() * (1 << exp);
-        let capped = ceiling.min(self.max_delay.as_millis());
-        // Simple deterministic jitter based on attempt hash for predictable testability
-        let jitter = (attempt as u128 * 31) % (capped.max(1));
-        Duration::from_millis(jitter.max(250) as u64)
+        use std::hash::{BuildHasher, Hasher};
+        let capped = self.backoff_ceiling(attempt).as_millis();
+        if capped == 0 {
+            return Duration::from_millis(0);
+        }
+        let floor = 250u128.min(capped);
+        let span = capped.saturating_sub(floor).saturating_add(1);
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u32(attempt);
+        let rand_val = u128::from(hasher.finish());
+        Duration::from_millis((floor + (rand_val % span)) as u64)
     }
 }
 
@@ -166,7 +187,7 @@ pub struct SshBackend {
     pub config: SshConfig,
     pub tx: mpsc::Sender<Vec<u8>>,
     pub rx: Option<mpsc::Receiver<BackendEvent>>,
-    resize_tx: Option<mpsc::Sender<TermSize>>,
+    resize_tx: Option<watch::Sender<TermSize>>,
     kill_tx: Option<oneshot::Sender<()>>,
     pub killed: bool,
 }
@@ -211,7 +232,7 @@ impl SshBackend {
 
         let (out_tx, out_rx) = mpsc::channel(128);
         let (in_tx, in_rx) = mpsc::channel(128);
-        let (resize_tx, resize_rx) = mpsc::channel(16);
+        let (resize_tx, resize_rx) = watch::channel(size);
         let (kill_tx, kill_rx) = oneshot::channel();
 
         let backend = Self {
@@ -372,7 +393,11 @@ async fn establish_ssh_channel(
     let mut handle = match connect_res {
         Ok(h) => h,
         Err(e) => {
-            if let Some(reason) = hostkey_error.lock().unwrap().take() {
+            if let Some(reason) = hostkey_error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
                 return Err(reason);
             }
             return Err(format!("SSH connection failed: {e}"));
@@ -381,10 +406,13 @@ async fn establish_ssh_channel(
 
     match &config.auth {
         AuthSpec::Password(pw) => {
-            let auth_res = handle
-                .authenticate_password(&config.user, pw)
-                .await
-                .map_err(|e| format!("SSH authentication error: {e}"))?;
+            let auth_res = tokio::time::timeout(
+                SSH_RPC_TIMEOUT,
+                handle.authenticate_password(&config.user, pw),
+            )
+            .await
+            .map_err(|_| "SSH password authentication timed out".to_string())?
+            .map_err(|e| format!("SSH authentication error: {e}"))?;
             if !auth_res.success() {
                 // Some SSH servers only accept keyboard-interactive for passwords
                 if let AuthResult::Failure {
@@ -410,19 +438,22 @@ async fn establish_ssh_channel(
             .await
             .map_err(|e| format!("Key loader failed: {e}"))??;
 
-            let best_hash = handle
-                .best_supported_rsa_hash()
+            let best_hash = tokio::time::timeout(SSH_RPC_TIMEOUT, handle.best_supported_rsa_hash())
                 .await
+                .map_err(|_| "SSH key hash negotiation timed out".to_string())?
                 .map_err(|e| format!("SSH key hash negotiation failed: {e}"))?
                 .flatten();
 
-            let auth_res = handle
-                .authenticate_publickey(
+            let auth_res = tokio::time::timeout(
+                SSH_RPC_TIMEOUT,
+                handle.authenticate_publickey(
                     &config.user,
                     PrivateKeyWithHashAlg::new(Arc::new(key_pair), best_hash),
-                )
-                .await
-                .map_err(|e| format!("SSH public-key authentication error: {e}"))?;
+                ),
+            )
+            .await
+            .map_err(|_| "SSH public-key authentication timed out".to_string())?
+            .map_err(|e| format!("SSH public-key authentication error: {e}"))?;
             if !auth_res.success() {
                 return Err("SSH public-key authentication failed".into());
             }
@@ -432,13 +463,14 @@ async fn establish_ssh_channel(
         }
     }
 
-    let channel = handle
-        .channel_open_session()
+    let channel = tokio::time::timeout(SSH_RPC_TIMEOUT, handle.channel_open_session())
         .await
+        .map_err(|_| "Timed out opening SSH session channel".to_string())?
         .map_err(|e| format!("Failed to open SSH session channel: {e}"))?;
 
-    channel
-        .request_pty(
+    tokio::time::timeout(
+        SSH_RPC_TIMEOUT,
+        channel.request_pty(
             true,
             "xterm-256color",
             u32::from(size.cols.max(1)),
@@ -446,22 +478,24 @@ async fn establish_ssh_channel(
             0,
             0,
             &[],
-        )
-        .await
-        .map_err(|e| format!("Failed to request SSH PTY: {e}"))?;
+        ),
+    )
+    .await
+    .map_err(|_| "Timed out requesting SSH PTY".to_string())?
+    .map_err(|e| format!("Failed to request SSH PTY: {e}"))?;
 
     match config.multiplexer {
         Multiplexer::Tmux => {
             let cmd = tmux_or_fallback_shell_command(&session_id.to_string());
-            channel
-                .exec(true, cmd)
+            tokio::time::timeout(SSH_RPC_TIMEOUT, channel.exec(true, cmd))
                 .await
+                .map_err(|_| "Timed out launching SSH remote shell".to_string())?
                 .map_err(|e| format!("Failed to launch SSH remote shell: {e}"))?;
         }
         Multiplexer::None => {
-            channel
-                .request_shell(true)
+            tokio::time::timeout(SSH_RPC_TIMEOUT, channel.request_shell(true))
                 .await
+                .map_err(|_| "Timed out starting SSH shell".to_string())?
                 .map_err(|e| format!("Failed to start SSH shell: {e}"))?;
         }
     }
@@ -472,15 +506,18 @@ async fn establish_ssh_channel(
 async fn authenticate_kbdint(
     handle: &mut client::Handle<OxiditeClientHandler>,
     user: &str,
-    fallback_password: Option<&str>,
+    mut fallback_password: Option<&str>,
     prompt_tx: Option<&mpsc::Sender<SshPrompt>>,
 ) -> std::result::Result<(), String> {
-    let mut state = handle
-        .authenticate_keyboard_interactive_start(user, None::<String>)
-        .await
-        .map_err(|e| format!("Keyboard-interactive auth error: {e}"))?;
+    let mut state = tokio::time::timeout(
+        SSH_RPC_TIMEOUT,
+        handle.authenticate_keyboard_interactive_start(user, None::<String>),
+    )
+    .await
+    .map_err(|_| "Keyboard-interactive auth timed out".to_string())?
+    .map_err(|e| format!("Keyboard-interactive auth error: {e}"))?;
 
-    loop {
+    for _round in 0..MAX_KBDINT_ROUNDS {
         match state {
             KeyboardInteractiveAuthResponse::Success => return Ok(()),
             KeyboardInteractiveAuthResponse::Failure { .. } => {
@@ -488,14 +525,19 @@ async fn authenticate_kbdint(
             }
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
                 if prompts.is_empty() {
-                    state = handle
-                        .authenticate_keyboard_interactive_respond(Vec::new())
-                        .await
-                        .map_err(|e| format!("Keyboard-interactive response error: {e}"))?;
+                    state = tokio::time::timeout(
+                        SSH_RPC_TIMEOUT,
+                        handle.authenticate_keyboard_interactive_respond(Vec::new()),
+                    )
+                    .await
+                    .map_err(|_| "Keyboard-interactive response timed out".to_string())?
+                    .map_err(|e| format!("Keyboard-interactive response error: {e}"))?;
                     continue;
                 }
 
-                let answers = if let (Some(pw), 1) = (fallback_password, prompts.len()) {
+                let looks_like_password = prompts.len() == 1
+                    && prompts[0].prompt.to_ascii_lowercase().contains("password");
+                let answers = if looks_like_password && let Some(pw) = fallback_password.take() {
                     vec![pw.to_string()]
                 } else if let Some(ptx) = prompt_tx {
                     let labels = prompts.into_iter().map(|p| p.prompt).collect();
@@ -518,13 +560,17 @@ async fn authenticate_kbdint(
                     return Err("Interactive prompts cannot be relayed during reconnect".into());
                 };
 
-                state = handle
-                    .authenticate_keyboard_interactive_respond(answers)
-                    .await
-                    .map_err(|e| format!("Keyboard-interactive response error: {e}"))?;
+                state = tokio::time::timeout(
+                    SSH_RPC_TIMEOUT,
+                    handle.authenticate_keyboard_interactive_respond(answers),
+                )
+                .await
+                .map_err(|_| "Keyboard-interactive response timed out".to_string())?
+                .map_err(|e| format!("Keyboard-interactive response error: {e}"))?;
             }
         }
     }
+    Err("Keyboard-interactive authentication exceeded maximum rounds".into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -537,56 +583,94 @@ async fn run_ssh_pump(
     mut channel: Channel<Msg>,
     out_tx: mpsc::Sender<BackendEvent>,
     mut in_rx: mpsc::Receiver<Vec<u8>>,
-    mut resize_rx: mpsc::Receiver<TermSize>,
+    mut resize_rx: watch::Receiver<TermSize>,
     mut kill_rx: oneshot::Receiver<()>,
 ) {
     const MAX_RECONNECT_ATTEMPTS: u32 = 5;
+    let mut tmux_missing = false;
 
     loop {
         let mut exit_code: Option<i32> = None;
         let mut clean_exit = false;
         let mut killed = false;
+        let mut pending_out: Option<BackendEvent> = None;
 
         loop {
             tokio::select! {
                 _ = &mut kill_rx => {
                     killed = true;
-                    let _ = channel.close().await;
-                    let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+                    let _ = tokio::time::timeout(SSH_CLOSE_TIMEOUT, channel.close()).await;
+                    let _ = tokio::time::timeout(
+                        SSH_CLOSE_TIMEOUT,
+                        handle.disconnect(Disconnect::ByApplication, "", "en"),
+                    )
+                    .await;
                     break;
                 }
-                Some(bytes) = in_rx.recv() => {
-                    if channel.data(&bytes[..]).await.is_err() {
-                        break;
+                Ok(permit) = out_tx.reserve(), if pending_out.is_some() => {
+                    if let Some(ev) = pending_out.take() {
+                        permit.send(ev);
                     }
                 }
-                Some(new_size) = resize_rx.recv() => {
-                    size = new_size;
-                    let _ = channel
-                        .window_change(
+                Some(bytes) = in_rx.recv() => {
+                    match tokio::time::timeout(SSH_RPC_TIMEOUT, channel.data(&bytes[..])).await {
+                        Ok(Ok(())) => {}
+                        _ => break,
+                    }
+                }
+                Ok(()) = resize_rx.changed() => {
+                    size = *resize_rx.borrow_and_update();
+                    let _ = tokio::time::timeout(
+                        SSH_RPC_TIMEOUT,
+                        channel.window_change(
                             u32::from(size.cols.max(1)),
                             u32::from(size.rows.max(1)),
                             0,
                             0,
-                        )
-                        .await;
+                        ),
+                    )
+                    .await;
                 }
-                msg = channel.wait() => {
+                msg = channel.wait(), if pending_out.is_none() => {
                     match msg {
                         Some(ChannelMsg::Data { data }) => {
-                            if out_tx.send(BackendEvent::Output(data.to_vec())).await.is_err() {
-                                killed = true;
-                                break;
+                            let bytes = data.to_vec();
+                            if !tmux_missing
+                                && bytes
+                                    .windows(TMUX_MISSING_MARKER.len())
+                                    .any(|w| w == TMUX_MISSING_MARKER)
+                            {
+                                tmux_missing = true;
+                            }
+                            if let Err(err) = out_tx.try_send(BackendEvent::Output(bytes)) {
+                                match err {
+                                    mpsc::error::TrySendError::Full(ev) => pending_out = Some(ev),
+                                    mpsc::error::TrySendError::Closed(_) => {
+                                        killed = true;
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Some(ChannelMsg::ExtendedData { data, .. }) => {
-                            if out_tx.send(BackendEvent::Output(data.to_vec())).await.is_err() {
-                                killed = true;
-                                break;
+                            if let Err(err) =
+                                out_tx.try_send(BackendEvent::Output(data.to_vec()))
+                            {
+                                match err {
+                                    mpsc::error::TrySendError::Full(ev) => pending_out = Some(ev),
+                                    mpsc::error::TrySendError::Closed(_) => {
+                                        killed = true;
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Some(ChannelMsg::ExitStatus { exit_status }) => {
-                            exit_code = Some(exit_status as i32);
+                            exit_code = Some(i32::try_from(exit_status).unwrap_or(-1));
+                            clean_exit = true;
+                        }
+                        Some(ChannelMsg::ExitSignal { .. }) => {
+                            exit_code = Some(-1);
                             clean_exit = true;
                         }
                         Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
@@ -602,6 +686,10 @@ async fn run_ssh_pump(
             }
         }
 
+        if let Some(ev) = pending_out.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(250), out_tx.send(ev)).await;
+        }
+
         if killed {
             let _ = out_tx.send(BackendEvent::Exited(None)).await;
             break;
@@ -612,7 +700,7 @@ async fn run_ssh_pump(
             break;
         }
 
-        if matches!(config.multiplexer, Multiplexer::None) {
+        if matches!(config.multiplexer, Multiplexer::None) || tmux_missing {
             let _ = out_tx
                 .send(BackendEvent::State(SessionState::Failed {
                     reason: "SSH connection dropped without tmux persistence".into(),
@@ -642,11 +730,17 @@ async fn run_ssh_pump(
                 _ = tokio::time::sleep(delay) => {}
             }
 
-            if let Ok((new_handle, new_channel)) =
-                establish_ssh_channel(session_id, &config, size, &known_hosts, None, false).await
-            {
-                reconnected = Some((new_handle, new_channel));
-                break;
+            tokio::select! {
+                _ = &mut kill_rx => {
+                    killed = true;
+                    break;
+                }
+                res = establish_ssh_channel(session_id, &config, size, &known_hosts, None, false) => {
+                    if let Ok((new_handle, new_channel)) = res {
+                        reconnected = Some((new_handle, new_channel));
+                        break;
+                    }
+                }
             }
         }
 
@@ -658,6 +752,8 @@ async fn run_ssh_pump(
         if let Some((new_handle, new_channel)) = reconnected {
             handle = new_handle;
             channel = new_channel;
+            // Input is at-most-once: never replay keystrokes queued during disconnect/reconnect.
+            while in_rx.try_recv().is_ok() {}
             let _ = out_tx
                 .send(BackendEvent::State(SessionState::Running))
                 .await;
@@ -686,7 +782,7 @@ impl Backend for SshBackend {
 
     async fn resize(&mut self, size: TermSize) -> Result<()> {
         if let Some(ref resize_tx) = self.resize_tx {
-            let _ = resize_tx.try_send(size);
+            let _ = resize_tx.send(size);
         }
         Ok(())
     }
@@ -1086,10 +1182,13 @@ mod tests {
     #[test]
     fn test_reconnect_backoff_bounds() {
         let policy = ReconnectPolicy::default();
+        assert_eq!(policy.backoff_ceiling(0), Duration::from_secs(1));
+        assert_eq!(policy.backoff_ceiling(1), Duration::from_secs(2));
+        assert_eq!(policy.backoff_ceiling(5), Duration::from_secs(30));
         let d1 = policy.backoff_delay(1);
         let d5 = policy.backoff_delay(5);
-        assert!(d1 <= Duration::from_secs(30));
-        assert!(d5 <= Duration::from_secs(30));
+        assert!(d1 <= policy.backoff_ceiling(1));
+        assert!(d5 <= policy.backoff_ceiling(5));
         assert!(d1 >= Duration::from_millis(250));
     }
 
