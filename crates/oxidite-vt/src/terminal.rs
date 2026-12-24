@@ -97,6 +97,7 @@ pub struct Terminal {
     pub current_hyperlink: Option<String>,
     /// Active OSC 8 hyperlink ID registered in the active grid.
     pub current_hyperlink_id: u16,
+    last_printed_char: Option<char>,
 }
 
 /// Current execution state of the shell command cycle (`OSC 133`).
@@ -164,6 +165,7 @@ impl Terminal {
             active_command: None,
             current_hyperlink: None,
             current_hyperlink_id: 0,
+            last_printed_char: None,
         }
     }
 
@@ -285,6 +287,7 @@ impl Terminal {
 impl Handler for Terminal {
     /// Writes a printable character at the cursor using active colors and styles.
     fn print(&mut self, c: char) {
+        self.last_printed_char = Some(c);
         let prev_row = self.grid.cursor.row;
         self.grid.put_char_with_link(
             c,
@@ -530,6 +533,40 @@ impl Handler for Terminal {
     fn erase_chars(&mut self, count: usize) {
         self.grid.erase_chars(count);
         self.mark_row_dirty(self.grid.cursor.row);
+    }
+
+    fn move_cursor_to_col(&mut self, col: usize) {
+        let row = self.grid.cursor.row;
+        self.grid.move_cursor_to(row, col);
+        self.mark_row_dirty(row);
+    }
+
+    fn move_cursor_to_row(&mut self, row: usize) {
+        let prev = self.grid.cursor.row;
+        let col = self.grid.cursor.col;
+        self.grid.move_cursor_to(row, col);
+        self.mark_row_dirty(prev);
+        self.mark_row_dirty(self.grid.cursor.row);
+    }
+
+    fn repeat_last_char(&mut self, count: usize) {
+        let Some(c) = self.last_printed_char else {
+            return;
+        };
+        let cap = self.grid.cols.saturating_mul(self.grid.rows);
+        for _ in 0..count.min(cap) {
+            let prev_row = self.grid.cursor.row;
+            self.grid.put_char_with_link(
+                c,
+                self.fg,
+                self.bg,
+                self.attrs,
+                self.modes.autowrap,
+                self.current_hyperlink_id,
+            );
+            self.mark_row_dirty(prev_row);
+            self.mark_row_dirty(self.grid.cursor.row);
+        }
     }
 
     /// Marks the start of a command prompt (`OSC 133 ; A`).
@@ -969,5 +1006,58 @@ mod tests {
         let long_title = "A".repeat(2000);
         term.set_title(long_title);
         assert_eq!(term.title.chars().count(), 512);
+    }
+
+    #[test]
+    fn handles_cha_vpa_cnl_cpl_and_rep_csi_sequences() {
+        let mut term = Terminal::new(40, 10);
+        let mut parser = crate::parser::Parser::new();
+
+        // CSI G (CHA) keeps word gaps intact; CSI b repeats '.' ; CSI d sets row
+        parser.advance(
+            &mut term,
+            b"Welcome\x1b[9Gto\x1b[12GClaude\x1b[19GCode\x1b[24G.\x1b[4b\x1b[3dLine3",
+        );
+
+        let r0: String = term
+            .grid
+            .row(0)
+            .unwrap()
+            .iter()
+            .take(28)
+            .map(|c| c.ch)
+            .collect();
+        assert_eq!(r0, "Welcome to Claude Code .....");
+
+        let r2: String = term
+            .grid
+            .row(2)
+            .unwrap()
+            .iter()
+            .skip(28)
+            .take(5)
+            .map(|c| c.ch)
+            .collect();
+        assert_eq!(r2, "Line3");
+
+        parser.advance(&mut term, b"\x1b[2ENext\x1b[1FPrev");
+        let r4: String = term
+            .grid
+            .row(4)
+            .unwrap()
+            .iter()
+            .take(4)
+            .map(|c| c.ch)
+            .collect();
+        assert_eq!(r4, "Next");
+        let r3: String = term
+            .grid
+            .row(3)
+            .unwrap()
+            .iter()
+            .take(4)
+            .map(|c| c.ch)
+            .collect();
+        assert_eq!(r3, "Prev");
     }
 }

@@ -125,94 +125,7 @@ impl vte::Perform for Dispatcher<'_> {
         action: char,
     ) {
         if intermediates.is_empty() {
-            match action {
-                // CUU — Cursor Up (CSI Ps A)
-                'A' => {
-                    let count = to_isize(param_or(params, 0, 1));
-                    self.handler.move_cursor_by(-count, 0);
-                }
-                // CUD — Cursor Down (CSI Ps B)
-                'B' => {
-                    let count = to_isize(param_or(params, 0, 1));
-                    self.handler.move_cursor_by(count, 0);
-                }
-                // CUF — Cursor Forward (CSI Ps C)
-                'C' => {
-                    let count = to_isize(param_or(params, 0, 1));
-                    self.handler.move_cursor_by(0, count);
-                }
-                // CUB — Cursor Backward (CSI Ps D)
-                'D' => {
-                    let count = to_isize(param_or(params, 0, 1));
-                    self.handler.move_cursor_by(0, -count);
-                }
-                // CUP / HVP — Cursor Position (CSI Ps ; Ps H / f)
-                'H' | 'f' => {
-                    let row = usize::from(param_or(params, 0, 1).saturating_sub(1));
-                    let col = usize::from(param_or(params, 1, 1).saturating_sub(1));
-                    self.handler.move_cursor_to(row, col);
-                }
-                // ED — Erase in Display (CSI Ps J)
-                'J' => {
-                    let mode = match param_or(params, 0, 0) {
-                        1 => crate::handler::EraseMode::ToStart,
-                        2 => crate::handler::EraseMode::All,
-                        3 => crate::handler::EraseMode::AllIncludingScrollback,
-                        _ => crate::handler::EraseMode::ToEnd,
-                    };
-                    self.handler.erase_in_display(mode);
-                }
-                // EL — Erase in Line (CSI Ps K)
-                'K' => {
-                    let mode = match param_or(params, 0, 0) {
-                        1 => crate::handler::EraseMode::ToStart,
-                        2 => crate::handler::EraseMode::All,
-                        _ => crate::handler::EraseMode::ToEnd,
-                    };
-                    self.handler.erase_in_line(mode);
-                }
-                // SGR — Select Graphic Rendition (CSI Ps m)
-                'm' => {
-                    self.dispatch_sgr(params);
-                }
-                // DECSTBM — Set Top and Bottom Margins (CSI Pt ; Pb r)
-                'r' => {
-                    let top = usize::from(param_or(params, 0, 1).saturating_sub(1));
-                    let bottom_param = param_or(params, 1, 0);
-                    let bottom = if bottom_param == 0 {
-                        0
-                    } else {
-                        usize::from(bottom_param.saturating_sub(1))
-                    };
-                    self.handler.set_scroll_region(top, bottom);
-                }
-                // ICH — Insert Blank Characters (CSI Ps @)
-                '@' => {
-                    let count = usize::from(param_or(params, 0, 1));
-                    self.handler.insert_blank_chars(count);
-                }
-                // IL — Insert Lines (CSI Ps L)
-                'L' => {
-                    let count = usize::from(param_or(params, 0, 1));
-                    self.handler.insert_lines(count);
-                }
-                // DL — Delete Lines (CSI Ps M)
-                'M' => {
-                    let count = usize::from(param_or(params, 0, 1));
-                    self.handler.delete_lines(count);
-                }
-                // DCH — Delete Characters (CSI Ps P)
-                'P' => {
-                    let count = usize::from(param_or(params, 0, 1));
-                    self.handler.delete_chars(count);
-                }
-                // ECH — Erase Characters (CSI Ps X)
-                'X' => {
-                    let count = usize::from(param_or(params, 0, 1));
-                    self.handler.erase_chars(count);
-                }
-                _ => {}
-            }
+            self.dispatch_csi_standard(params, action);
         } else if intermediates == b"?" {
             self.dispatch_decset_decrst(params, action);
         } else if intermediates == b" " && action == 'q' {
@@ -233,6 +146,124 @@ impl vte::Perform for Dispatcher<'_> {
 }
 
 impl Dispatcher<'_> {
+    fn dispatch_csi_standard(&mut self, params: &vte::Params, action: char) {
+        match action {
+            // CUU — Cursor Up (CSI Ps A)
+            'A' => {
+                let count = to_isize(param_or(params, 0, 1));
+                self.handler.move_cursor_by(-count, 0);
+            }
+            // CUD — Cursor Down (CSI Ps B)
+            'B' => {
+                let count = to_isize(param_or(params, 0, 1));
+                self.handler.move_cursor_by(count, 0);
+            }
+            // CUF — Cursor Forward (CSI Ps C)
+            'C' => {
+                let count = to_isize(param_or(params, 0, 1));
+                self.handler.move_cursor_by(0, count);
+            }
+            // CUB — Cursor Backward (CSI Ps D)
+            'D' => {
+                let count = to_isize(param_or(params, 0, 1));
+                self.handler.move_cursor_by(0, -count);
+            }
+            // CNL — Cursor Next Line (CSI Ps E)
+            'E' => {
+                let count = to_isize(param_or(params, 0, 1));
+                self.handler.move_cursor_by(count, 0);
+                self.handler.carriage_return();
+            }
+            // CPL — Cursor Previous Line (CSI Ps F)
+            'F' => {
+                let count = to_isize(param_or(params, 0, 1));
+                self.handler.move_cursor_by(-count, 0);
+                self.handler.carriage_return();
+            }
+            // CHA / HPA — Cursor Horizontal Absolute (CSI Ps G / CSI Ps `)
+            'G' | '`' => {
+                let col = usize::from(param_or(params, 0, 1).saturating_sub(1));
+                self.handler.move_cursor_to_col(col);
+            }
+            // VPA — Vertical Position Absolute (CSI Ps d)
+            'd' => {
+                let row = usize::from(param_or(params, 0, 1).saturating_sub(1));
+                self.handler.move_cursor_to_row(row);
+            }
+            // REP — Repeat preceding graphic character (CSI Ps b)
+            'b' => {
+                let count = usize::from(param_or(params, 0, 1));
+                self.handler.repeat_last_char(count);
+            }
+            // CUP / HVP — Cursor Position (CSI Ps ; Ps H / f)
+            'H' | 'f' => {
+                let row = usize::from(param_or(params, 0, 1).saturating_sub(1));
+                let col = usize::from(param_or(params, 1, 1).saturating_sub(1));
+                self.handler.move_cursor_to(row, col);
+            }
+            // ED — Erase in Display (CSI Ps J)
+            'J' => {
+                let mode = match param_or(params, 0, 0) {
+                    1 => crate::handler::EraseMode::ToStart,
+                    2 => crate::handler::EraseMode::All,
+                    3 => crate::handler::EraseMode::AllIncludingScrollback,
+                    _ => crate::handler::EraseMode::ToEnd,
+                };
+                self.handler.erase_in_display(mode);
+            }
+            // EL — Erase in Line (CSI Ps K)
+            'K' => {
+                let mode = match param_or(params, 0, 0) {
+                    1 => crate::handler::EraseMode::ToStart,
+                    2 => crate::handler::EraseMode::All,
+                    _ => crate::handler::EraseMode::ToEnd,
+                };
+                self.handler.erase_in_line(mode);
+            }
+            // SGR — Select Graphic Rendition (CSI Ps m)
+            'm' => {
+                self.dispatch_sgr(params);
+            }
+            // DECSTBM — Set Top and Bottom Margins (CSI Pt ; Pb r)
+            'r' => {
+                let top = usize::from(param_or(params, 0, 1).saturating_sub(1));
+                let bottom_param = param_or(params, 1, 0);
+                let bottom = if bottom_param == 0 {
+                    0
+                } else {
+                    usize::from(bottom_param.saturating_sub(1))
+                };
+                self.handler.set_scroll_region(top, bottom);
+            }
+            // ICH — Insert Blank Characters (CSI Ps @)
+            '@' => {
+                let count = usize::from(param_or(params, 0, 1));
+                self.handler.insert_blank_chars(count);
+            }
+            // IL — Insert Lines (CSI Ps L)
+            'L' => {
+                let count = usize::from(param_or(params, 0, 1));
+                self.handler.insert_lines(count);
+            }
+            // DL — Delete Lines (CSI Ps M)
+            'M' => {
+                let count = usize::from(param_or(params, 0, 1));
+                self.handler.delete_lines(count);
+            }
+            // DCH — Delete Characters (CSI Ps P)
+            'P' => {
+                let count = usize::from(param_or(params, 0, 1));
+                self.handler.delete_chars(count);
+            }
+            // ECH — Erase Characters (CSI Ps X)
+            'X' => {
+                let count = usize::from(param_or(params, 0, 1));
+                self.handler.erase_chars(count);
+            }
+            _ => {}
+        }
+    }
+
     fn dispatch_decset_decrst(&mut self, params: &vte::Params, action: char) {
         let enabled = match action {
             'h' => true,
