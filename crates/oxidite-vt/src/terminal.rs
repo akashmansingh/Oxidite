@@ -439,7 +439,10 @@ impl Handler for Terminal {
             stripped
         };
         let decoded = percent_decode_utf8(raw_path);
-        if decoded.starts_with('\\') || decoded.starts_with("//") || decoded.contains('\0') {
+        let db = decoded.as_bytes();
+        let has_unc_prefix =
+            db.len() >= 2 && matches!(db[0], b'\\' | b'/') && matches!(db[1], b'\\' | b'/');
+        if decoded.starts_with('\\') || has_unc_prefix || decoded.contains('\0') {
             return;
         }
         #[cfg(windows)]
@@ -454,7 +457,10 @@ impl Handler for Terminal {
         };
         #[cfg(not(windows))]
         let path_str = decoded.as_str();
-        if path_str.is_empty() || path_str.starts_with('\\') || path_str.starts_with("//") {
+        let pb = path_str.as_bytes();
+        let path_has_unc =
+            pb.len() >= 2 && matches!(pb[0], b'\\' | b'/') && matches!(pb[1], b'\\' | b'/');
+        if path_str.is_empty() || path_str.starts_with('\\') || path_has_unc {
             return;
         }
         let p = std::path::PathBuf::from(path_str);

@@ -514,13 +514,13 @@ fn query_process_cwd(pid: u32) -> Option<std::path::PathBuf> {
         return None;
     }
 
-    let params_ptr = win_peb::read_usize(handle.0, pbi.peb_base_address + 0x20)?;
+    let params_ptr = win_peb::read_usize(handle.0, pbi.peb_base_address.checked_add(0x20)?)?;
     if params_ptr == 0 {
         return None;
     }
 
     let mut us_bytes = [0u8; size_of::<UnicodeString64>()];
-    if !unsafe { read_exact(handle.0, params_ptr + 0x38, &mut us_bytes) } {
+    if !unsafe { read_exact(handle.0, params_ptr.checked_add(0x38)?, &mut us_bytes) } {
         return None;
     }
     let us: UnicodeString64 =
@@ -542,6 +542,13 @@ fn query_process_cwd(pid: u32) -> Option<std::path::PathBuf> {
     let raw_str = String::from_utf16_lossy(&u16s);
     let trimmed = raw_str.trim_end_matches('\0');
     if trimmed.is_empty() {
+        return None;
+    }
+    let b = trimmed.as_bytes();
+    let is_unc_prefix =
+        b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/')
+            || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("\\\\?\\UNC\\"));
+    if is_unc_prefix {
         return None;
     }
     std::fs::canonicalize(trimmed)
@@ -890,6 +897,7 @@ pub fn spawn_in_directory(
             let mut buf = [0u8; 4096];
             loop {
                 match reader.read(&mut buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         if sender.send(buf[..n].to_vec()).is_err() {

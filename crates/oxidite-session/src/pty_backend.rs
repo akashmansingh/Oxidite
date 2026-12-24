@@ -52,9 +52,9 @@ impl LocalPtyBackend {
             .name("pty-writer-bridge".into())
             .spawn(move || {
                 while let Some(bytes) = write_rx.blocking_recv() {
-                    let len = bytes.len();
+                    let charged = bytes.len().saturating_add(64);
                     let ok = raw_writer.write_all(&bytes).is_ok();
-                    writer_queued.fetch_sub(len, Ordering::AcqRel);
+                    writer_queued.fetch_sub(charged, Ordering::AcqRel);
                     if !ok {
                         break;
                     }
@@ -97,13 +97,16 @@ impl LocalPtyBackend {
 #[async_trait]
 impl Backend for LocalPtyBackend {
     async fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        let len = bytes.len();
-        // Reserve `len` bytes of queue capacity. A plain compare-exchange loop keeps this working
-        // across toolchains (`fetch_update` is being renamed to `try_update`).
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let charged = bytes.len().saturating_add(64);
+        // Reserve `charged` bytes (including per-frame overhead) so tiny/empty frames cannot
+        // bypass the 16 MiB bound on the unbounded writer channel.
         let mut queued = self.queued_input_bytes.load(Ordering::Acquire);
         let reserved = loop {
             let Some(total) = queued
-                .checked_add(len)
+                .checked_add(charged)
                 .filter(|total| *total <= MAX_QUEUED_INPUT_BYTES)
             else {
                 break false;
@@ -125,7 +128,7 @@ impl Backend for LocalPtyBackend {
             ));
         }
         if self.write_tx.send(bytes.to_vec()).is_err() {
-            self.queued_input_bytes.fetch_sub(len, Ordering::AcqRel);
+            self.queued_input_bytes.fetch_sub(charged, Ordering::AcqRel);
             return Err(SessionError::Backend("PTY writer thread closed".into()));
         }
         Ok(())
