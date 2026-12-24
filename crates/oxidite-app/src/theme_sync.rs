@@ -206,6 +206,50 @@ fn first_readable(paths: &[&str]) -> Option<Vec<u8>> {
     paths.iter().find_map(|p| std::fs::read(p).ok())
 }
 
+#[cfg(target_os = "linux")]
+fn fc_match_font(pattern: &str) -> Option<Vec<u8>> {
+    let out = std::process::Command::new("fc-match")
+        .args(["--format=%{file}", pattern])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() {
+        return None;
+    }
+    let lower = path.to_ascii_lowercase();
+    if !(lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc")) {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_fallback_regular() -> Option<Vec<u8>> {
+    fc_match_font("sans-serif:style=Regular")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_fallback_regular() -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_fallback_mono() -> Option<Vec<u8>> {
+    fc_match_font("JetBrains Mono")
+        .or_else(|| fc_match_font("Cascadia Mono"))
+        .or_else(|| fc_match_font("Ubuntu Mono"))
+        .or_else(|| fc_match_font("DejaVu Sans Mono"))
+        .or_else(|| fc_match_font("monospace:style=Regular"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_fallback_mono() -> Option<Vec<u8>> {
+    None
+}
+
 /// Loads crisp platform UI and monospace fonts when available, keeping `egui` defaults as fallback.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -215,16 +259,25 @@ pub fn install_fonts(ctx: &egui::Context) {
         "/System/Library/Fonts/SFNS.ttf",
         "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
         "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    ]);
+    ])
+    .or_else(linux_fallback_regular);
+
     let mono = first_readable(&[
         r"C:\Windows\Fonts\CascadiaMono.ttf",
         r"C:\Windows\Fonts\consola.ttf",
         "/System/Library/Fonts/SFNSMono.ttf",
         "/System/Library/Fonts/Menlo.ttc",
         "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+        "/usr/share/fonts/truetype/cascadia-code/CascadiaMono.ttf",
+        "/usr/share/fonts/truetype/fira-code/FiraCode-Regular.ttf",
+        "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-    ]);
+    ])
+    .or_else(linux_fallback_mono);
 
     if let Some(bytes) = regular {
         fonts

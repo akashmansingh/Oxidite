@@ -328,6 +328,24 @@ impl TerminalCanvas {
         });
 
         let (_, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+        if opts.is_active_pane {
+            ui.memory_mut(|m| {
+                if response.clicked() || m.focused().is_none() {
+                    m.request_focus(response.id);
+                }
+                if m.has_focus(response.id) {
+                    m.set_focus_lock_filter(
+                        response.id,
+                        egui::EventFilter {
+                            tab: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: true,
+                        },
+                    );
+                }
+            });
+        }
         if !ui.is_rect_visible(rect) {
             return output;
         }
@@ -542,10 +560,32 @@ impl TerminalCanvas {
                 );
             }
 
-            // Pass 2: Build one LayoutJob per visible row so styled text batches into minimal draw calls.
-            let mut job = LayoutJob::default();
-            job.wrap.max_width = f32::INFINITY;
-            let mut has_visible_glyph = false;
+            // Pass 2: Column-locked rendering so every cell stays strictly aligned to `c * cell_w`.
+            // Contiguous visible ASCII runs (with exact space gaps preserved) batch into `LayoutJob`
+            // anchored at `(start_col * cell_w, y0)`; non-ASCII / box / block chars anchor individually.
+            let flush_ascii_run =
+                |start_c: usize, text: &str, fmt: Option<(Color32, bool, bool, bool)>| {
+                    if text.is_empty() {
+                        return;
+                    }
+                    let Some((fg_c, it, ul, st)) = fmt else {
+                        return;
+                    };
+                    if text.bytes().all(|b| b == b' ') && !ul && !st {
+                        return;
+                    }
+                    let mut job = LayoutJob::default();
+                    job.wrap.max_width = f32::INFINITY;
+                    append_run(&mut job, text, &font_id, fg_c, it, ul, st);
+                    let galley = ui.fonts(|f| f.layout_job(job));
+                    painter.galley(
+                        Pos2::new(inner.left() + (start_c as f32) * cell_w, y0),
+                        galley,
+                        to_color32(theme.foreground),
+                    );
+                };
+
+            let mut run_start_col: usize = 0;
             let mut run_text = String::new();
             let mut run_fmt: Option<(Color32, bool, bool, bool)> = None;
 
@@ -554,6 +594,9 @@ impl TerminalCanvas {
                     break;
                 };
                 if cell.is_wide_continuation() {
+                    flush_ascii_run(run_start_col, &run_text, run_fmt);
+                    run_text.clear();
+                    run_fmt = None;
                     continue;
                 }
                 let ch = if cell.attrs.contains(Attrs::HIDDEN) {
@@ -561,12 +604,6 @@ impl TerminalCanvas {
                 } else {
                     cell.ch
                 };
-                if ch != ' '
-                    || cell.attrs.contains(Attrs::UNDERLINE)
-                    || cell.attrs.contains(Attrs::STRIKETHROUGH)
-                {
-                    has_visible_glyph = true;
-                }
 
                 let selected = self.selection.is_some_and(|s| s.contains(r, c));
                 let matched = match_cols.get(c).copied().unwrap_or(false);
@@ -592,37 +629,45 @@ impl TerminalCanvas {
                 let strike = cell.attrs.contains(Attrs::STRIKETHROUGH);
                 let style_key = (fg, italic, underline, strike);
 
+                if !ch.is_ascii() || cell.is_wide_lead() {
+                    flush_ascii_run(run_start_col, &run_text, run_fmt);
+                    run_text.clear();
+                    run_fmt = None;
+                    if ch != ' ' || underline || strike {
+                        let mut char_buf = [0u8; 4];
+                        let s = ch.encode_utf8(&mut char_buf);
+                        let mut job = LayoutJob::default();
+                        job.wrap.max_width = f32::INFINITY;
+                        append_run(&mut job, s, &font_id, fg, italic, underline, strike);
+                        let galley = ui.fonts(|f| f.layout_job(job));
+                        painter.galley(
+                            Pos2::new(inner.left() + (c as f32) * cell_w, y0),
+                            galley,
+                            to_color32(theme.foreground),
+                        );
+                    }
+                    continue;
+                }
+
+                if ch == ' ' && !underline && !strike {
+                    // Flush preceding word so every word starts at its exact `col * cell_w`.
+                    flush_ascii_run(run_start_col, &run_text, run_fmt);
+                    run_text.clear();
+                    run_fmt = None;
+                    continue;
+                }
+
                 if run_fmt == Some(style_key) {
                     run_text.push(ch);
                 } else {
-                    if let Some((prev_fg, prev_it, prev_ul, prev_st)) = run_fmt
-                        && !run_text.is_empty()
-                    {
-                        append_run(
-                            &mut job, &run_text, &font_id, prev_fg, prev_it, prev_ul, prev_st,
-                        );
-                    }
+                    flush_ascii_run(run_start_col, &run_text, run_fmt);
                     run_text.clear();
+                    run_start_col = c;
                     run_text.push(ch);
                     run_fmt = Some(style_key);
                 }
             }
-            if let Some((prev_fg, prev_it, prev_ul, prev_st)) = run_fmt
-                && !run_text.is_empty()
-            {
-                append_run(
-                    &mut job, &run_text, &font_id, prev_fg, prev_it, prev_ul, prev_st,
-                );
-            }
-
-            if has_visible_glyph && !job.is_empty() {
-                let galley = ui.fonts(|f| f.layout_job(job));
-                painter.galley(
-                    Pos2::new(inner.left(), y0),
-                    galley,
-                    to_color32(theme.foreground),
-                );
-            }
+            flush_ascii_run(run_start_col, &run_text, run_fmt);
         }
 
         // Paint cursor when scrolled to live bottom and cursor is visible.
