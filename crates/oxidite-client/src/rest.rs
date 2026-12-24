@@ -94,6 +94,10 @@ pub struct SessionRecord {
     pub custom_label: bool,
     pub workspace: Option<String>,
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub cwd_id: Option<String>,
+    #[serde(default)]
+    pub home_dir: Option<String>,
     pub active_agent: Option<String>,
     pub agent_label: Option<String>,
     pub shell_kind: Option<String>,
@@ -309,6 +313,51 @@ pub struct CreateShareResponse {
     pub token: String,
     pub mode: String,
     pub expires_in_secs: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProjectReport {
+    pub wordmark: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub git_branch: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub frameworks: Vec<String>,
+    #[serde(default)]
+    pub databases: Vec<String>,
+    #[serde(default)]
+    pub pkg_manager: Option<String>,
+    #[serde(default)]
+    pub prod_deps: Option<usize>,
+    #[serde(default)]
+    pub dev_deps: Option<usize>,
+    #[serde(default)]
+    pub files: usize,
+    #[serde(default)]
+    pub directories: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub scan_time_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitWorktreeResponse {
+    pub path: String,
+    pub branch: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AttachmentUploadResponse {
+    pub path: String,
+    pub filename: String,
+    pub size: usize,
+    pub mime: String,
 }
 
 /// Async REST client targeting one Oxidite gateway endpoint.
@@ -534,6 +583,16 @@ impl RestClient {
         }
         let path = format!("/api/v1/sessions/{}/share", encode_path_seg(session_id));
         self.post_json(&path, &Body { mode, ttl_secs }).await
+    }
+
+    pub async fn revoke_share(&self, share_token: &str) -> Result<(), ClientError> {
+        let path = format!("/api/v1/shares/{}", encode_path_seg(share_token));
+        let (status, body) = self.request_raw("DELETE", &path, None, true).await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(parse_api_error(status, &body))
+        }
     }
 
     pub async fn grant_status(&self, grant_id: &str) -> Result<GrantStatusInfo, ClientError> {
@@ -780,6 +839,72 @@ impl RestClient {
         .await
     }
 
+    pub async fn git_worktree(
+        &self,
+        session_id: &str,
+        branch: &str,
+    ) -> Result<GitWorktreeResponse, ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            session: &'a str,
+            branch: &'a str,
+        }
+        self.post_json(
+            "/api/v1/git/worktree",
+            &Body {
+                session: session_id,
+                branch,
+            },
+        )
+        .await
+    }
+
+    pub async fn project_scan(&self, session_id: &str) -> Result<ProjectReport, ClientError> {
+        let path = format!(
+            "/api/v1/project/scan?session={}",
+            encode_path_seg(session_id)
+        );
+        self.get_json(&path).await
+    }
+
+    pub async fn upload_attachment(
+        &self,
+        session_id: &str,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<AttachmentUploadResponse, ClientError> {
+        const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(ClientError::ResponseTooLarge {
+                limit: MAX_ATTACHMENT_BYTES,
+            });
+        }
+        let encoded_name = encode_path_seg(filename);
+        let path = format!(
+            "/api/v1/sessions/{}/attachments",
+            encode_path_seg(session_id)
+        );
+        let headers = [
+            ("Content-Type", "application/octet-stream"),
+            ("X-Filename", encoded_name.as_str()),
+        ];
+        let (status, body) = self
+            .request_raw_with_headers(
+                "POST",
+                &path,
+                Some(bytes),
+                true,
+                &headers,
+                self.timeout.max(Duration::from_secs(60)),
+            )
+            .await?;
+        if (200..300).contains(&status) {
+            serde_json::from_slice(&body).map_err(ClientError::Json)
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
         let (status, body) = self.request_raw("GET", path, None, true).await?;
         if (200..300).contains(&status) {
@@ -824,6 +949,25 @@ impl RestClient {
         body: Option<&[u8]>,
         send_auth: bool,
     ) -> Result<(u16, Vec<u8>), ClientError> {
+        let extra = if body.is_some() {
+            [("Content-Type", "application/json")]
+        } else {
+            [("", "")]
+        };
+        let slice = if body.is_some() { &extra[..] } else { &[] };
+        self.request_raw_with_headers(method, path, body, send_auth, slice, self.timeout)
+            .await
+    }
+
+    async fn request_raw_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        send_auth: bool,
+        extra_headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), ClientError> {
         if path.contains('\r') || path.contains('\n') || !path.starts_with('/') {
             return Err(ClientError::InvalidHeader);
         }
@@ -847,15 +991,27 @@ impl RestClient {
             req.push_str(token);
             req.push_str("\r\n");
         }
+        for &(k, v) in extra_headers {
+            if k.is_empty() {
+                continue;
+            }
+            if k.contains('\r') || k.contains('\n') || v.contains('\r') || v.contains('\n') {
+                return Err(ClientError::InvalidHeader);
+            }
+            req.push_str(k);
+            req.push_str(": ");
+            req.push_str(v);
+            req.push_str("\r\n");
+        }
         if let Some(payload) = body {
-            req.push_str("Content-Type: application/json\r\nContent-Length: ");
+            req.push_str("Content-Length: ");
             req.push_str(&payload.len().to_string());
             req.push_str("\r\n");
         }
         req.push_str("\r\n");
 
         let fut = async {
-            let mut stream = connect_stream(&self.base_url, &self.tls_policy, self.timeout).await?;
+            let mut stream = connect_stream(&self.base_url, &self.tls_policy, timeout).await?;
             stream.write_all(req.as_bytes()).await?;
             if let Some(payload) = body {
                 stream.write_all(payload).await?;
@@ -864,7 +1020,7 @@ impl RestClient {
             read_http_response(&mut stream).await
         };
 
-        tokio::time::timeout(self.timeout, fut)
+        tokio::time::timeout(timeout, fut)
             .await
             .map_err(|_| ClientError::Timeout)?
     }
