@@ -3245,6 +3245,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidite-app"
+version = "0.4.0"
+dependencies = [
+ "eframe",
+ "oxidite-client",
+ "oxidite-proto",
+ "oxidite-theme",
+ "oxidite-vt",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "uuid",
+ "winresource",
+]
+
+[[package]]
 name = "oxidite-client"
 version = "0.4.0"
 dependencies = [

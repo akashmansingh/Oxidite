@@ -10,6 +10,7 @@ members = [
     "crates/oxidite-server",
     "crates/oxidite-console",
     "crates/oxidite-client",
+    "crates/oxidite-app",
 ]
 resolver = "2"
 
