@@ -688,7 +688,7 @@ impl GitDockState {
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     label,
-                    egui::FontId::proportional(13.5),
+                    crate::theme_sync::font_bold(13.5),
                     text_col,
                 );
             };
@@ -721,62 +721,6 @@ impl GitDockState {
                 });
             return None;
         };
-
-        if self.active_tab == DockTab::History {
-            ScrollArea::vertical()
-                .id_salt("oxidite-git-history")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if self.history.is_empty() {
-                        Frame::new()
-                            .inner_margin(Margin::symmetric(12, 12))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(if self.changes.is_repo {
-                                        "No commit history yet."
-                                    } else {
-                                        "No Git repository detected in this directory."
-                                    })
-                                    .color(palette.mute32()),
-                                );
-                            });
-                    } else {
-                        for c in &self.history {
-                            let (row_r, _) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 44.0),
-                                Sense::hover(),
-                            );
-                            ui.painter().line_segment(
-                                [
-                                    Pos2::new(row_r.left(), row_r.bottom()),
-                                    Pos2::new(row_r.right(), row_r.bottom()),
-                                ],
-                                Stroke::new(1.0_f32, palette.line32()),
-                            );
-                            ui.scope_builder(
-                                egui::UiBuilder::new()
-                                    .max_rect(row_r.shrink2(Vec2::new(12.0, 4.0))),
-                                |ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(&c.subject)
-                                                .size(12.5)
-                                                .color(palette.fg32()),
-                                        );
-                                        ui.label(
-                                            RichText::new(&c.hash)
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(palette.mute32()),
-                                        );
-                                    });
-                                },
-                            );
-                        }
-                    }
-                });
-            return None;
-        }
 
         // Branchbar: [branch_icon current_branch ▾]  ...  [Fetch | ▾]
         let (br_rect, _) =
@@ -1003,6 +947,7 @@ impl GitDockState {
         let (total_add, total_del) = self.total_add_del();
         let all_staged =
             !self.changes.files.is_empty() && self.changes.files.iter().all(|f| f.staged);
+        let can_stage = self.changes.is_repo && !self.changes.files.is_empty() && !self.busy;
         let (sr_rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
         ui.painter().line_segment(
@@ -1016,46 +961,38 @@ impl GitDockState {
             egui::UiBuilder::new().max_rect(sr_rect.shrink2(Vec2::new(12.0, 0.0))),
             |ui| {
                 ui.horizontal_centered(|ui| {
-                    if self.changes.ahead > 0 || self.changes.behind > 0 {
+                    if self.changes.is_repo {
+                        if self.changes.ahead > 0 || self.changes.behind > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "↑{} ↓{}",
+                                    self.changes.ahead, self.changes.behind
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(palette.mute32()),
+                            );
+                        }
                         ui.label(
-                            RichText::new(format!(
-                                "↑{} ↓{}",
-                                self.changes.ahead, self.changes.behind
-                            ))
-                            .monospace()
-                            .size(11.5)
-                            .color(palette.mute32()),
+                            RichText::new(format!("+{total_add}"))
+                                .monospace()
+                                .size(11.5)
+                                .color(palette.addbar32()),
+                        );
+                        ui.label(
+                            RichText::new(format!("-{total_del}"))
+                                .monospace()
+                                .size(11.5)
+                                .color(palette.delbar32()),
                         );
                     }
-                    ui.label(
-                        RichText::new(format!("+{total_add}"))
-                            .monospace()
-                            .size(11.5)
-                            .color(palette.addbar32()),
-                    );
-                    ui.label(
-                        RichText::new(format!("-{total_del}"))
-                            .monospace()
-                            .size(11.5)
-                            .color(palette.delbar32()),
-                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let st_lbl = if all_staged {
                             "Unstage all"
                         } else {
                             "Stage all"
                         };
-                        if !self.changes.files.is_empty()
-                            && ui
-                                .add_enabled(
-                                    !self.busy,
-                                    egui::Button::new(
-                                        RichText::new(st_lbl).size(12.0).color(palette.mute32()),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked()
-                        {
+                        if draw_stage_all_btn(ui, palette, st_lbl, can_stage) {
                             self.spawn_stage(
                                 rt,
                                 r.clone(),
@@ -1071,10 +1008,70 @@ impl GitDockState {
             },
         );
 
-        // Reserve full #commitbox height cleanly so Commit Tracked | ▾ is never clipped!
+        if self.active_tab == DockTab::History {
+            ScrollArea::vertical()
+                .id_salt("oxidite-git-history")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if self.history.is_empty() {
+                        Frame::new()
+                            .inner_margin(Margin::symmetric(12, 14))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(
+                                        "No commit history in the current session folder.",
+                                    )
+                                    .italics()
+                                    .size(13.0)
+                                    .color(palette.mute32()),
+                                );
+                            });
+                    } else {
+                        for c in &self.history {
+                            let short_hash: String = c.hash.chars().take(7).collect();
+                            let row_resp = Frame::new()
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 3.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&c.subject)
+                                                    .font(crate::theme_sync::font_bold(13.5))
+                                                    .color(palette.fg32()),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.label(
+                                            RichText::new(&short_hash)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(palette.mute32()),
+                                        );
+                                    });
+                                })
+                                .response;
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(row_resp.rect.left(), row_resp.rect.bottom()),
+                                    Pos2::new(row_resp.rect.right(), row_resp.rect.bottom()),
+                                ],
+                                Stroke::new(1.0_f32, palette.line32()),
+                            );
+                        }
+                    }
+                });
+            return None;
+        }
+
+        // Reserve exact #commitbox height cleanly and anchor Commit Tracked | ▾ at the bottom so it
+        // can never be pushed down or clipped on any window height or message length.
         self.commit_msg_focused = false;
-        let commit_h = if self.commit_expanded { 196.0 } else { 132.0 };
-        let list_h = (ui.available_height() - commit_h).max(64.0);
+        let avail_h = ui.available_height();
+        let target_commit_h: f32 = if self.commit_expanded { 216.0 } else { 150.0 };
+        let commit_h = target_commit_h.min((avail_h - 48.0).max(116.0));
+        let list_h = (avail_h - commit_h).max(48.0);
 
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), list_h),
@@ -1103,7 +1100,7 @@ impl GitDockState {
                                 .inner_margin(Margin::symmetric(12, 14))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        RichText::new("Working tree clean.")
+                                        RichText::new("No changes in this folder.")
                                             .color(palette.mute32()),
                                     );
                                 });
@@ -1116,7 +1113,7 @@ impl GitDockState {
                                 self.selected_diff_path.as_deref() == Some(f.path.as_str());
                             let (name, dir) = split_filename_dir(&f.path);
                             let (row_r, _) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 40.0),
+                                Vec2::new(ui.available_width(), 42.0),
                                 Sense::hover(),
                             );
                             if is_sel {
@@ -1140,24 +1137,36 @@ impl GitDockState {
                                     .max_rect(row_r.shrink2(Vec2::new(10.0, 4.0))),
                                 |ui| {
                                     ui.horizontal_centered(|ui| {
-                                        let left_w = (ui.available_width() - 78.0).max(60.0);
+                                        let stats_reserve = 82.0_f32;
+                                        let left_w =
+                                            (ui.available_width() - stats_reserve).max(48.0);
                                         ui.allocate_ui_with_layout(
-                                            Vec2::new(left_w, 32.0),
+                                            Vec2::new(left_w, 34.0),
                                             Layout::top_down(Align::LEFT),
                                             |ui| {
+                                                ui.set_clip_rect(
+                                                    ui.max_rect().intersect(ui.clip_rect()),
+                                                );
                                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                                ui.label(
-                                                    RichText::new(name)
-                                                        .strong()
-                                                        .size(13.0)
-                                                        .color(palette.fg32()),
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(name)
+                                                            .font(crate::theme_sync::font_bold(
+                                                                13.0,
+                                                            ))
+                                                            .color(palette.fg32()),
+                                                    )
+                                                    .truncate(),
                                                 );
                                                 if !dir.is_empty() {
-                                                    ui.label(
-                                                        RichText::new(dir)
-                                                            .monospace()
-                                                            .size(11.0)
-                                                            .color(palette.mute32()),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(dir)
+                                                                .monospace()
+                                                                .size(11.0)
+                                                                .color(palette.mute32()),
+                                                        )
+                                                        .truncate(),
                                                     );
                                                 }
                                             },
@@ -1166,14 +1175,16 @@ impl GitDockState {
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
-                                                let mut staged = f.staged;
-                                                if ui.checkbox(&mut staged, "").changed() {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if draw_stage_checkbox(
+                                                    ui, &f.path, f.staged, !self.busy, palette,
+                                                ) {
                                                     self.spawn_stage(
                                                         rt,
                                                         r.clone(),
                                                         sid.to_string(),
                                                         vec![f.path.clone()],
-                                                        staged,
+                                                        !f.staged,
                                                         tx.clone(),
                                                         ctx.clone(),
                                                     );
@@ -1212,9 +1223,9 @@ impl GitDockState {
             },
         );
 
-        // #commitbox at bottom of #chg
+        // #commitbox at bottom of #chg — pinned from bottom edge so Commit Tracked never clips
         let (cb_rect, _) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), ui.available_height().max(commit_h)),
+            Vec2::new(ui.available_width(), ui.available_height().max(116.0)),
             Sense::hover(),
         );
         ui.painter().rect_filled(cb_rect, 0, palette.bg32());
@@ -1225,15 +1236,39 @@ impl GitDockState {
             ],
             Stroke::new(1.0_f32, palette.line32()),
         );
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(cb_rect.shrink2(Vec2::new(10.0, 8.0))),
-            |ui| {
-                ui.vertical(|ui| {
-                    let rows = if self.commit_expanded { 6 } else { 2 };
+        let inner = cb_rect.shrink2(Vec2::new(12.0, 10.0));
+        let btn_rect = Rect::from_min_max(
+            Pos2::new(
+                inner.left(),
+                (inner.bottom() - 28.0).max(inner.top() + 34.0),
+            ),
+            inner.max,
+        );
+        let exp_rect = Rect::from_min_max(
+            Pos2::new(
+                inner.left(),
+                (btn_rect.top() - 24.0).max(inner.top() + 14.0),
+            ),
+            Pos2::new(inner.right(), btn_rect.top() - 2.0),
+        );
+        let ta_rect = Rect::from_min_max(
+            inner.min,
+            Pos2::new(
+                inner.right(),
+                (exp_rect.top() - 4.0).max(inner.top() + 20.0),
+            ),
+        );
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(ta_rect), |ui| {
+            ui.set_clip_rect(ta_rect.intersect(ui.clip_rect()));
+            ScrollArea::vertical()
+                .id_salt("oxidite-cmsg-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                     let ta_resp = ui.add(
                         TextEdit::multiline(&mut self.commit_msg)
                             .hint_text("Enter commit message")
-                            .desired_rows(rows)
+                            .desired_rows(2)
                             .desired_width(f32::INFINITY)
                             .frame(false)
                             .font(egui::TextStyle::Monospace),
@@ -1241,85 +1276,80 @@ impl GitDockState {
                     if ta_resp.has_focus() {
                         self.commit_msg_focused = true;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Expand commitbox toggle
-                        if icons::icon_button(
-                            ui,
-                            IconName::ResizeDiag,
-                            Vec2::splat(22.0),
-                            13.0,
-                            self.commit_expanded,
-                            palette,
-                            "Expand commit message",
-                        )
-                        .clicked()
-                        {
-                            self.commit_expanded = !self.commit_expanded;
-                        }
-                    });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let c_lbl = self.commit_mode.label();
-                        let enabled = !self.busy && !self.commit_msg.trim().is_empty();
-                        let (split_rect, main_clicked, caret_clicked) =
-                            draw_split_button(ui, palette, None, c_lbl, enabled);
-                        if main_clicked {
-                            self.commit_menu_open = false;
-                            self.spawn_commit(
-                                rt,
-                                r.clone(),
-                                sid.to_string(),
-                                tx.clone(),
-                                ctx.clone(),
-                            );
-                        }
-                        if caret_clicked {
-                            self.commit_menu_open = !self.commit_menu_open;
-                            self.branch_menu_open = false;
-                            self.fetch_menu_open = false;
-                        }
-                        if self.commit_menu_open {
-                            let mut picked = None;
-                            let menu_w = 248.0_f32;
-                            let dismiss = show_shadow_menu(
-                                ctx,
-                                ui.id().with("commit_shadow_menu"),
-                                ShadowMenuSpec {
-                                    anchor: Pos2::new(
-                                        (split_rect.right() - menu_w).max(8.0),
-                                        split_rect.top() - 4.0,
-                                    ),
-                                    width: menu_w,
-                                    anchor_bottom: true,
-                                },
-                                palette,
-                                |ui| {
-                                    for mode in
-                                        [CommitMode::Tracked, CommitMode::Staged, CommitMode::All]
-                                    {
-                                        if shadow_menu_row(
-                                            ui,
-                                            palette,
-                                            mode.label(),
-                                            mode.hint(),
-                                            self.commit_mode == mode,
-                                        ) {
-                                            picked = Some(mode);
-                                        }
-                                    }
-                                },
-                            );
-                            if let Some(m) = picked {
-                                self.commit_mode = m;
-                                self.commit_menu_open = false;
-                            } else if dismiss && !caret_clicked {
-                                self.commit_menu_open = false;
-                            }
-                        }
-                    });
                 });
-            },
-        );
+        });
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(exp_rect), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icons::icon_button(
+                    ui,
+                    IconName::ResizeDiag,
+                    Vec2::splat(22.0),
+                    13.0,
+                    self.commit_expanded,
+                    palette,
+                    "Expand commit message",
+                )
+                .clicked()
+                {
+                    self.commit_expanded = !self.commit_expanded;
+                }
+            });
+        });
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(btn_rect), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let c_lbl = self.commit_mode.label();
+                let enabled = !self.busy && !self.commit_msg.trim().is_empty();
+                let (split_rect, main_clicked, caret_clicked) =
+                    draw_split_button(ui, palette, None, c_lbl, enabled);
+                if main_clicked {
+                    self.commit_menu_open = false;
+                    self.spawn_commit(rt, r.clone(), sid.to_string(), tx.clone(), ctx.clone());
+                }
+                if caret_clicked {
+                    self.commit_menu_open = !self.commit_menu_open;
+                    self.branch_menu_open = false;
+                    self.fetch_menu_open = false;
+                }
+                if self.commit_menu_open {
+                    let mut picked = None;
+                    let menu_w = 248.0_f32;
+                    let dismiss = show_shadow_menu(
+                        ctx,
+                        ui.id().with("commit_shadow_menu"),
+                        ShadowMenuSpec {
+                            anchor: Pos2::new(
+                                (split_rect.right() - menu_w).max(8.0),
+                                split_rect.top() - 4.0,
+                            ),
+                            width: menu_w,
+                            anchor_bottom: true,
+                        },
+                        palette,
+                        |ui| {
+                            for mode in [CommitMode::Tracked, CommitMode::Staged, CommitMode::All] {
+                                if shadow_menu_row(
+                                    ui,
+                                    palette,
+                                    mode.label(),
+                                    mode.hint(),
+                                    self.commit_mode == mode,
+                                ) {
+                                    picked = Some(mode);
+                                }
+                            }
+                        },
+                    );
+                    if let Some(m) = picked {
+                        self.commit_mode = m;
+                        self.commit_menu_open = false;
+                    } else if dismiss && !caret_clicked {
+                        self.commit_menu_open = false;
+                    }
+                }
+            });
+        });
 
         action
     }
@@ -1456,6 +1486,76 @@ fn split_filename_dir(path: &str) -> (&str, &str) {
             None => (path, ""),
         },
     }
+}
+
+fn draw_stage_all_btn(ui: &mut egui::Ui, p: &UiPalette, label: &str, enabled: bool) -> bool {
+    let font = egui::FontId::proportional(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), p.mute32());
+    let w = galley.size().x + 14.0;
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), sense);
+    let fg = if !enabled {
+        Color32::from_rgba_unmultiplied(p.mute.r, p.mute.g, p.mute.b, 130)
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), p.bg3_32());
+        p.fg32()
+    } else {
+        p.mute32()
+    };
+    ui.painter()
+        .text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+    enabled && resp.clicked()
+}
+
+fn draw_stage_checkbox(
+    ui: &mut egui::Ui,
+    path: &str,
+    checked: bool,
+    enabled: bool,
+    p: &UiPalette,
+) -> bool {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+    let resp = ui.interact(rect, ui.id().with(("stage_chk", path)), sense);
+    let id_box = rect.shrink(0.5);
+    if checked {
+        ui.painter()
+            .rect_filled(id_box, CornerRadius::same(3), p.acc32());
+        let check_col = p.on_acc32();
+        let a = Pos2::new(id_box.left() + 3.0, id_box.center().y + 0.5);
+        let b = Pos2::new(id_box.left() + 6.0, id_box.bottom() - 3.5);
+        let c = Pos2::new(id_box.right() - 2.5, id_box.top() + 3.5);
+        ui.painter().add(egui::Shape::line(
+            vec![a, b, c],
+            Stroke::new(1.8_f32, check_col),
+        ));
+    } else {
+        ui.painter()
+            .rect_filled(id_box, CornerRadius::same(3), p.bg2_32());
+        let border = if enabled && resp.hovered() {
+            p.fg32()
+        } else {
+            p.mute32()
+        };
+        ui.painter().rect_stroke(
+            id_box,
+            CornerRadius::same(3),
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    enabled && resp.clicked()
 }
 
 /// Draws a cohesive left-to-right `.split-btn`: `[icon? label | ▾]`.

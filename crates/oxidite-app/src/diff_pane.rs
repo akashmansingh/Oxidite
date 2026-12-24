@@ -435,8 +435,7 @@ fn show_panel_header(
                 );
                 let title_resp = ui.label(
                     RichText::new(title)
-                        .strong()
-                        .size(15.0)
+                        .font(crate::theme_sync::font_bold(15.0))
                         .color(palette.fg32()),
                 );
                 // Clip subtitle strictly BEFORE the right-hand close button (`32px`) so long
@@ -711,20 +710,33 @@ fn show_file_viewer(
             ui.horizontal_centered(|ui| {
                 let (ico_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
                 icons::draw_icon(ui.painter(), ico_r, IconName::File, palette.fg32());
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(&title)
-                            .strong()
-                            .size(13.5)
-                            .color(palette.fg32()),
-                    );
-                    ui.label(
-                        RichText::new(&full_path)
-                            .monospace()
-                            .size(10.5)
-                            .color(palette.mute32()),
-                    );
-                });
+                let right_reserve = if is_md { 220.0 } else { 124.0 };
+                let title_w = (h_rect.width() - right_reserve - 44.0).max(80.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(title_w, 36.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&title)
+                                    .font(crate::theme_sync::font_bold(13.5))
+                                    .color(palette.fg32()),
+                            )
+                            .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&full_path)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(palette.mute32()),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icons::icon_button(
@@ -892,14 +904,26 @@ fn render_light_markdown(ui: &mut egui::Ui, md: &str, palette: &UiPalette) {
         }
         if let Some(h1) = line.strip_prefix("# ") {
             ui.add_space(6.0);
-            ui.label(RichText::new(h1).strong().size(20.0).color(palette.fg32()));
+            ui.label(
+                RichText::new(h1)
+                    .font(crate::theme_sync::font_bold(20.0))
+                    .color(palette.fg32()),
+            );
             ui.separator();
         } else if let Some(h2) = line.strip_prefix("## ") {
             ui.add_space(6.0);
-            ui.label(RichText::new(h2).strong().size(16.5).color(palette.fg32()));
+            ui.label(
+                RichText::new(h2)
+                    .font(crate::theme_sync::font_bold(16.5))
+                    .color(palette.fg32()),
+            );
         } else if let Some(h3) = line.strip_prefix("### ") {
             ui.add_space(4.0);
-            ui.label(RichText::new(h3).strong().size(14.5).color(palette.fg32()));
+            ui.label(
+                RichText::new(h3)
+                    .font(crate::theme_sync::font_bold(14.5))
+                    .color(palette.fg32()),
+            );
         } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("•").color(palette.acc32()));
