@@ -6,9 +6,107 @@
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Vec2,
 };
+use oxidite_client::UserSettingsDto;
 use oxidite_theme::{Rgb, Theme, ThemeTokens};
 use oxidite_vt::grid::Color as VtColor;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopPrefs {
+    pub theme_name: String,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub dim_inactive_panes: bool,
+    pub always_show_tabs: bool,
+    pub use_active_title: bool,
+    pub auto_copy_selection: bool,
+    pub trim_paste_whitespace: bool,
+    pub ctrl_scroll_zoom: bool,
+}
+
+impl Default for DesktopPrefs {
+    fn default() -> Self {
+        Self {
+            theme_name: "pitch-black".to_string(),
+            font_size: 14.0,
+            line_height: 1.2,
+            dim_inactive_panes: true,
+            always_show_tabs: true,
+            use_active_title: true,
+            auto_copy_selection: false,
+            trim_paste_whitespace: true,
+            ctrl_scroll_zoom: true,
+        }
+    }
+}
+
+impl DesktopPrefs {
+    pub fn load_from_disk() -> Self {
+        let path = prefs_file_path();
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .map(Self::sanitized)
+            .unwrap_or_default()
+    }
+
+    pub fn save_to_disk(&self) {
+        let path = prefs_file_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        if Theme::preset_by_name(&self.theme_name).is_none() {
+            self.theme_name = "pitch-black".to_string();
+        }
+        if !self.font_size.is_finite() {
+            self.font_size = 14.0;
+        }
+        self.font_size = self.font_size.clamp(10.0, 28.0);
+        if !self.line_height.is_finite() {
+            self.line_height = 1.2;
+        }
+        self.line_height = self.line_height.clamp(1.0, 1.8);
+        self
+    }
+
+    #[must_use]
+    pub fn to_server_dto(&self) -> UserSettingsDto {
+        let server_theme = match self.theme_name.as_str() {
+            "pitch-black" => "high-contrast-dark",
+            "bright-white" => "high-contrast-light",
+            "default-dark" => "onyx",
+            "dracula" | "gruvbox-dark" | "nord" | "one-dark" | "solarized-dark"
+            | "solarized-light" => self.theme_name.as_str(),
+            _ => "onyx",
+        };
+        UserSettingsDto {
+            theme: server_theme.to_string(),
+            dim_inactive_panes: self.dim_inactive_panes,
+            font_size: self.font_size.round() as u16,
+            line_height: self.line_height,
+            always_show_tabs: self.always_show_tabs,
+            use_active_title: self.use_active_title,
+            trim_paste_whitespace: self.trim_paste_whitespace,
+            auto_copy_selection: self.auto_copy_selection,
+            ctrl_scroll_zoom: self.ctrl_scroll_zoom,
+            ..Default::default()
+        }
+    }
+}
+
+fn prefs_file_path() -> PathBuf {
+    crate::gateway::oxidite_data_dir().join("desktop_prefs.json")
+}
 
 #[must_use]
 pub fn to_color32(c: Rgb) -> Color32 {

@@ -9,6 +9,15 @@ pub enum AppAction {
     PasteClipboard,
     NewTab,
     CloseTab,
+    SplitHorizontal,
+    SplitVertical,
+    ToggleZoomPane,
+    NextPane,
+    ToggleCommandPalette,
+    ToggleSidebar,
+    ToggleGitPanel,
+    ToggleComposer,
+    OpenSettings,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -26,11 +35,21 @@ pub fn match_shortcut(key: Key, modifiers: Modifiers) -> Option<AppAction> {
             Key::V => Some(AppAction::PasteClipboard),
             Key::T => Some(AppAction::NewTab),
             Key::W => Some(AppAction::CloseTab),
+            Key::D => Some(AppAction::SplitHorizontal),
+            Key::E => Some(AppAction::SplitVertical),
+            Key::Z => Some(AppAction::ToggleZoomPane),
+            Key::B => Some(AppAction::ToggleSidebar),
+            Key::G => Some(AppAction::ToggleGitPanel),
+            Key::P => Some(AppAction::ToggleCommandPalette),
+            Key::Enter => Some(AppAction::NextPane),
             _ => None,
         };
     }
-    if ctrl_or_cmd && !modifiers.alt {
+    if ctrl_or_cmd && !modifiers.alt && !modifiers.shift {
         match key {
+            Key::K => return Some(AppAction::ToggleCommandPalette),
+            Key::Comma => return Some(AppAction::OpenSettings),
+            Key::Space => return Some(AppAction::ToggleComposer),
             Key::Equals | Key::Plus => return Some(AppAction::ZoomIn),
             Key::Minus => return Some(AppAction::ZoomOut),
             Key::Num0 => return Some(AppAction::ZoomReset),
@@ -297,6 +316,18 @@ mod tests {
         assert_eq!(
             match_shortcut(Key::C, Modifiers::CTRL | Modifiers::SHIFT),
             Some(AppAction::CopySelection)
+        );
+        assert_eq!(
+            match_shortcut(Key::K, Modifiers::CTRL),
+            Some(AppAction::ToggleCommandPalette)
+        );
+        assert_eq!(
+            match_shortcut(Key::D, Modifiers::CTRL | Modifiers::SHIFT),
+            Some(AppAction::SplitHorizontal)
+        );
+        assert_eq!(
+            match_shortcut(Key::Comma, Modifiers::CTRL),
+            Some(AppAction::OpenSettings)
         );
     }
 }

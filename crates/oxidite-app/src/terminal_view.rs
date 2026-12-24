@@ -51,11 +51,30 @@ impl TerminalSelection {
     }
 }
 
+pub struct TerminalRenderOpts {
+    pub font_size: f32,
+    pub line_height: f32,
+    pub focused: bool,
+    pub is_active_pane: bool,
+    pub dim_inactive_panes: bool,
+    pub auto_copy_selection: bool,
+    pub ctrl_scroll_zoom: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct CanvasOutput {
+    pub resized_to: Option<TermSize>,
+    pub clicked: bool,
+    pub auto_copied_text: Option<String>,
+    pub zoom_delta: i8,
+    pub opened_url: Option<String>,
+}
+
 pub struct TerminalCanvas {
     pub terminal: Terminal,
     parser: Parser,
     pub selection: Option<TerminalSelection>,
-    cached_metrics: Option<(u32, u32, f32, f32)>,
+    cached_metrics: Option<(u32, u32, u32, f32, f32)>,
     last_sent_size: TermSize,
     selecting: bool,
 }
@@ -152,11 +171,13 @@ impl TerminalCanvas {
         }
     }
 
-    fn measure_cell(&mut self, ui: &egui::Ui, font_size: f32) -> (f32, f32) {
+    fn measure_cell(&mut self, ui: &egui::Ui, font_size: f32, line_height: f32) -> (f32, f32) {
         let font_bits = font_size.to_bits();
+        let lh_bits = line_height.to_bits();
         let ppp_bits = ui.ctx().pixels_per_point().to_bits();
-        if let Some((fb, pb, w, h)) = self.cached_metrics
+        if let Some((fb, lb, pb, w, h)) = self.cached_metrics
             && fb == font_bits
+            && lb == lh_bits
             && pb == ppp_bits
         {
             return (w, h);
@@ -167,48 +188,54 @@ impl TerminalCanvas {
             let sample = "WWWWWWWWWW";
             let galley = f.layout_no_wrap(sample.to_string(), font_id.clone(), Color32::WHITE);
             let w = (galley.size().x / 10.0).max(4.0);
-            let h = f.row_height(&font_id).max(8.0);
+            let base_h = f.row_height(&font_id).max(8.0);
+            let h = (base_h * (line_height / 1.15).clamp(0.85, 1.8)).max(8.0);
             (w, h)
         });
-        self.cached_metrics = Some((font_bits, ppp_bits, w, h));
+        self.cached_metrics = Some((font_bits, lh_bits, ppp_bits, w, h));
         (w, h)
     }
 
-    /// Renders the terminal grid and returns `Some(new_size)` when a resize should be sent to the backend.
+    /// Renders the terminal grid and returns resize / click / copy / zoom interactions.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         theme: &Theme,
-        font_size: f32,
-        focused: bool,
-    ) -> Option<TermSize> {
+        opts: TerminalRenderOpts,
+    ) -> CanvasOutput {
+        let mut output = CanvasOutput::default();
         let avail = ui.available_size();
         let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
         if !ui.is_rect_visible(rect) {
-            return None;
+            return output;
         }
 
-        if response.clicked() {
+        if response.clicked() || response.drag_started() {
             response.request_focus();
+            output.clicked = true;
         }
 
-        let (cell_w, cell_h) = self.measure_cell(ui, font_size);
+        let (cell_w, cell_h) = self.measure_cell(ui, opts.font_size, opts.line_height);
         let inner = rect.shrink2(Vec2::new(PADDING_X, PADDING_Y));
         let cols = ((inner.width() / cell_w).floor() as usize).clamp(10, 500) as u16;
         let rows = ((inner.height() / cell_h).floor() as usize).clamp(3, 200) as u16;
 
-        let mut resized_to = None;
         if cols != self.last_sent_size.cols || rows != self.last_sent_size.rows {
             self.last_sent_size = TermSize { rows, cols };
             self.terminal.resize(usize::from(cols), usize::from(rows));
             self.selection = None;
-            resized_to = Some(self.last_sent_size);
+            output.resized_to = Some(self.last_sent_size);
         }
 
-        // Mouse wheel scrollback.
         if response.hovered() {
-            let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y + i.raw_scroll_delta.y);
-            if scroll_delta.abs() > 1.0 {
+            let (scroll_delta, modifiers) =
+                ui.input(|i| (i.smooth_scroll_delta.y + i.raw_scroll_delta.y, i.modifiers));
+            if opts.ctrl_scroll_zoom
+                && (modifiers.ctrl || modifiers.command)
+                && scroll_delta.abs() > 1.0
+            {
+                output.zoom_delta = if scroll_delta > 0.0 { 1 } else { -1 };
+            } else if scroll_delta.abs() > 1.0 {
                 let lines = (scroll_delta / cell_h).round() as isize;
                 if lines != 0 {
                     self.terminal.grid.scroll_display(lines);
@@ -216,7 +243,6 @@ impl TerminalCanvas {
             }
         }
 
-        // Mouse text selection.
         let coord_from_pos = |pos: Pos2| -> GridCoord {
             let rel_x = (pos.x - inner.left()).max(0.0);
             let rel_y = (pos.y - inner.top()).max(0.0);
@@ -244,19 +270,56 @@ impl TerminalCanvas {
             sel.focus = coord_from_pos(pos);
         } else if response.drag_stopped() {
             self.selecting = false;
+            if opts.auto_copy_selection {
+                output.auto_copied_text = self.selected_text().filter(|s| !s.is_empty());
+            }
         } else if response.clicked() && !ui.input(|i| i.modifiers.shift) {
+            if ui.input(|i| i.modifiers.ctrl || i.modifiers.command)
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                let c = coord_from_pos(pos);
+                if let Some(cell) = self
+                    .terminal
+                    .grid
+                    .display_row(c.row)
+                    .and_then(|r| r.cells.get(c.col))
+                    && cell.hyperlink_id != 0
+                    && let Some(url) = self.terminal.grid.lookup_hyperlink(cell.hyperlink_id)
+                {
+                    output.opened_url = Some(url.to_string());
+                }
+            }
             self.selection = None;
         }
 
         if response.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::Text);
+            let over_link = ui
+                .input(|i| {
+                    (i.modifiers.ctrl || i.modifiers.command)
+                        .then(|| i.pointer.hover_pos())
+                        .flatten()
+                })
+                .and_then(|pos| {
+                    let c = coord_from_pos(pos);
+                    self.terminal
+                        .grid
+                        .display_row(c.row)
+                        .and_then(|r| r.cells.get(c.col))
+                        .map(|cell| cell.hyperlink_id != 0)
+                })
+                .unwrap_or(false);
+            ui.ctx().set_cursor_icon(if over_link {
+                CursorIcon::PointingHand
+            } else {
+                CursorIcon::Text
+            });
         }
 
         let painter = ui.painter_at(rect);
         let default_bg = to_color32(theme.background);
         painter.rect_filled(rect, CornerRadius::ZERO, default_bg);
 
-        let font_id = FontId::new(font_size, FontFamily::Monospace);
+        let font_id = FontId::new(opts.font_size, FontFamily::Monospace);
         let grid_rows = self.terminal.grid.rows;
         let grid_cols = self.terminal.grid.cols;
 
@@ -408,7 +471,7 @@ impl TerminalCanvas {
                 let cursor_col = to_color32(theme.cursor);
                 let cursor_rect = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w, cell_h));
 
-                if !focused {
+                if !opts.focused || !opts.is_active_pane {
                     painter.rect_stroke(
                         cursor_rect,
                         CornerRadius::ZERO,
@@ -468,7 +531,15 @@ impl TerminalCanvas {
             );
         }
 
-        resized_to
+        if !opts.is_active_pane && opts.dim_inactive_panes {
+            painter.rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 72),
+            );
+        }
+
+        output
     }
 }
 
