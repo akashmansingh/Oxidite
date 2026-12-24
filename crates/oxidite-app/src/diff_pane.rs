@@ -433,18 +433,30 @@ fn show_panel_header(
                     icon_name,
                     Color32::from_rgba_unmultiplied(palette.fg.r, palette.fg.g, palette.fg.b, 190),
                 );
-                ui.label(
+                let title_resp = ui.label(
                     RichText::new(title)
                         .strong()
                         .size(15.0)
                         .color(palette.fg32()),
                 );
-                if !subtitle.is_empty() {
-                    ui.label(
-                        RichText::new(subtitle)
-                            .monospace()
-                            .size(12.0)
-                            .color(palette.mute32()),
+                // Clip subtitle strictly BEFORE the right-hand close button (`32px`) so long
+                // file paths never overlap `×`.
+                let sub_left = title_resp.rect.right() + 8.0;
+                let sub_max_r = h_rect.right() - 42.0;
+                if !subtitle.is_empty() && sub_max_r > sub_left + 16.0 {
+                    let sub_rect = Rect::from_min_max(
+                        Pos2::new(sub_left, h_rect.top()),
+                        Pos2::new(sub_max_r, h_rect.bottom()),
+                    );
+                    let clipped = ui
+                        .painter()
+                        .with_clip_rect(sub_rect.intersect(ui.clip_rect()));
+                    clipped.text(
+                        Pos2::new(sub_rect.left(), sub_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        subtitle,
+                        FontId::monospace(12.0),
+                        palette.mute32(),
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -522,8 +534,9 @@ fn show_diff_viewer(
         .id_salt(("diff_scroll", diff_path))
         .auto_shrink([false, false])
         .show_rows(ui, row_h, rows.len(), |ui, row_range| {
-            let side_w = ((avail_w - gutter_w * 2.0 - 1.0) * 0.5).max(120.0);
+            let side_w = ((avail_w - gutter_w * 2.0 - 1.0) * 0.5).max(200.0);
             let total_w = (gutter_w + side_w) * 2.0 + 1.0;
+            let outer_clip = ui.clip_rect();
 
             for idx in row_range {
                 let Some(row) = rows.get(idx) else {
@@ -581,7 +594,7 @@ fn show_diff_viewer(
 
                         // Left cell (.del or .nil or context)
                         if let Some(ln) = lnum {
-                            p.text(
+                            p.with_clip_rect(ln_rect.intersect(outer_clip)).text(
                                 Pos2::new(ln_rect.right() - 8.0, ln_rect.center().y),
                                 Align2::RIGHT_CENTER,
                                 ln.to_string(),
@@ -600,18 +613,25 @@ fn show_diff_viewer(
                             }
                             let job = highlight_code_job(code, &mono_font, palette);
                             let galley = p.layout_job(job);
-                            p.with_clip_rect(lcode_rect).galley(
+                            let code_clip = lcode_rect
+                                .shrink2(Vec2::new(4.0, 0.0))
+                                .intersect(outer_clip);
+                            p.with_clip_rect(code_clip).galley(
                                 Pos2::new(lcode_rect.left() + 8.0, lcode_rect.top() + 1.5),
                                 galley,
                                 palette.fg32(),
                             );
                         } else if !*context {
-                            draw_diagonal_hatch(p, lcode_rect, palette.line32());
+                            draw_diagonal_hatch(
+                                &p.with_clip_rect(outer_clip),
+                                lcode_rect,
+                                palette.line32(),
+                            );
                         }
 
                         // Right cell (.add or .nil or context)
                         if let Some(rn) = rnum {
-                            p.text(
+                            p.with_clip_rect(rn_rect.intersect(outer_clip)).text(
                                 Pos2::new(rn_rect.right() - 8.0, rn_rect.center().y),
                                 Align2::RIGHT_CENTER,
                                 rn.to_string(),
@@ -630,13 +650,20 @@ fn show_diff_viewer(
                             }
                             let job = highlight_code_job(code, &mono_font, palette);
                             let galley = p.layout_job(job);
-                            p.with_clip_rect(rcode_rect).galley(
+                            let code_clip = rcode_rect
+                                .shrink2(Vec2::new(4.0, 0.0))
+                                .intersect(outer_clip);
+                            p.with_clip_rect(code_clip).galley(
                                 Pos2::new(rcode_rect.left() + 8.0, rcode_rect.top() + 1.5),
                                 galley,
                                 palette.fg32(),
                             );
                         } else if !*context {
-                            draw_diagonal_hatch(p, rcode_rect, palette.line32());
+                            draw_diagonal_hatch(
+                                &p.with_clip_rect(outer_clip),
+                                rcode_rect,
+                                palette.line32(),
+                            );
                         }
                     }
                 }
