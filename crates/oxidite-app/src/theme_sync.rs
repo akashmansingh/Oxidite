@@ -1,13 +1,14 @@
 //! Theme synchronization and OS font loading for Oxidite.
 //!
-//! Translates `oxidite-theme` palettes and semantic tokens into `egui` colors and visuals, and
-//! resolves VT 16/256/truecolor cell colors consistently across every theme.
+//! Translates the 12 exact `web/src/style.css` palettes (`web_themes::UiPalette`) and `oxidite-theme`
+//! tokens into `egui` colors and visuals, resolving VT 16/256/truecolor cells identically.
 
+use crate::web_themes::{self, UiPalette};
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Vec2,
 };
 use oxidite_client::UserSettingsDto;
-use oxidite_theme::{Rgb, Theme, ThemeTokens};
+use oxidite_theme::{Rgb, Theme};
 use oxidite_vt::grid::Color as VtColor;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -17,28 +18,56 @@ use std::sync::Arc;
 #[serde(default)]
 pub struct DesktopPrefs {
     pub theme_name: String,
-    pub font_size: f32,
-    pub line_height: f32,
+    pub sync_with_os: bool,
     pub dim_inactive_panes: bool,
+    pub new_tab_position: String,
     pub always_show_tabs: bool,
     pub use_active_title: bool,
+    pub tab_width_mode: String,
+    pub tab_spacing: u16,
+    pub pane_animations: bool,
+    pub font_family: String,
+    pub font_weight: String,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub show_ligatures: bool,
+    pub cursor_style: String,
+    pub cursor_blink: bool,
+    pub gpu_rendering: bool,
     pub auto_copy_selection: bool,
     pub trim_paste_whitespace: bool,
+    pub word_delimiters: String,
+    pub snap_to_grid: bool,
     pub ctrl_scroll_zoom: bool,
+    pub detect_urls: bool,
 }
 
 impl Default for DesktopPrefs {
     fn default() -> Self {
         Self {
-            theme_name: "pitch-black".to_string(),
-            font_size: 14.0,
-            line_height: 1.2,
-            dim_inactive_panes: true,
+            theme_name: "onyx".to_string(),
+            sync_with_os: false,
+            dim_inactive_panes: false,
+            new_tab_position: "afterLast".to_string(),
             always_show_tabs: true,
             use_active_title: true,
+            tab_width_mode: "equal".to_string(),
+            tab_spacing: 6,
+            pane_animations: true,
+            font_family: "JetBrains Mono".to_string(),
+            font_weight: "normal".to_string(),
+            font_size: 14.0,
+            line_height: 1.2,
+            show_ligatures: false,
+            cursor_style: "block".to_string(),
+            cursor_blink: true,
+            gpu_rendering: true,
             auto_copy_selection: false,
             trim_paste_whitespace: true,
+            word_delimiters: "/\\()\"'-.,:;<>~!@#$%^&*|+=[]{}~?|".to_string(),
+            snap_to_grid: true,
             ctrl_scroll_zoom: true,
+            detect_urls: true,
         }
     }
 }
@@ -65,9 +94,7 @@ impl DesktopPrefs {
 
     #[must_use]
     pub fn sanitized(mut self) -> Self {
-        if Theme::preset_by_name(&self.theme_name).is_none() {
-            self.theme_name = "pitch-black".to_string();
-        }
+        self.theme_name = web_themes::palette_by_id(&self.theme_name).id.to_string();
         if !self.font_size.is_finite() {
             self.font_size = 14.0;
         }
@@ -75,32 +102,70 @@ impl DesktopPrefs {
         if !self.line_height.is_finite() {
             self.line_height = 1.2;
         }
-        self.line_height = self.line_height.clamp(1.0, 1.8);
+        self.line_height = self.line_height.clamp(1.0, 2.0);
+        self.tab_spacing = self.tab_spacing.clamp(2, 16);
         self
     }
 
     #[must_use]
+    pub fn palette(&self) -> &'static UiPalette {
+        web_themes::palette_by_id(&self.theme_name)
+    }
+
+    #[must_use]
     pub fn to_server_dto(&self) -> UserSettingsDto {
-        let server_theme = match self.theme_name.as_str() {
-            "pitch-black" => "high-contrast-dark",
-            "bright-white" => "high-contrast-light",
-            "default-dark" => "onyx",
-            "dracula" | "gruvbox-dark" | "nord" | "one-dark" | "solarized-dark"
-            | "solarized-light" => self.theme_name.as_str(),
-            _ => "onyx",
-        };
         UserSettingsDto {
-            theme: server_theme.to_string(),
+            theme: web_themes::palette_by_id(&self.theme_name).id.to_string(),
+            sync_with_os: self.sync_with_os,
             dim_inactive_panes: self.dim_inactive_panes,
+            font_family: self.font_family.clone(),
+            font_weight: self.font_weight.clone(),
             font_size: self.font_size.round() as u16,
             line_height: self.line_height,
+            show_ligatures: self.show_ligatures,
+            cursor_style: self.cursor_style.clone(),
+            cursor_blink: self.cursor_blink,
+            gpu_rendering: self.gpu_rendering,
+            tab_width_mode: self.tab_width_mode.clone(),
+            tab_spacing: self.tab_spacing,
+            new_tab_position: self.new_tab_position.clone(),
             always_show_tabs: self.always_show_tabs,
             use_active_title: self.use_active_title,
+            pane_animations: self.pane_animations,
             trim_paste_whitespace: self.trim_paste_whitespace,
             auto_copy_selection: self.auto_copy_selection,
+            word_delimiters: self.word_delimiters.clone(),
+            snap_to_grid: self.snap_to_grid,
             ctrl_scroll_zoom: self.ctrl_scroll_zoom,
-            ..Default::default()
+            detect_urls: self.detect_urls,
         }
+    }
+
+    pub fn apply_server_dto(&mut self, dto: &UserSettingsDto) {
+        self.theme_name = web_themes::palette_by_id(&dto.theme).id.to_string();
+        self.sync_with_os = dto.sync_with_os;
+        self.dim_inactive_panes = dto.dim_inactive_panes;
+        self.font_family = dto.font_family.clone();
+        self.font_weight = dto.font_weight.clone();
+        self.font_size = f32::from(dto.font_size);
+        self.line_height = dto.line_height;
+        self.show_ligatures = dto.show_ligatures;
+        self.cursor_style = dto.cursor_style.clone();
+        self.cursor_blink = dto.cursor_blink;
+        self.gpu_rendering = dto.gpu_rendering;
+        self.tab_width_mode = dto.tab_width_mode.clone();
+        self.tab_spacing = dto.tab_spacing;
+        self.new_tab_position = dto.new_tab_position.clone();
+        self.always_show_tabs = dto.always_show_tabs;
+        self.use_active_title = dto.use_active_title;
+        self.pane_animations = dto.pane_animations;
+        self.trim_paste_whitespace = dto.trim_paste_whitespace;
+        self.auto_copy_selection = dto.auto_copy_selection;
+        self.word_delimiters = dto.word_delimiters.clone();
+        self.snap_to_grid = dto.snap_to_grid;
+        self.ctrl_scroll_zoom = dto.ctrl_scroll_zoom;
+        self.detect_urls = dto.detect_urls;
+        *self = self.clone().sanitized();
     }
 }
 
@@ -111,14 +176,6 @@ fn prefs_file_path() -> PathBuf {
 #[must_use]
 pub fn to_color32(c: Rgb) -> Color32 {
     Color32::from_rgb(c.r, c.g, c.b)
-}
-
-#[must_use]
-pub fn is_dark_theme(theme: &Theme) -> bool {
-    let bg = theme.background;
-    // Perceived luminance (BT.709) < 0.5 => dark surface
-    let lum = 0.2126 * f32::from(bg.r) + 0.7152 * f32::from(bg.g) + 0.0722 * f32::from(bg.b);
-    lum < 128.0
 }
 
 #[must_use]
@@ -193,38 +250,34 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Applies the active `oxidite-theme` tokens to `egui`'s chrome visuals.
-pub fn apply_theme_visuals(ctx: &egui::Context, theme: &Theme, tokens: &ThemeTokens) {
-    let dark = is_dark_theme(theme);
-    let mut v = if dark {
+/// Applies the exact `web/src/style.css` palette to `egui` visuals cleanly.
+pub fn apply_web_palette_visuals(ctx: &egui::Context, p: &UiPalette) {
+    let mut v = if p.is_dark {
         egui::Visuals::dark()
     } else {
         egui::Visuals::light()
     };
 
-    let bg_primary = to_color32(tokens.background_primary);
-    let bg_secondary = to_color32(tokens.background_secondary);
-    let bg_tertiary = to_color32(tokens.background_tertiary);
-    let bg_elevated = to_color32(tokens.background_elevated);
-    let fg_primary = to_color32(tokens.foreground_primary);
-    let fg_secondary = to_color32(tokens.foreground_secondary);
-    let border = to_color32(tokens.border_default);
-    let active_border = to_color32(tokens.border_active);
-    let hover_bg = to_color32(tokens.hover_background);
-    let selection_bg = to_color32(tokens.selection_background);
-    let accent = to_color32(tokens.accent_primary);
+    let bg = p.bg32();
+    let bg2 = p.bg2_32();
+    let bg3 = p.bg3_32();
+    let line = p.line32();
+    let fg = p.fg32();
+    let mute = p.mute32();
+    let acc = p.acc32();
+    let sel = to_color32(p.selection_bg);
 
-    v.panel_fill = bg_primary;
-    v.window_fill = bg_elevated;
-    v.extreme_bg_color = bg_secondary;
-    v.faint_bg_color = bg_tertiary;
-    v.override_text_color = Some(fg_primary);
-    v.selection.bg_fill = selection_bg;
-    v.selection.stroke = Stroke::new(1.0_f32, active_border);
-    v.hyperlink_color = accent;
-    v.window_corner_radius = CornerRadius::same(6);
-    v.menu_corner_radius = CornerRadius::same(5);
-    v.window_stroke = Stroke::new(1.0_f32, border);
+    v.panel_fill = bg;
+    v.window_fill = bg;
+    v.extreme_bg_color = bg2;
+    v.faint_bg_color = bg3;
+    v.override_text_color = Some(fg);
+    v.selection.bg_fill = sel;
+    v.selection.stroke = Stroke::new(1.0_f32, acc);
+    v.hyperlink_color = p.acc2_32();
+    v.window_corner_radius = CornerRadius::same(0);
+    v.menu_corner_radius = CornerRadius::same(6);
+    v.window_stroke = Stroke::new(1.0_f32, mute);
     v.window_shadow = egui::Shadow::NONE;
     v.popup_shadow = egui::Shadow::NONE;
 
@@ -235,27 +288,27 @@ pub fn apply_theme_visuals(ctx: &egui::Context, theme: &Theme, tokens: &ThemeTok
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        w.corner_radius = CornerRadius::same(4);
+        w.corner_radius = CornerRadius::same(5);
     }
 
-    v.widgets.noninteractive.bg_fill = bg_secondary;
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, fg_secondary);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, border);
+    v.widgets.noninteractive.bg_fill = bg2;
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, mute);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, line);
 
-    v.widgets.inactive.bg_fill = bg_tertiary;
-    v.widgets.inactive.weak_bg_fill = bg_tertiary;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, fg_primary);
+    v.widgets.inactive.bg_fill = bg2;
+    v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, line);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, fg);
 
-    v.widgets.hovered.bg_fill = hover_bg;
-    v.widgets.hovered.weak_bg_fill = hover_bg;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, active_border);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, fg_primary);
+    v.widgets.hovered.bg_fill = bg3;
+    v.widgets.hovered.weak_bg_fill = bg3;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, mute);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, fg);
 
-    v.widgets.active.bg_fill = selection_bg;
-    v.widgets.active.weak_bg_fill = selection_bg;
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
-    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, fg_primary);
+    v.widgets.active.bg_fill = UiPalette::mix(p.acc, p.bg3, 0.22);
+    v.widgets.active.weak_bg_fill = bg3;
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, acc);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, fg);
 
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
@@ -272,7 +325,7 @@ mod tests {
 
     #[test]
     fn resolves_256_color_cube_and_grayscale() {
-        let theme = Theme::pitch_black();
+        let theme = web_themes::palette_by_id("onyx").to_oxidite_theme();
         assert_eq!(
             resolve_vt_color(VtColor::Indexed(196), theme.foreground, &theme),
             Color32::from_rgb(255, 0, 0)
@@ -285,5 +338,12 @@ mod tests {
             resolve_vt_color(VtColor::Indexed(255), theme.foreground, &theme),
             Color32::from_rgb(238, 238, 238)
         );
+    }
+
+    #[test]
+    fn onyx_default_matches_web_css() {
+        let prefs = DesktopPrefs::default();
+        assert_eq!(prefs.theme_name, "onyx");
+        assert_eq!(prefs.palette().acc32(), Color32::from_rgb(0x5b, 0x8c, 0xff));
     }
 }
