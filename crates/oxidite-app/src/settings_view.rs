@@ -6,42 +6,48 @@ use crate::host_control::{
     self, DiagnosticsReport, EnablePhoneAccessResult, FixActionResult, PhoneAccessStatus,
     PrerequisitesReport, StartupTaskState,
 };
+use crate::icons::{self, IconName};
 use crate::qr::{self, QrMatrix};
-use crate::theme_sync::{self, DesktopPrefs, to_color32};
+use crate::theme_sync::{DesktopPrefs, to_color32};
+use crate::web_themes::{self, ALL_PALETTES, UiPalette};
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
-    TextEdit, TextureHandle, Vec2,
+    self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, ScrollArea,
+    Sense, Stroke, TextEdit, TextureHandle, Vec2,
 };
 use oxidite_client::{
     DeviceRecord, GrantLifecycleState, GrantRecord, NodeRecord, OverviewRecord, RestClient,
 };
-use oxidite_theme::{Theme, ThemeTokens};
+use oxidite_theme::ThemeTokens;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
+    Appearance,
+    Terminal,
+    Interaction,
+    Shortcuts,
     Gateway,
     Devices,
     PhoneAccess,
     Nodes,
     Diagnostics,
-    Appearance,
-    Shortcuts,
 }
 
 impl SettingsSection {
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
+            Self::Appearance => "Appearance",
+            Self::Terminal => "Terminal & GPU",
+            Self::Interaction => "Interaction",
+            Self::Shortcuts => "Actions",
             Self::Gateway => "Gateway & Overview",
             Self::Devices => "Devices & Pairing",
             Self::PhoneAccess => "Phone Access (Tailscale)",
             Self::Nodes => "Cluster Nodes",
             Self::Diagnostics => "Diagnostics",
-            Self::Appearance => "Appearance & Terminal",
-            Self::Shortcuts => "Shortcuts",
         }
     }
 }
@@ -463,6 +469,7 @@ impl SettingsViewState {
     pub fn show(
         &mut self,
         ctx: &egui::Context,
+        palette: &UiPalette,
         tokens: &ThemeTokens,
         logo: &TextureHandle,
         prefs: &mut DesktopPrefs,
@@ -475,96 +482,161 @@ impl SettingsViewState {
         if !self.open {
             return None;
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.open = false;
+            self.live_qr = None;
+            return None;
+        }
         self.poll_qr_if_needed(rt, rest, tx, ctx);
 
         let mut new_theme_selected = None;
-        let bg = to_color32(tokens.background_primary);
-        let side_bg = to_color32(tokens.background_secondary);
-        let card_bg = to_color32(tokens.background_elevated);
-        let border = to_color32(tokens.border_default);
-        let accent = to_color32(tokens.accent_primary);
-        let fg = to_color32(tokens.foreground_primary);
-        let fg_muted = to_color32(tokens.foreground_secondary);
-        let ok_col = to_color32(tokens.success);
-        let warn_col = to_color32(tokens.warning);
-        let err_col = to_color32(tokens.error);
+        let bg = palette.bg32();
+        let side_bg = palette.bg2_32();
+        let card_bg = palette.bg2_32();
+        let border = palette.line32();
+        let accent = palette.acc32();
+        let fg = palette.fg32();
+        let fg_muted = palette.mute32();
+        let ok_col = palette.addbar32();
+        let warn_col = palette.warn32();
+        let err_col = palette.delbar32();
 
         let mut open_flag = self.open;
-        egui::Window::new("Oxidite Settings")
+        let mut reset_clicked = false;
+        let mut done_clicked = false;
+
+        egui::Window::new("Settings")
             .open(&mut open_flag)
             .collapsible(false)
             .resizable(true)
-            .default_size([860.0, 620.0])
-            .min_size([640.0, 460.0])
+            .default_size([880.0, 620.0])
+            .min_size([660.0, 480.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(
                 Frame::window(&ctx.style())
                     .fill(bg)
-                    .stroke(Stroke::new(1.0_f32, border))
-                    .corner_radius(CornerRadius::same(8))
+                    .stroke(Stroke::new(1.0_f32, palette.mute32()))
+                    .corner_radius(CornerRadius::same(0))
                     .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // Left Settings Sidebar
+                    // Left Settings Sidebar (.set-nav)
                     Frame::new()
                         .fill(side_bg)
-                        .inner_margin(Margin::same(12))
+                        .inner_margin(Margin::same(14))
                         .show(ui, |ui| {
-                            ui.set_min_width(195.0);
-                            ui.set_max_width(195.0);
-                            ui.set_min_height(560.0);
+                            ui.set_min_width(210.0);
+                            ui.set_max_width(210.0);
+                            ui.set_min_height(575.0);
 
-                            ui.horizontal(|ui| {
-                                ui.image((logo.id(), Vec2::new(22.0, 22.0)));
-                                ui.label(RichText::new("Oxidite").strong().size(15.0).color(fg));
-                            });
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.image((logo.id(), Vec2::new(20.0, 20.0)));
+                                    let (gr, _) =
+                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    icons::draw_icon(
+                                        ui.painter(),
+                                        gr,
+                                        IconName::SettingsGear,
+                                        fg_muted,
+                                    );
+                                    ui.label(
+                                        RichText::new("Settings").strong().size(17.0).color(fg),
+                                    );
+                                });
+                                ui.add_space(12.0);
 
-                            for sec in [
-                                SettingsSection::Gateway,
-                                SettingsSection::Devices,
-                                SettingsSection::PhoneAccess,
-                                SettingsSection::Nodes,
-                                SettingsSection::Diagnostics,
-                                SettingsSection::Appearance,
-                                SettingsSection::Shortcuts,
-                            ] {
-                                let active = self.section == sec;
-                                if ui.selectable_label(active, sec.title()).clicked() {
-                                    self.section = sec;
-                                    if sec == SettingsSection::Diagnostics
-                                        && self.diagnostics.is_none()
-                                    {
-                                        let tx_c = tx.clone();
-                                        let ctx_c = ctx.clone();
-                                        rt.spawn(async move {
-                                            let rep = tokio::task::spawn_blocking(
-                                                host_control::run_diagnostics_blocking,
-                                            )
-                                            .await
-                                            .expect("diagnostics panicked");
-                                            let _ =
-                                                tx_c.send(SettingsBgEvent::DiagnosticsReady(rep));
-                                            ctx_c.request_repaint();
-                                        });
+                                for sec in [
+                                    SettingsSection::Appearance,
+                                    SettingsSection::Terminal,
+                                    SettingsSection::Interaction,
+                                    SettingsSection::Shortcuts,
+                                ] {
+                                    if settings_nav_btn(
+                                        ui,
+                                        palette,
+                                        self.section == sec,
+                                        sec.title(),
+                                    ) {
+                                        self.section = sec;
                                     }
                                 }
-                            }
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                for sec in [
+                                    SettingsSection::Gateway,
+                                    SettingsSection::Devices,
+                                    SettingsSection::PhoneAccess,
+                                    SettingsSection::Nodes,
+                                    SettingsSection::Diagnostics,
+                                ] {
+                                    if settings_nav_btn(
+                                        ui,
+                                        palette,
+                                        self.section == sec,
+                                        sec.title(),
+                                    ) {
+                                        self.section = sec;
+                                        if sec == SettingsSection::Diagnostics
+                                            && self.diagnostics.is_none()
+                                        {
+                                            let tx_c = tx.clone();
+                                            let ctx_c = ctx.clone();
+                                            rt.spawn(async move {
+                                                let rep = tokio::task::spawn_blocking(
+                                                    host_control::run_diagnostics_blocking,
+                                                )
+                                                .await
+                                                .expect("diagnostics panicked");
+                                                let _ = tx_c
+                                                    .send(SettingsBgEvent::DiagnosticsReady(rep));
+                                                ctx_c.request_repaint();
+                                            });
+                                        }
+                                    }
+                                }
+
+                                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                                    ui.add_space(4.0);
+                                    let done_btn = egui::Button::new(
+                                        RichText::new("Done").strong().color(palette.bg32()),
+                                    )
+                                    .fill(fg)
+                                    .min_size(Vec2::new(182.0, 32.0));
+                                    if ui.add(done_btn).clicked() {
+                                        done_clicked = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    let reset_btn = egui::Button::new(
+                                        RichText::new("Reset defaults").color(fg),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0_f32, palette.mute32()))
+                                    .min_size(Vec2::new(182.0, 30.0));
+                                    if ui.add(reset_btn).clicked() {
+                                        reset_clicked = true;
+                                    }
+                                });
+                            });
                         });
 
                     ui.separator();
 
-                    // Main Settings Content
+                    // Main Settings Content (.set-main)
                     ScrollArea::vertical()
                         .id_salt("oxidite-settings-body")
                         .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width() - 12.0);
-                            ui.add_space(8.0);
+                            ui.set_min_width(ui.available_width() - 16.0);
+                            ui.add_space(12.0);
                             ui.horizontal(|ui| {
-                                ui.heading(self.section.title());
+                                ui.label(
+                                    RichText::new(self.section.title())
+                                        .strong()
+                                        .size(18.0)
+                                        .color(fg),
+                                );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
                                         .add_enabled(
@@ -577,14 +649,14 @@ impl SettingsViewState {
                                     }
                                 });
                             });
-                            ui.separator();
+                            ui.add_space(10.0);
 
                             if let Some((ok, ref msg)) = self.status_banner {
                                 Frame::new()
                                     .fill(card_bg)
                                     .stroke(Stroke::new(1.0_f32, if ok { ok_col } else { err_col }))
-                                    .corner_radius(CornerRadius::same(5))
-                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
                                         ui.label(RichText::new(msg).color(if ok {
                                             ok_col
@@ -592,10 +664,23 @@ impl SettingsViewState {
                                             err_col
                                         }));
                                     });
-                                ui.add_space(6.0);
+                                ui.add_space(8.0);
                             }
 
                             match self.section {
+                                SettingsSection::Appearance => {
+                                    new_theme_selected =
+                                        show_appearance_cards(ui, palette, prefs, rt, rest);
+                                }
+                                SettingsSection::Terminal => {
+                                    show_terminal_cards(ui, palette, prefs, rt, rest);
+                                }
+                                SettingsSection::Interaction => {
+                                    show_interaction_cards(ui, palette, prefs, rt, rest);
+                                }
+                                SettingsSection::Shortcuts => {
+                                    show_shortcuts_section(ui, palette);
+                                }
                                 SettingsSection::Gateway => {
                                     self.show_gateway_section(
                                         ui, ctx, tokens, card_bg, border, ok_col, err_col, fg,
@@ -625,21 +710,19 @@ impl SettingsViewState {
                                         fg_muted, rt, base_url, token, tx,
                                     );
                                 }
-                                SettingsSection::Appearance => {
-                                    new_theme_selected = self.show_appearance_section(
-                                        ui, prefs, card_bg, border, accent, fg, fg_muted, rt, rest,
-                                    );
-                                }
-                                SettingsSection::Shortcuts => {
-                                    show_shortcuts_section(ui, card_bg, border, accent, fg_muted);
-                                }
                             }
-                            ui.add_space(16.0);
+                            ui.add_space(18.0);
                         });
                 });
             });
 
-        self.open = open_flag;
+        if reset_clicked {
+            *prefs = DesktopPrefs::default();
+            prefs.save_to_disk();
+            new_theme_selected = Some(prefs.theme_name.clone());
+            persist_settings(prefs, rt, rest);
+        }
+        self.open = open_flag && !done_clicked;
         if !self.open {
             self.live_qr = None;
         }
@@ -1341,174 +1424,440 @@ impl SettingsViewState {
             ui.label(RichText::new(out).monospace().size(11.0).color(fg_muted));
         }
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn show_appearance_section(
-        &mut self,
-        ui: &mut egui::Ui,
-        prefs: &mut DesktopPrefs,
-        card_bg: Color32,
-        border: Color32,
-        accent: Color32,
-        fg: Color32,
-        fg_muted: Color32,
-        rt: &Runtime,
-        rest: Option<&RestClient>,
-    ) -> Option<String> {
-        let mut selected_theme = None;
-        let mut changed = false;
-
-        ui.label(RichText::new("Theme Presets").strong());
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            for &preset_name in Theme::builtin_presets() {
-                let Some(t) = Theme::preset_by_name(preset_name) else {
-                    continue;
-                };
-                let is_sel = prefs.theme_name == preset_name;
-                let frame_stroke = if is_sel {
-                    Stroke::new(1.5_f32, accent)
-                } else {
-                    Stroke::new(1.0_f32, border)
-                };
-                let resp = Frame::new()
-                    .fill(theme_sync::to_color32(t.background))
-                    .stroke(frame_stroke)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let sw_cols = [t.foreground, t.ansi[2], t.ansi[4], t.cursor];
-                            for sc in sw_cols {
-                                let (r, _) =
-                                    ui.allocate_exact_size(Vec2::splat(9.0), egui::Sense::hover());
-                                ui.painter().circle_filled(
-                                    r.center(),
-                                    4.0,
-                                    theme_sync::to_color32(sc),
-                                );
-                            }
-                            ui.label(
-                                RichText::new(preset_name)
-                                    .size(12.0)
-                                    .color(theme_sync::to_color32(t.foreground)),
-                            );
-                        });
-                    })
-                    .response
-                    .interact(egui::Sense::click());
-                if resp.clicked() {
-                    prefs.theme_name = preset_name.to_string();
-                    selected_theme = Some(preset_name.to_string());
-                    changed = true;
-                }
-            }
+fn persist_settings(prefs: &DesktopPrefs, rt: &Runtime, rest: Option<&RestClient>) {
+    prefs.save_to_disk();
+    if let Some(r) = rest.cloned() {
+        let dto = prefs.to_server_dto();
+        rt.spawn(async move {
+            let _ = r.put_settings(&dto).await;
         });
-
-        ui.add_space(12.0);
-        Frame::new()
-            .fill(card_bg)
-            .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Terminal & Interaction").strong().color(fg));
-                ui.add_space(6.0);
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut prefs.font_size, 10.0..=28.0).text("Font size (pt)"),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut prefs.line_height, 1.0..=1.8).text("Line height"))
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut prefs.dim_inactive_panes, "Dim inactive split panes")
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut prefs.always_show_tabs, "Always show tab bar")
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut prefs.use_active_title,
-                        "Show active shell title on tab",
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut prefs.auto_copy_selection,
-                        "Auto-copy selected terminal text",
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut prefs.trim_paste_whitespace,
-                        "Trim whitespace on multi-line paste",
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut prefs.ctrl_scroll_zoom,
-                        "Ctrl/Cmd + Scroll zooms font size",
-                    )
-                    .changed();
-            });
-
-        if changed {
-            prefs.save_to_disk();
-            if let Some(r) = rest.cloned() {
-                let dto = prefs.to_server_dto();
-                rt.spawn(async move {
-                    let _ = r.put_settings(&dto).await;
-                });
-            }
-        }
-        let _ = fg_muted;
-        selected_theme
     }
 }
 
-fn show_shortcuts_section(
+fn settings_nav_btn(ui: &mut egui::Ui, p: &UiPalette, active: bool, label: &str) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), p.bg3_32());
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                Pos2::new(rect.left(), rect.top() + 5.0),
+                Vec2::new(3.0, 22.0),
+            ),
+            CornerRadius::same(2),
+            p.acc32(),
+        );
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), p.bg3_32());
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.5),
+        if active { p.fg32() } else { p.mute32() },
+    );
+    resp.clicked()
+}
+
+fn setting_card(
     ui: &mut egui::Ui,
-    card_bg: Color32,
-    border: Color32,
-    accent: Color32,
-    fg_muted: Color32,
-) {
-    let items = [
-        ("Ctrl+K / Ctrl+Shift+P", "Open Command Palette"),
-        ("Ctrl+Shift+T", "New Local Shell Tab"),
-        ("Ctrl+Shift+W", "Close Active Pane / Tab"),
-        ("Ctrl+Shift+D", "Split Pane Side-by-Side"),
-        ("Ctrl+Shift+E", "Split Pane Top/Bottom"),
-        ("Ctrl+Shift+Z", "Toggle Zoom Active Pane"),
-        ("Ctrl+Shift+Enter", "Focus Next Split Pane"),
-        ("Ctrl+Shift+B", "Toggle Workspaces Sidebar"),
-        ("Ctrl+Shift+G", "Toggle Git & Files Dock"),
-        ("Ctrl+Space", "Toggle Command Composer"),
-        ("Ctrl+,", "Open Settings"),
-        ("Ctrl+Shift+C / Ctrl+Shift+V", "Copy / Paste"),
-        (
-            "Ctrl++ / Ctrl+- / Ctrl+0",
-            "Font Size Zoom In / Out / Reset",
-        ),
-        ("Shift+PgUp / Shift+PgDn", "Scrollback Half-Page Up / Down"),
-    ];
+    p: &UiPalette,
+    title: &str,
+    desc: &str,
+    add_control: impl FnOnce(&mut egui::Ui) -> bool,
+) -> bool {
+    let mut changed = false;
     Frame::new()
-        .fill(card_bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(12))
+        .fill(p.bg2_32())
+        .stroke(Stroke::new(1.0_f32, p.line32()))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(14, 11))
         .show(ui, |ui| {
-            egui::Grid::new("oxidite-shortcuts-grid")
-                .num_columns(2)
-                .spacing([24.0, 8.0])
-                .show(ui, |ui| {
-                    for (keys, desc) in items {
-                        ui.label(RichText::new(keys).monospace().color(accent));
-                        ui.label(RichText::new(desc).color(fg_muted));
-                        ui.end_row();
+            ui.horizontal(|ui| {
+                let left_w = (ui.available_width() - 180.0).max(160.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 36.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.label(RichText::new(title).strong().size(13.5).color(p.fg32()));
+                        ui.label(RichText::new(desc).size(12.0).color(p.mute32()));
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    changed = add_control(ui);
+                });
+            });
+        });
+    ui.add_space(6.0);
+    changed
+}
+
+/// On/Off pill switch matching `.set-toggle` in `web/src/style.css`.
+fn pill_toggle(ui: &mut egui::Ui, p: &UiPalette, value: &mut bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let track_sz = Vec2::new(40.0, 22.0);
+        let (rect, resp) = ui.allocate_exact_size(track_sz, Sense::click());
+        if resp.clicked() {
+            *value = !*value;
+            changed = true;
+        }
+        let track_bg = if *value { p.acc32() } else { p.bg3_32() };
+        let track_stroke = Stroke::new(1.0_f32, if *value { p.acc32() } else { p.line32() });
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(11), track_bg);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(11),
+            track_stroke,
+            egui::StrokeKind::Inside,
+        );
+
+        let knob_x = if *value {
+            rect.right() - 11.0
+        } else {
+            rect.left() + 11.0
+        };
+        let knob_col = if *value { p.on_acc32() } else { p.mute32() };
+        ui.painter()
+            .circle_filled(Pos2::new(knob_x, rect.center().y), 7.5, knob_col);
+
+        ui.label(
+            RichText::new(if *value { "On" } else { "Off" })
+                .size(12.5)
+                .color(if *value { p.fg32() } else { p.mute32() }),
+        );
+    });
+    changed
+}
+
+fn show_appearance_cards(
+    ui: &mut egui::Ui,
+    p: &UiPalette,
+    prefs: &mut DesktopPrefs,
+    rt: &Runtime,
+    rest: Option<&RestClient>,
+) -> Option<String> {
+    let mut selected_theme = None;
+    let mut changed = false;
+
+    Frame::new()
+        .fill(p.bg2_32())
+        .stroke(Stroke::new(1.0_f32, p.line32()))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Application Theme")
+                            .strong()
+                            .size(13.5)
+                            .color(p.fg32()),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Choose the color palette for the interface and terminal sessions.",
+                        )
+                        .size(12.0)
+                        .color(p.mute32()),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let cur = web_themes::palette_by_id(&prefs.theme_name);
+                    egui::ComboBox::from_id_salt("set-theme-combo")
+                        .width(190.0)
+                        .selected_text(cur.label)
+                        .show_ui(ui, |ui| {
+                            for pal in ALL_PALETTES {
+                                if ui
+                                    .selectable_label(prefs.theme_name == pal.id, pal.label)
+                                    .clicked()
+                                {
+                                    prefs.theme_name = pal.id.to_string();
+                                    selected_theme = Some(pal.id.to_string());
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+            });
+            ui.add_space(10.0);
+
+            // 4-column swatch card grid (.set-theme-swatches)
+            let cols = 4usize;
+            let card_w = ((ui.available_width() - 24.0) / cols as f32).max(115.0);
+            for chunk in ALL_PALETTES.chunks(cols) {
+                ui.horizontal(|ui| {
+                    for pal in chunk {
+                        let is_sel = prefs.theme_name == pal.id;
+                        let fill = if is_sel {
+                            UiPalette::mix(p.acc, p.bg2, 0.16)
+                        } else {
+                            p.bg32()
+                        };
+                        let stroke =
+                            Stroke::new(1.0_f32, if is_sel { p.acc32() } else { p.line32() });
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(card_w, 34.0), Sense::click());
+                        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(6),
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        let dot_c = Pos2::new(rect.left() + 16.0, rect.center().y);
+                        ui.painter().circle_filled(dot_c, 7.0, pal.acc32());
+                        ui.painter().circle_filled(
+                            Pos2::new(dot_c.x + 3.0, dot_c.y + 3.0),
+                            3.8,
+                            pal.acc2_32(),
+                        );
+                        ui.painter()
+                            .circle_stroke(dot_c, 7.0, Stroke::new(1.0_f32, pal.line32()));
+                        ui.painter().text(
+                            Pos2::new(rect.left() + 30.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            pal.label,
+                            egui::FontId::proportional(12.0),
+                            p.fg32(),
+                        );
+                        if resp.clicked() {
+                            prefs.theme_name = pal.id.to_string();
+                            selected_theme = Some(pal.id.to_string());
+                            changed = true;
+                        }
                     }
                 });
+                ui.add_space(4.0);
+            }
         });
+    ui.add_space(6.0);
+
+    changed |= setting_card(
+        ui,
+        p,
+        "Dim inactive panes",
+        "Dim inactive split panes so the active pane stands out.",
+        |ui| pill_toggle(ui, p, &mut prefs.dim_inactive_panes),
+    );
+    changed |= setting_card(
+        ui,
+        p,
+        "Always show tabs",
+        "When disabled, the tab strip collapses when only one session is open.",
+        |ui| pill_toggle(ui, p, &mut prefs.always_show_tabs),
+    );
+    changed |= setting_card(
+        ui,
+        p,
+        "Show active shell title",
+        "Display the running shell or agent name as the active tab title.",
+        |ui| pill_toggle(ui, p, &mut prefs.use_active_title),
+    );
+    changed |= setting_card(
+        ui,
+        p,
+        "Position of newly created tabs",
+        "Specifies where new tabs appear in the tab row.",
+        |ui| {
+            let mut c = false;
+            egui::ComboBox::from_id_salt("set-new-tab-pos")
+                .width(160.0)
+                .selected_text(if prefs.new_tab_position == "afterCurrent" {
+                    "After the current tab"
+                } else {
+                    "After the last tab"
+                })
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(
+                            prefs.new_tab_position == "afterLast",
+                            "After the last tab",
+                        )
+                        .clicked()
+                    {
+                        prefs.new_tab_position = "afterLast".to_string();
+                        c = true;
+                    }
+                    if ui
+                        .selectable_label(
+                            prefs.new_tab_position == "afterCurrent",
+                            "After the current tab",
+                        )
+                        .clicked()
+                    {
+                        prefs.new_tab_position = "afterCurrent".to_string();
+                        c = true;
+                    }
+                });
+            c
+        },
+    );
+
+    if changed {
+        persist_settings(prefs, rt, rest);
+    }
+    selected_theme
+}
+
+fn show_terminal_cards(
+    ui: &mut egui::Ui,
+    p: &UiPalette,
+    prefs: &mut DesktopPrefs,
+    rt: &Runtime,
+    rest: Option<&RestClient>,
+) {
+    let mut changed = false;
+    changed |= setting_card(
+        ui,
+        p,
+        "Font size",
+        "Monospace terminal font size in points (10–28).",
+        |ui| {
+            ui.add(egui::Slider::new(&mut prefs.font_size, 10.0..=28.0).step_by(1.0))
+                .changed()
+        },
+    );
+    changed |= setting_card(
+        ui,
+        p,
+        "Line height",
+        "Line height multiplier for terminal rows (1.0–2.0).",
+        |ui| {
+            ui.add(egui::Slider::new(&mut prefs.line_height, 1.0..=2.0).step_by(0.1))
+                .changed()
+        },
+    );
+    changed |= setting_card(
+        ui,
+        p,
+        "Cursor shape",
+        "Visual shape rendered for the active terminal cursor.",
+        |ui| {
+            let mut c = false;
+            egui::ComboBox::from_id_salt("set-cursor-style")
+                .width(130.0)
+                .selected_text(match prefs.cursor_style.as_str() {
+                    "underline" => "Underline",
+                    "bar" => "Bar",
+                    _ => "Block",
+                })
+                .show_ui(ui, |ui| {
+                    for (id, lbl) in [
+                        ("block", "Block"),
+                        ("underline", "Underline"),
+                        ("bar", "Bar"),
+                    ] {
+                        if ui.selectable_label(prefs.cursor_style == id, lbl).clicked() {
+                            prefs.cursor_style = id.to_string();
+                            c = true;
+                        }
+                    }
+                });
+            c
+        },
+    );
+    changed |= setting_card(
+        ui,
+        p,
+        "Cursor blink",
+        "Blink the terminal cursor while focused.",
+        |ui| pill_toggle(ui, p, &mut prefs.cursor_blink),
+    );
+    if changed {
+        persist_settings(prefs, rt, rest);
+    }
+}
+
+fn show_interaction_cards(
+    ui: &mut egui::Ui,
+    p: &UiPalette,
+    prefs: &mut DesktopPrefs,
+    rt: &Runtime,
+    rest: Option<&RestClient>,
+) {
+    let mut changed = false;
+    changed |= setting_card(
+        ui,
+        p,
+        "Auto-copy selection",
+        "Automatically copy selected terminal text to clipboard on drag release.",
+        |ui| pill_toggle(ui, p, &mut prefs.auto_copy_selection),
+    );
+    changed |= setting_card(
+        ui,
+        p,
+        "Trim trailing whitespace on paste",
+        "Strip trailing whitespace before sending multi-line clipboard text to shell.",
+        |ui| pill_toggle(ui, p, &mut prefs.trim_paste_whitespace),
+    );
+    changed |= setting_card(
+        ui,
+        p,
+        "Ctrl / Cmd + Scroll zoom",
+        "Adjust terminal font size cleanly while holding Ctrl or Command.",
+        |ui| pill_toggle(ui, p, &mut prefs.ctrl_scroll_zoom),
+    );
+    changed |= setting_card(
+        ui,
+        p,
+        "Detect clickable URLs",
+        "Highlight OSC 8 and detected links for Ctrl/Cmd + Click navigation.",
+        |ui| pill_toggle(ui, p, &mut prefs.detect_urls),
+    );
+    if changed {
+        persist_settings(prefs, rt, rest);
+    }
+}
+
+fn show_shortcuts_section(ui: &mut egui::Ui, p: &UiPalette) {
+    let items = [
+        ("New Session (Local / SSH)", "Ctrl+Shift+T / Alt+Shift+N"),
+        ("Split Terminal Right", "Ctrl+Shift+D / Alt+Shift+D"),
+        ("Split Terminal Down", "Ctrl+Shift+E / Alt+Shift+S"),
+        ("Search Scrollback", "Ctrl+Shift+F"),
+        ("Command Palette", "Ctrl+K / Ctrl+Shift+P"),
+        ("Toggle Workspaces Sidebar", "Ctrl+Shift+B"),
+        ("Toggle Changes / Git Dock", "Ctrl+Shift+G"),
+        ("Toggle Focus Mode", "Ctrl+Shift+Z / Alt+Shift+Z"),
+        ("Toggle Command Composer", "Ctrl+Space / Alt+Shift+L"),
+        ("Copy / Paste Selection", "Ctrl+Shift+C / Ctrl+Shift+V"),
+        (
+            "Font Size Zoom In / Out / Reset",
+            "Ctrl++ / Ctrl+- / Ctrl+0",
+        ),
+        ("Open Settings", "Ctrl+,"),
+    ];
+    for (desc, keys) in items {
+        Frame::new()
+            .fill(p.bg2_32())
+            .stroke(Stroke::new(1.0_f32, p.line32()))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(14, 9))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(desc).size(13.0).color(p.fg32()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Frame::new()
+                            .fill(p.bg3_32())
+                            .stroke(Stroke::new(1.0_f32, p.line32()))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(keys).monospace().size(11.5).color(p.acc32()),
+                                );
+                            });
+                    });
+                });
+            });
+        ui.add_space(5.0);
+    }
 }

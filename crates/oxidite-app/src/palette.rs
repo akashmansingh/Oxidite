@@ -1,21 +1,24 @@
-//! Quick-jump Command Palette (`Ctrl+K`) for Oxidite.
+//! Quick-jump Command Palette (`Ctrl+K` / `Ctrl+Shift+P`) matching `web/#cmd-dlg`.
 
-use crate::theme_sync::to_color32;
+use crate::web_themes::UiPalette;
 use eframe::egui::{
     self, CornerRadius, Frame, Key, Margin, RichText, ScrollArea, Stroke, TextEdit,
 };
-use oxidite_theme::ThemeTokens;
 
 #[derive(Debug, Clone)]
 pub enum PaletteCommand {
     NewLocalTab,
-    OpenSshModal,
+    OpenNewSessionModal,
     SplitHorizontal,
     SplitVertical,
     ToggleZoom,
     ToggleSidebar,
+    ToggleDiffPane,
     ToggleGitDock,
     ToggleComposer,
+    SearchScrollback,
+    ShareSession,
+    OpenHelp,
     OpenSettings(Option<&'static str>),
     SwitchTheme(String),
     FocusSession(String),
@@ -50,7 +53,7 @@ impl PaletteState {
     pub fn show(
         &mut self,
         ctx: &egui::Context,
-        tokens: &ThemeTokens,
+        p: &UiPalette,
         entries: &[PaletteEntry],
     ) -> Option<PaletteCommand> {
         if !self.open {
@@ -100,24 +103,18 @@ impl PaletteState {
         }
 
         let mut picked = None;
-        let bg = to_color32(tokens.background_elevated);
-        let border = to_color32(tokens.border_active);
-        let accent = to_color32(tokens.accent_primary);
-        let fg = to_color32(tokens.foreground_primary);
-        let fg_muted = to_color32(tokens.foreground_secondary);
-
         egui::Window::new("Command Palette")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 72.0])
-            .fixed_size([560.0, 360.0])
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 64.0])
+            .fixed_size([560.0, 380.0])
             .frame(
                 Frame::window(&ctx.style())
-                    .fill(bg)
-                    .stroke(Stroke::new(1.0_f32, border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(12)),
+                    .fill(p.bg32())
+                    .stroke(Stroke::new(1.0_f32, p.mute32()))
+                    .corner_radius(CornerRadius::same(0))
+                    .inner_margin(Margin::same(14)),
             )
             .show(ctx, |ui| {
                 let edit = ui.add(
@@ -134,38 +131,47 @@ impl PaletteState {
 
                 ScrollArea::vertical()
                     .id_salt("oxidite-palette-list")
-                    .max_height(290.0)
+                    .max_height(310.0)
                     .show(ui, |ui| {
                         if filtered.is_empty() {
                             ui.centered_and_justified(|ui| {
-                                ui.label(RichText::new("No matching commands").color(fg_muted));
+                                ui.label(
+                                    RichText::new("No matching commands or tabs.")
+                                        .color(p.mute32()),
+                                );
                             });
                             return;
                         }
                         for (idx, item) in filtered.iter().enumerate() {
                             let is_sel = idx == self.selected;
                             let row_fill = if is_sel {
-                                to_color32(tokens.selection_background)
+                                UiPalette::mix(p.acc, p.bg3, 0.20)
                             } else {
                                 egui::Color32::TRANSPARENT
                             };
                             let resp = Frame::new()
                                 .fill(row_fill)
-                                .corner_radius(CornerRadius::same(4))
-                                .inner_margin(Margin::symmetric(8, 5))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(item.category).size(11.0).color(accent),
+                                            RichText::new(item.category)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.acc32()),
                                         );
-                                        ui.label(RichText::new(&item.title).size(13.0).color(fg));
+                                        ui.label(
+                                            RichText::new(&item.title).size(13.0).color(p.fg32()),
+                                        );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 ui.label(
                                                     RichText::new(&item.hint)
+                                                        .monospace()
                                                         .size(11.5)
-                                                        .color(fg_muted),
+                                                        .color(p.mute32()),
                                                 );
                                             },
                                         );

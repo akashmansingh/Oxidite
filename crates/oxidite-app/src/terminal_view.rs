@@ -3,7 +3,9 @@
 //! Renders visible + scrollback cells directly via batched `egui::Shape` primitives, keeping cell
 //! metric measurement cached across frames and syncing dynamic resize dimensions to the server.
 
+use crate::icons::{self, IconName};
 use crate::theme_sync::{resolve_vt_color, to_color32};
+use crate::web_themes::UiPalette;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Painter, Pos2, Rect,
     Sense, Stroke, Vec2,
@@ -51,7 +53,8 @@ impl TerminalSelection {
     }
 }
 
-pub struct TerminalRenderOpts {
+pub struct TerminalRenderOpts<'a> {
+    pub pane_id_salt: u64,
     pub font_size: f32,
     pub line_height: f32,
     pub focused: bool,
@@ -59,6 +62,11 @@ pub struct TerminalRenderOpts {
     pub dim_inactive_panes: bool,
     pub auto_copy_selection: bool,
     pub ctrl_scroll_zoom: bool,
+    pub cursor_style: &'a str,
+    pub cursor_blink: bool,
+    pub detect_urls: bool,
+    pub search_query: &'a str,
+    pub palette: &'a UiPalette,
 }
 
 #[derive(Debug, Default)]
@@ -127,12 +135,99 @@ impl TerminalCanvas {
         self.terminal.modes.bracketed_paste
     }
 
+    #[must_use]
+    pub fn alt_screen(&self) -> bool {
+        self.terminal.modes.alternate_screen
+    }
+
     pub fn scroll_lines(&mut self, delta: isize) {
         self.terminal.grid.scroll_display(delta);
     }
 
+    pub fn scroll_to_top(&mut self) {
+        let max_scroll = self.terminal.grid.scrollback_len() as isize;
+        if max_scroll > 0 {
+            self.terminal.grid.scroll_display(max_scroll);
+        }
+    }
+
     pub fn scroll_to_bottom(&mut self) {
         self.terminal.grid.scroll_to_bottom();
+    }
+
+    /// Computes exact `(cols, rows)` fitting `avail` pixels at current font settings.
+    pub fn measure_grid_for_size(
+        ui: &egui::Ui,
+        avail: Vec2,
+        font_size: f32,
+        line_height: f32,
+    ) -> TermSize {
+        let font_id = FontId::new(font_size, FontFamily::Monospace);
+        let (cell_w, cell_h) = ui.fonts(|f| {
+            let galley =
+                f.layout_no_wrap("WWWWWWWWWW".to_string(), font_id.clone(), Color32::WHITE);
+            let w = (galley.size().x / 10.0).max(4.0);
+            let base_h = f.row_height(&font_id).max(8.0);
+            let h = (base_h * (line_height / 1.15).clamp(0.85, 1.8)).max(8.0);
+            (w, h)
+        });
+        let w = (avail.x - PADDING_X * 2.0).max(cell_w * 20.0);
+        let h = (avail.y - PADDING_Y * 2.0).max(cell_h * 5.0);
+        TermSize {
+            cols: ((w / cell_w).floor() as usize).clamp(20, 500) as u16,
+            rows: ((h / cell_h).floor() as usize).clamp(5, 200) as u16,
+        }
+    }
+
+    /// Searches scrollback + active screen for case-insensitive matches and scrolls to match #target_idx.
+    #[must_use]
+    pub fn count_and_jump_search(&mut self, query: &str, target_idx: usize) -> usize {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return 0;
+        }
+        let sb_len = self.terminal.grid.scrollback_len();
+        let active_rows = self.terminal.grid.rows;
+        let total = sb_len + active_rows;
+        let mut hit_rows: Vec<usize> = Vec::new();
+        for abs_row in 0..total {
+            let line = if abs_row < sb_len {
+                self.terminal
+                    .grid
+                    .scrollback_row(abs_row)
+                    .map(row_plain_text)
+                    .unwrap_or_default()
+            } else {
+                let r = abs_row - sb_len;
+                let prev_off = self.terminal.grid.display_offset();
+                self.terminal.grid.scroll_to_bottom();
+                let txt = self
+                    .terminal
+                    .grid
+                    .display_row(r)
+                    .map(row_plain_text)
+                    .unwrap_or_default();
+                if prev_off > 0 {
+                    self.terminal.grid.scroll_display(prev_off as isize);
+                }
+                txt
+            };
+            let lower = line.to_ascii_lowercase();
+            let mut pos = 0;
+            while let Some(found) = lower[pos..].find(&q) {
+                hit_rows.push(abs_row);
+                pos += found + q.len().max(1);
+            }
+        }
+        if let Some(&abs_r) = hit_rows.get(target_idx % hit_rows.len().max(1)) {
+            let bottom_abs = sb_len + active_rows.saturating_sub(1);
+            let desired_offset = bottom_abs.saturating_sub(abs_r).min(sb_len);
+            self.terminal.grid.scroll_to_bottom();
+            if desired_offset > 0 {
+                self.terminal.grid.scroll_display(desired_offset as isize);
+            }
+        }
+        hit_rows.len()
     }
 
     /// Extracts currently selected visible text, trimming trailing blanks per line.
@@ -201,12 +296,54 @@ impl TerminalCanvas {
         &mut self,
         ui: &mut egui::Ui,
         theme: &Theme,
-        opts: TerminalRenderOpts,
+        opts: TerminalRenderOpts<'_>,
     ) -> CanvasOutput {
         let mut output = CanvasOutput::default();
         let avail = ui.available_size();
-        let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+        let rect = Rect::from_min_size(ui.cursor().min, avail);
+        let top_btn_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 42.0, rect.top() + 10.0),
+            Vec2::splat(30.0),
+        );
+        let bot_btn_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 42.0, rect.bottom() - 40.0),
+            Vec2::splat(30.0),
+        );
+        let show_jump = !self.terminal.modes.alternate_screen
+            && rect.height() > 110.0
+            && (self.terminal.grid.display_offset() > 0 || self.terminal.grid.scrollback_len() > 0);
+        let top_resp = show_jump.then(|| {
+            ui.interact(
+                top_btn_rect,
+                ui.id().with(("term_jump_top", opts.pane_id_salt)),
+                Sense::click(),
+            )
+        });
+        let bot_resp = show_jump.then(|| {
+            ui.interact(
+                bot_btn_rect,
+                ui.id().with(("term_jump_bot", opts.pane_id_salt)),
+                Sense::click(),
+            )
+        });
+
+        let (_, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
         if !ui.is_rect_visible(rect) {
+            return output;
+        }
+
+        if let Some(ref tr) = top_resp
+            && tr.clicked()
+        {
+            self.scroll_to_top();
+            output.clicked = true;
+            return output;
+        }
+        if let Some(ref br) = bot_resp
+            && br.clicked()
+        {
+            self.scroll_to_bottom();
+            output.clicked = true;
             return output;
         }
 
@@ -323,11 +460,30 @@ impl TerminalCanvas {
         let grid_rows = self.terminal.grid.rows;
         let grid_cols = self.terminal.grid.cols;
 
+        let q_lower = opts.search_query.trim().to_ascii_lowercase();
         for r in 0..grid_rows {
             let Some(row) = self.terminal.grid.display_row(r) else {
                 continue;
             };
             let y0 = inner.top() + (r as f32) * cell_h;
+
+            // Collect search match columns for this row if scrollback search is active.
+            let mut match_cols: Vec<bool> = Vec::new();
+            if !q_lower.is_empty() {
+                match_cols.resize(grid_cols, false);
+                let row_txt = row_plain_text(row);
+                let row_low = row_txt.to_ascii_lowercase();
+                let mut start = 0;
+                while let Some(pos) = row_low[start..].find(&q_lower) {
+                    let abs = start + pos;
+                    let char_start = row_low[..abs].chars().count();
+                    let char_len = q_lower.chars().count();
+                    for mc in match_cols.iter_mut().skip(char_start).take(char_len) {
+                        *mc = true;
+                    }
+                    start = abs + q_lower.len().max(1);
+                }
+            }
 
             // Pass 1: Coalesce contiguous same-color background rectangles per row.
             let mut run_start: Option<(usize, Color32)> = None;
@@ -336,8 +492,11 @@ impl TerminalCanvas {
                     break;
                 };
                 let selected = self.selection.is_some_and(|s| s.contains(r, c));
+                let matched = match_cols.get(c).copied().unwrap_or(false);
                 let bg_color = if selected {
                     to_color32(theme.selection_bg)
+                } else if matched {
+                    opts.palette.warn32()
                 } else {
                     let inverse = cell.attrs.contains(Attrs::INVERSE);
                     if inverse {
@@ -409,8 +568,12 @@ impl TerminalCanvas {
                     has_visible_glyph = true;
                 }
 
+                let selected = self.selection.is_some_and(|s| s.contains(r, c));
+                let matched = match_cols.get(c).copied().unwrap_or(false);
                 let inverse = cell.attrs.contains(Attrs::INVERSE);
-                let mut fg = if inverse {
+                let mut fg = if !selected && matched {
+                    opts.palette.bg32()
+                } else if inverse {
                     resolve_vt_color(cell.bg, theme.background, theme)
                 } else {
                     resolve_vt_color(cell.fg, theme.foreground, theme)
@@ -424,7 +587,8 @@ impl TerminalCanvas {
                     );
                 }
                 let italic = cell.attrs.contains(Attrs::ITALIC);
-                let underline = cell.attrs.contains(Attrs::UNDERLINE) || cell.hyperlink_id != 0;
+                let underline = cell.attrs.contains(Attrs::UNDERLINE)
+                    || (opts.detect_urls && cell.hyperlink_id != 0);
                 let strike = cell.attrs.contains(Attrs::STRIKETHROUGH);
                 let style_key = (fg, italic, underline, strike);
 
@@ -462,7 +626,18 @@ impl TerminalCanvas {
         }
 
         // Paint cursor when scrolled to live bottom and cursor is visible.
-        if self.terminal.grid.display_offset() == 0 && self.terminal.modes.cursor_visible {
+        let blink_visible = if opts.cursor_blink && opts.focused && opts.is_active_pane {
+            let t = ui.input(|i| i.time);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
+            (t % 1.1) < 0.68
+        } else {
+            true
+        };
+        if self.terminal.grid.display_offset() == 0
+            && self.terminal.modes.cursor_visible
+            && blink_visible
+        {
             let crow = self.terminal.grid.cursor.row;
             let ccol = self.terminal.grid.cursor.col;
             if crow < grid_rows && ccol < grid_cols {
@@ -471,6 +646,11 @@ impl TerminalCanvas {
                 let cursor_col = to_color32(theme.cursor);
                 let cursor_rect = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w, cell_h));
 
+                let desired_shape = match opts.cursor_style {
+                    "underline" => CursorShape::Underline,
+                    "bar" => CursorShape::Bar,
+                    _ => self.terminal.grid.cursor.shape,
+                };
                 if !opts.focused || !opts.is_active_pane {
                     painter.rect_stroke(
                         cursor_rect,
@@ -479,7 +659,7 @@ impl TerminalCanvas {
                         egui::StrokeKind::Inside,
                     );
                 } else {
-                    match self.terminal.grid.cursor.shape {
+                    match desired_shape {
                         CursorShape::Block => {
                             painter.rect_filled(cursor_rect, CornerRadius::ZERO, cursor_col);
                             if let Some(row_ref) = self.terminal.grid.display_row(crow)
@@ -531,6 +711,46 @@ impl TerminalCanvas {
             );
         }
 
+        // Floating circular jumpTop / jumpBottom controls (.jump-btn in style.css)
+        if let (Some(tr), Some(br)) = (top_resp, bot_resp) {
+            let draw_jump = |btn_rect: Rect, hovered: bool, icon_name: IconName| {
+                let fill = if hovered {
+                    opts.palette.bg3_32()
+                } else {
+                    Color32::from_rgba_unmultiplied(
+                        opts.palette.bg2.r,
+                        opts.palette.bg2.g,
+                        opts.palette.bg2.b,
+                        220,
+                    )
+                };
+                let stroke_col = if hovered {
+                    opts.palette.acc32()
+                } else {
+                    opts.palette.line32()
+                };
+                let fg_col = if hovered {
+                    opts.palette.acc32()
+                } else {
+                    opts.palette.fg32()
+                };
+                painter.circle_filled(btn_rect.center(), 15.0, fill);
+                painter.circle_stroke(btn_rect.center(), 15.0, Stroke::new(1.0_f32, stroke_col));
+                icons::draw_icon(
+                    &painter,
+                    Rect::from_center_size(btn_rect.center(), Vec2::splat(15.0)),
+                    icon_name,
+                    fg_col,
+                );
+            };
+            if self.terminal.grid.scrollback_len() > 0 {
+                draw_jump(top_btn_rect, tr.hovered(), IconName::JumpTop);
+            }
+            if self.terminal.grid.display_offset() > 0 {
+                draw_jump(bot_btn_rect, br.hovered(), IconName::JumpBottom);
+            }
+        }
+
         if !opts.is_active_pane && opts.dim_inactive_panes {
             painter.rect_filled(
                 rect,
@@ -541,6 +761,16 @@ impl TerminalCanvas {
 
         output
     }
+}
+
+fn row_plain_text(row: &oxidite_vt::grid::Row) -> String {
+    let mut s = String::with_capacity(row.cells.len());
+    for cell in &row.cells {
+        if !cell.is_wide_continuation() {
+            s.push(cell.ch);
+        }
+    }
+    s
 }
 
 #[allow(clippy::too_many_arguments)]

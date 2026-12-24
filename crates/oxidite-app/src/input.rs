@@ -8,6 +8,7 @@ pub enum AppAction {
     CopySelection,
     PasteClipboard,
     NewTab,
+    OpenNewSessionModal,
     CloseTab,
     SplitHorizontal,
     SplitVertical,
@@ -15,8 +16,11 @@ pub enum AppAction {
     NextPane,
     ToggleCommandPalette,
     ToggleSidebar,
+    ToggleDiffPane,
     ToggleGitPanel,
     ToggleComposer,
+    SearchScrollback,
+    OpenHelp,
     OpenSettings,
     ZoomIn,
     ZoomOut,
@@ -34,6 +38,7 @@ pub fn match_shortcut(key: Key, modifiers: Modifiers) -> Option<AppAction> {
             Key::C => Some(AppAction::CopySelection),
             Key::V => Some(AppAction::PasteClipboard),
             Key::T => Some(AppAction::NewTab),
+            Key::N => Some(AppAction::OpenNewSessionModal),
             Key::W => Some(AppAction::CloseTab),
             Key::D => Some(AppAction::SplitHorizontal),
             Key::E => Some(AppAction::SplitVertical),
@@ -41,7 +46,19 @@ pub fn match_shortcut(key: Key, modifiers: Modifiers) -> Option<AppAction> {
             Key::B => Some(AppAction::ToggleSidebar),
             Key::G => Some(AppAction::ToggleGitPanel),
             Key::P => Some(AppAction::ToggleCommandPalette),
+            Key::F => Some(AppAction::SearchScrollback),
             Key::Enter => Some(AppAction::NextPane),
+            _ => None,
+        };
+    }
+    if modifiers.alt && modifiers.shift && !ctrl_or_cmd {
+        return match key {
+            Key::N => Some(AppAction::OpenNewSessionModal),
+            Key::D => Some(AppAction::SplitHorizontal),
+            Key::S => Some(AppAction::SplitVertical),
+            Key::Z => Some(AppAction::ToggleZoomPane),
+            Key::L => Some(AppAction::ToggleComposer),
+            Key::Slash => Some(AppAction::OpenHelp),
             _ => None,
         };
     }

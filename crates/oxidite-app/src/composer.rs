@@ -1,10 +1,14 @@
-//! Optional bottom command composer with history and server-backed Tab completion.
+//! Optional bottom command composer matching `web/src/composer.ts` and `.composer` in CSS:
+//! context chips (folder, branch, changes), flat prompt with inline ghost, Tab completion menu,
+//! and monospace keyboard hint.
 
 use crate::git_dock::push_history;
-use crate::theme_sync::to_color32;
-use eframe::egui::{self, CornerRadius, Frame, Key, Margin, RichText, Stroke, TextEdit};
+use crate::icons::{self, IconName};
+use crate::web_themes::UiPalette;
+use eframe::egui::{
+    self, CornerRadius, Frame, Key, Margin, Pos2, Rect, RichText, Sense, Stroke, TextEdit, Vec2,
+};
 use oxidite_client::{CompleteResponse, CompletionItem, RestClient};
-use oxidite_theme::ThemeTokens;
 use std::collections::VecDeque;
 use std::sync::mpsc as std_mpsc;
 use tokio::runtime::Runtime;
@@ -14,6 +18,21 @@ pub enum ComposerEvent {
         seq: u64,
         res: Result<CompleteResponse, String>,
     },
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ComposerContext {
+    pub folder: Option<String>,
+    pub branch: Option<String>,
+    pub files: usize,
+    pub add: u32,
+    pub del: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct ComposerOutput {
+    pub send: Option<Vec<u8>>,
+    pub open_changes: bool,
 }
 
 #[derive(Default)]
@@ -56,160 +75,375 @@ impl ComposerState {
         self.completions.clear();
     }
 
-    /// Renders the bottom composer bar; returns `Some(bytes_to_send)` when user hits Enter.
+    /// Suggests inline ghost text from command history or current completion candidate.
+    #[must_use]
+    pub fn ghost_text(&self) -> Option<String> {
+        if self.buffer.is_empty() || self.buffer.contains('\n') {
+            return None;
+        }
+        let lower = self.buffer.to_ascii_lowercase();
+        if let Some(cand) = self.completions.get(self.selected_idx) {
+            let chars: Vec<char> = self.buffer.chars().collect();
+            let start = self.replace_start.min(chars.len());
+            let end = self.replace_end.clamp(start, chars.len());
+            if end == chars.len() {
+                let typed: String = chars[start..end].iter().collect();
+                if cand
+                    .value
+                    .to_ascii_lowercase()
+                    .starts_with(&typed.to_ascii_lowercase())
+                    && cand.value.len() > typed.len()
+                {
+                    let suffix = &cand.value[typed.len()..];
+                    return Some(suffix.to_string());
+                }
+            }
+        }
+        self.history.iter().rev().find_map(|h| {
+            if h.len() > self.buffer.len() && h.to_ascii_lowercase().starts_with(&lower) {
+                Some(h[self.buffer.len()..].to_string())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Renders `.composer` with chips, borderless prompt, completion menu, and hint line.
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
-        tokens: &ThemeTokens,
+        palette: &UiPalette,
+        context: &ComposerContext,
         session_id: Option<&str>,
+        session_healthy: bool,
         rt: &Runtime,
         rest: Option<&RestClient>,
         tx: &std_mpsc::Sender<ComposerEvent>,
         ctx: &egui::Context,
-    ) -> Option<Vec<u8>> {
+    ) -> ComposerOutput {
+        let mut out = ComposerOutput::default();
         if !self.visible {
-            return None;
+            return out;
         }
 
-        let mut submitted = None;
-        let bg = to_color32(tokens.background_secondary);
-        let border = to_color32(tokens.border_default);
-        let accent = to_color32(tokens.accent_primary);
-        let fg_muted = to_color32(tokens.foreground_secondary);
-
+        // Autocomplete popup just above composer bar
         if !self.completions.is_empty() {
             Frame::new()
-                .fill(to_color32(tokens.background_elevated))
-                .stroke(Stroke::new(1.0_f32, border))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::symmetric(8, 6))
+                .fill(palette.bg2_32())
+                .stroke(Stroke::new(1.0_f32, palette.line32()))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(6, 5))
                 .show(ui, |ui| {
                     let mut pick = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for (i, item) in self.completions.iter().take(8).enumerate() {
-                            let active = i == self.selected_idx;
-                            if ui
-                                .selectable_label(
-                                    active,
-                                    RichText::new(format!("{} ({})", item.display, item.kind))
-                                        .monospace()
-                                        .size(11.5),
-                                )
-                                .clicked()
-                            {
-                                pick = Some(i);
-                            }
+                    for (i, item) in self.completions.iter().take(8).enumerate() {
+                        let active = i == self.selected_idx;
+                        let (r, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 24.0),
+                            Sense::click(),
+                        );
+                        if active || resp.hovered() {
+                            ui.painter()
+                                .rect_filled(r, CornerRadius::same(5), palette.bg3_32());
                         }
-                    });
+                        let kind_col = match item.kind.as_str() {
+                            "dir" => palette.acc32(),
+                            "branch" => palette.addbar32(),
+                            "cmd" => palette.acc2_32(),
+                            _ => palette.mute32(),
+                        };
+                        let badge_r = Rect::from_min_size(
+                            Pos2::new(r.left() + 6.0, r.top() + 3.0),
+                            Vec2::new(48.0, 18.0),
+                        );
+                        ui.painter()
+                            .rect_filled(badge_r, CornerRadius::same(4), palette.bg32());
+                        ui.painter().rect_stroke(
+                            badge_r,
+                            CornerRadius::same(4),
+                            Stroke::new(1.0_f32, palette.line32()),
+                            egui::StrokeKind::Middle,
+                        );
+                        ui.painter().text(
+                            badge_r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            item.kind.to_ascii_uppercase(),
+                            egui::FontId::monospace(9.5),
+                            kind_col,
+                        );
+                        ui.painter().text(
+                            Pos2::new(badge_r.right() + 8.0, r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            &item.display,
+                            egui::FontId::monospace(12.0),
+                            palette.fg32(),
+                        );
+                        if resp.clicked() {
+                            pick = Some(i);
+                        }
+                    }
                     if let Some(i) = pick {
                         self.apply_completion(i);
                     }
                 });
         }
 
-        Frame::new()
-            .fill(bg)
-            .stroke(Stroke::new(1.0_f32, border))
-            .inner_margin(Margin::symmetric(10, 6))
+        // Top 1px border + bg2 composer surface matching `.composer`
+        let frame_resp = Frame::new()
+            .fill(palette.bg2_32())
+            .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        TextEdit::multiline(&mut self.buffer)
-                            .desired_rows(1)
-                            .desired_width((ui.available_width() - 90.0).max(160.0))
-                            .hint_text(
-                                "Type a command (Enter run, Shift+Enter newline, Tab complete)",
-                            ),
-                    );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
 
-                    if resp.has_focus() {
-                        let (enter, shift, tab, up, down) = ui.input(|i| {
-                            (
-                                i.key_pressed(Key::Enter),
-                                i.modifiers.shift,
-                                i.key_pressed(Key::Tab),
-                                i.key_pressed(Key::ArrowUp),
-                                i.key_pressed(Key::ArrowDown),
-                            )
-                        });
-                        if enter && !shift {
-                            // Trim trailing newline added by multiline TextEdit on Enter.
-                            while self.buffer.ends_with('\n') || self.buffer.ends_with('\r') {
-                                self.buffer.pop();
+                    // .chips row (folder | branch | N files +add -del)
+                    if context.folder.is_some() || context.branch.is_some() || context.files > 0 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if let Some(ref folder) = context.folder {
+                                draw_chip(ui, palette, IconName::Folder, folder, false, false);
                             }
-                            let cmd = self.buffer.clone();
-                            push_history(&mut self.history, &cmd);
-                            self.history_cursor = None;
-                            self.buffer.clear();
-                            self.completions.clear();
-                            let mut payload = cmd.replace('\n', "\r").into_bytes();
-                            payload.push(b'\r');
-                            submitted = Some(payload);
-                        } else if tab {
-                            if self.completions.len() == 1 {
-                                self.apply_completion(0);
-                            } else if !self.completions.is_empty() {
-                                self.apply_completion(self.selected_idx);
-                            } else if let (Some(sid), Some(r)) = (session_id, rest) {
-                                self.req_seq += 1;
-                                let seq = self.req_seq;
-                                let line = self.buffer.clone();
-                                let cursor = line.chars().count();
-                                let r_c = r.clone();
-                                let s_c = sid.to_string();
-                                let tx_c = tx.clone();
-                                let ctx_c = ctx.clone();
-                                rt.spawn(async move {
-                                    let res = r_c
-                                        .complete(&s_c, &line, cursor)
-                                        .await
-                                        .map_err(|e| e.to_string());
-                                    let _ =
-                                        tx_c.send(ComposerEvent::CompletionsLoaded { seq, res });
-                                    ctx_c.request_repaint();
-                                });
+                            if let Some(ref branch) = context.branch {
+                                draw_chip(ui, palette, IconName::Branch, branch, true, false);
                             }
-                        } else if up && !self.history.is_empty() {
-                            let next = match self.history_cursor {
-                                None => self.history.len() - 1,
-                                Some(idx) => idx.saturating_sub(1),
-                            };
-                            self.history_cursor = Some(next);
-                            if let Some(h) = self.history.get(next) {
-                                self.buffer = h.clone();
-                            }
-                        } else if down && let Some(idx) = self.history_cursor {
-                            if idx + 1 < self.history.len() {
-                                let next = idx + 1;
-                                self.history_cursor = Some(next);
-                                if let Some(h) = self.history.get(next) {
-                                    self.buffer = h.clone();
+                            if context.branch.is_some() || context.files > 0 {
+                                let label = if context.files == 0 {
+                                    "0 files".to_string()
+                                } else {
+                                    let noun = if context.files == 1 { "file" } else { "files" };
+                                    format!(
+                                        "{} {noun}  +{}  -{}",
+                                        context.files, context.add, context.del
+                                    )
+                                };
+                                if draw_chip(ui, palette, IconName::File, &label, false, true)
+                                    .clicked()
+                                {
+                                    out.open_changes = true;
                                 }
-                            } else {
-                                self.history_cursor = None;
-                                self.buffer.clear();
+                            }
+                        });
+                    }
+
+                    // Flat borderless prompt editor + inline muted ghost hint
+                    ui.horizontal(|ui| {
+                        let prompt_col = if session_healthy {
+                            palette.acc2_32()
+                        } else {
+                            palette.warn32()
+                        };
+                        let (pr_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        icons::draw_icon(ui.painter(), pr_rect, IconName::Prompt, prompt_col);
+
+                        let ed_w = ui.available_width().max(120.0);
+                        let resp = ui.add_sized(
+                            Vec2::new(ed_w, 22.0),
+                            TextEdit::multiline(&mut self.buffer)
+                                .desired_rows(1)
+                                .hint_text("Run a command")
+                                .frame(false)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                        if let Some(ghost_suffix) = self.ghost_text() {
+                            let galley = ui.painter().layout_no_wrap(
+                                self.buffer.clone(),
+                                egui::FontId::monospace(13.0),
+                                palette.fg32(),
+                            );
+                            let gx = resp.rect.left() + galley.size().x + 2.0;
+                            if gx + 12.0 < resp.rect.right() {
+                                ui.painter().text(
+                                    Pos2::new(gx, resp.rect.top() + 3.0),
+                                    egui::Align2::LEFT_TOP,
+                                    ghost_suffix,
+                                    egui::FontId::monospace(13.0),
+                                    egui::Color32::from_rgba_unmultiplied(
+                                        palette.mute.r,
+                                        palette.mute.g,
+                                        palette.mute.b,
+                                        140,
+                                    ),
+                                );
                             }
                         }
-                    }
 
-                    if ui.button(RichText::new("Run").color(accent)).clicked() {
-                        let cmd = self.buffer.trim_end_matches(['\r', '\n']).to_string();
-                        push_history(&mut self.history, &cmd);
-                        self.history_cursor = None;
-                        self.buffer.clear();
-                        self.completions.clear();
-                        let mut payload = cmd.replace('\n', "\r").into_bytes();
-                        payload.push(b'\r');
-                        submitted = Some(payload);
-                    }
-                    if ui.button(RichText::new("Hide").color(fg_muted)).clicked() {
-                        self.visible = false;
-                        self.completions.clear();
-                    }
+                        if resp.has_focus() {
+                            let (enter, shift, tab, right_accept, up, down) = ui.input(|i| {
+                                (
+                                    i.key_pressed(Key::Enter),
+                                    i.modifiers.shift,
+                                    i.key_pressed(Key::Tab),
+                                    i.key_pressed(Key::ArrowRight),
+                                    i.key_pressed(Key::ArrowUp),
+                                    i.key_pressed(Key::ArrowDown),
+                                )
+                            });
+                            if enter && !shift {
+                                while self.buffer.ends_with('\n') || self.buffer.ends_with('\r') {
+                                    self.buffer.pop();
+                                }
+                                let cmd = self.buffer.clone();
+                                push_history(&mut self.history, &cmd);
+                                self.history_cursor = None;
+                                self.buffer.clear();
+                                self.completions.clear();
+                                let mut payload = cmd.replace('\n', "\r").into_bytes();
+                                payload.push(b'\r');
+                                out.send = Some(payload);
+                            } else if right_accept
+                                && self.buffer.chars().count() > 0
+                                && let Some(g) = self.ghost_text()
+                                && self.completions.is_empty()
+                            {
+                                self.buffer.push_str(&g);
+                            } else if tab {
+                                if self.completions.len() == 1 {
+                                    self.apply_completion(0);
+                                } else if !self.completions.is_empty() {
+                                    self.apply_completion(self.selected_idx);
+                                } else if let (Some(sid), Some(r)) = (session_id, rest) {
+                                    self.req_seq += 1;
+                                    let seq = self.req_seq;
+                                    let line = self.buffer.clone();
+                                    let cursor = line.chars().count();
+                                    let r_c = r.clone();
+                                    let s_c = sid.to_string();
+                                    let tx_c = tx.clone();
+                                    let ctx_c = ctx.clone();
+                                    rt.spawn(async move {
+                                        let res = r_c
+                                            .complete(&s_c, &line, cursor)
+                                            .await
+                                            .map_err(|e| e.to_string());
+                                        let _ = tx_c
+                                            .send(ComposerEvent::CompletionsLoaded { seq, res });
+                                        ctx_c.request_repaint();
+                                    });
+                                }
+                            } else if up {
+                                if !self.completions.is_empty() {
+                                    self.selected_idx = self.selected_idx.saturating_sub(1);
+                                } else if !self.history.is_empty() {
+                                    let next = match self.history_cursor {
+                                        None => self.history.len() - 1,
+                                        Some(idx) => idx.saturating_sub(1),
+                                    };
+                                    self.history_cursor = Some(next);
+                                    if let Some(h) = self.history.get(next) {
+                                        self.buffer = h.clone();
+                                    }
+                                }
+                            } else if down {
+                                if !self.completions.is_empty() {
+                                    if self.selected_idx + 1 < self.completions.len().min(8) {
+                                        self.selected_idx += 1;
+                                    }
+                                } else if let Some(idx) = self.history_cursor {
+                                    if idx + 1 < self.history.len() {
+                                        let next = idx + 1;
+                                        self.history_cursor = Some(next);
+                                        if let Some(h) = self.history.get(next) {
+                                            self.buffer = h.clone();
+                                        }
+                                    } else {
+                                        self.history_cursor = None;
+                                        self.buffer.clear();
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    // .hint line
+                    ui.label(
+                        RichText::new("tab autocomplete  ·  enter run  ·  shift+enter new line")
+                            .monospace()
+                            .size(11.0)
+                            .color(egui::Color32::from_rgba_unmultiplied(
+                                palette.mute.r,
+                                palette.mute.g,
+                                palette.mute.b,
+                                210,
+                            )),
+                    );
                 });
-            });
+            })
+            .response;
 
-        submitted
+        let r = frame_resp.rect;
+        ui.painter().line_segment(
+            [Pos2::new(r.left(), r.top()), Pos2::new(r.right(), r.top())],
+            Stroke::new(1.0_f32, palette.line32()),
+        );
+
+        out
+    }
+}
+
+fn draw_chip(
+    ui: &mut egui::Ui,
+    palette: &UiPalette,
+    icon_name: IconName,
+    text: &str,
+    green_branch: bool,
+    clickable: bool,
+) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_string(),
+        egui::FontId::monospace(11.0),
+        if green_branch {
+            palette.addbar32()
+        } else {
+            palette.fg32()
+        },
+    );
+    let w = (galley.size().x + 28.0).min(ui.available_width().max(80.0));
+    let sense = if clickable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), sense);
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(5), palette.bg3_32());
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(
+            1.0_f32,
+            if clickable && resp.hovered() {
+                palette.mute32()
+            } else {
+                palette.line32()
+            },
+        ),
+        egui::StrokeKind::Middle,
+    );
+    let ico_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 11.0, rect.center().y),
+        Vec2::splat(11.0),
+    );
+    icons::draw_icon(
+        ui.painter(),
+        ico_rect,
+        icon_name,
+        if green_branch {
+            palette.addbar32()
+        } else {
+            palette.mute32()
+        },
+    );
+    ui.painter()
+        .with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)))
+        .galley(
+            Pos2::new(rect.left() + 21.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            palette.fg32(),
+        );
+    if clickable {
+        resp.on_hover_text("Show changes")
+    } else {
+        resp
     }
 }

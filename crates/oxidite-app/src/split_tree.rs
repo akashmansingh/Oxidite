@@ -35,6 +35,14 @@ pub struct DividerRect {
 
 impl SplitNode {
     #[must_use]
+    pub fn leaf_count(&self) -> usize {
+        match self {
+            Self::Leaf(_) => 1,
+            Self::Branch { first, second, .. } => first.leaf_count() + second.leaf_count(),
+        }
+    }
+
+    #[must_use]
     pub fn first_leaf(&self) -> PaneId {
         match self {
             Self::Leaf(id) => *id,

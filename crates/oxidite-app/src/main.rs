@@ -2,9 +2,11 @@
 
 mod app;
 mod composer;
+mod diff_pane;
 mod gateway;
 mod git_dock;
 mod host_control;
+mod icons;
 mod input;
 mod linux_desktop;
 mod palette;
@@ -15,6 +17,7 @@ mod ssh_modal;
 mod tailscale_install;
 mod terminal_view;
 mod theme_sync;
+mod web_themes;
 
 use eframe::egui;
 use std::sync::Arc;

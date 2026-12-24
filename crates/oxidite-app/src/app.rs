@@ -1,32 +1,44 @@
-//! Root `eframe::App` for Oxidite: tabs, split panes, workspaces sidebar, Git/Files dock,
-//! command composer, SSH sessions, Ctrl+K palette, and unified Settings.
+//! Root `eframe::App` for Oxidite: exact 1-to-1 layout & behavior transcode of `web/`
+//! (`#side` | `#term-pane` | `#diffpane`/`#filepane` | `#chg` + `#bar`), working seamlessly across
+//! Windows, Linux, and macOS.
 
-use crate::composer::{ComposerEvent, ComposerState};
+use crate::composer::{ComposerContext, ComposerEvent, ComposerState};
+use crate::diff_pane::{self, DiffPaneAction};
 use crate::gateway::{self, GatewayBootstrap};
-use crate::git_dock::{GitDockEvent, GitDockState};
+use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
 use crate::host_control;
+use crate::icons::{self, IconName};
 use crate::input::{self, AppAction};
 use crate::palette::{PaletteCommand, PaletteEntry, PaletteState};
 use crate::settings_view::{SettingsBgEvent, SettingsSection, SettingsViewState};
 use crate::split_tree::{DividerRect, PaneId, SplitAxis, SplitNode};
-use crate::ssh_modal::SshModalState;
+use crate::ssh_modal::{NewSessionModalState, NewSessionRequest};
 use crate::terminal_view::{TerminalCanvas, TerminalRenderOpts};
-use crate::theme_sync::{self, DesktopPrefs, to_color32};
+use crate::theme_sync::{self, DesktopPrefs};
+use crate::web_themes::{self, ALL_PALETTES, UiPalette};
 use eframe::egui::{
-    self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Key, Layout, Margin,
-    RichText, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
+    self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Pos2,
+    Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Vec2,
 };
 use oxidite_client::{
-    LinkState, RestClient, SessionClientConfig, SessionClientHandle, SessionEvent, SessionRecord,
-    SessionTarget, TlsPolicy,
+    AttachmentUploadResponse, CreateShareResponse, LinkState, RestClient, SessionClientConfig,
+    SessionClientHandle, SessionEvent, SessionRecord, SessionTarget, TlsPolicy,
 };
 use oxidite_proto::{AttachMode, BackendSpec, SessionId, SessionState, TermSize};
 use oxidite_theme::Theme;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LeftRailTab {
+    #[default]
+    Workspaces,
+    Worktree,
+}
 
 struct PromptState {
     kind: PromptKind,
@@ -45,15 +57,46 @@ struct PaneState {
     handle: Option<SessionClientHandle>,
     link: LinkState,
     session_state: SessionState,
+    attach_mode: AttachMode,
+    viewers_count: usize,
     error_banner: Option<String>,
     prompt: Option<PromptState>,
     bytes_rx: u64,
+    is_ssh: bool,
+    shell_kind: Option<String>,
+    active_agent: Option<String>,
 }
 
 struct TabWorkspace {
     tree: SplitNode,
     focused_pane: PaneId,
     zoomed: bool,
+}
+
+#[derive(Default)]
+struct FindBarState {
+    open: bool,
+    query: String,
+    match_idx: usize,
+    total_matches: usize,
+    focus_input: bool,
+}
+
+#[derive(Default)]
+struct ShareModalState {
+    open: bool,
+    mode: String,
+    ttl_secs: u64,
+    busy: bool,
+    error: Option<String>,
+    shares: Vec<(String, String, u64)>,
+}
+
+struct ActivityItem {
+    session_id: Option<String>,
+    title: String,
+    detail: String,
+    state_kind: String,
 }
 
 enum AppMsg {
@@ -63,6 +106,13 @@ enum AppMsg {
     GitDock(GitDockEvent),
     Composer(ComposerEvent),
     Settings(SettingsBgEvent),
+    ShellsProbed(bool, bool),
+    RemoteSettingsLoaded(oxidite_client::UserSettingsDto),
+    WorktreeCreated(Result<(String, String, BackendSpec), String>),
+    ShareCreated(Result<CreateShareResponse, String>),
+    ShareRevoked(Result<String, String>),
+    FilesChosenForAttach(Vec<PathBuf>),
+    AttachmentUploaded(PaneId, Result<AttachmentUploadResponse, String>),
 }
 
 fn spawn_bridge<T: Send + 'static>(
@@ -96,6 +146,8 @@ pub struct OxiditeApp {
     bootstrap: Option<GatewayBootstrap>,
     rest: Option<RestClient>,
     gateway_error: Option<String>,
+    pending_initial_spawn: bool,
+    measured_term_size: TermSize,
 
     panes: HashMap<PaneId, PaneState>,
     tabs: Vec<TabWorkspace>,
@@ -103,20 +155,29 @@ pub struct OxiditeApp {
     next_id: u64,
 
     prefs: DesktopPrefs,
-    theme: Theme,
+    palette_theme: &'static UiPalette,
+    vt_theme: Theme,
 
+    left_rail: LeftRailTab,
     show_sidebar: bool,
+    show_diff_pane: bool,
     show_git_dock: bool,
+    focus_mode: bool,
+
     remote_sessions: Vec<SessionRecord>,
     last_sessions_poll: Instant,
-    activity_log: VecDeque<String>,
+    activity_log: VecDeque<ActivityItem>,
 
     git_dock: GitDockState,
     composer: ComposerState,
-    ssh_modal: SshModalState,
+    new_modal: NewSessionModalState,
+    find_bar: FindBarState,
+    share_modal: ShareModalState,
+    help_open: bool,
     palette: PaletteState,
     settings: SettingsViewState,
     toast: Option<(String, Instant)>,
+    last_status_msg: String,
 }
 
 impl OxiditeApp {
@@ -124,9 +185,9 @@ impl OxiditeApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme_sync::install_fonts(&cc.egui_ctx);
         let prefs = DesktopPrefs::load_from_disk();
-        let theme = Theme::preset_by_name(&prefs.theme_name).unwrap_or_else(Theme::pitch_black);
-        let tokens = theme.tokens();
-        theme_sync::apply_theme_visuals(&cc.egui_ctx, &theme, &tokens);
+        let pal = prefs.palette();
+        let vt_theme = pal.to_oxidite_theme();
+        theme_sync::apply_web_palette_visuals(&cc.egui_ctx, pal);
 
         let logo_rgba = include_bytes!("../icons/icon-64.rgba");
         let logo_img = ColorImage::from_rgba_unmultiplied([64, 64], logo_rgba);
@@ -165,23 +226,40 @@ impl OxiditeApp {
             bootstrap: None,
             rest: None,
             gateway_error: None,
+            pending_initial_spawn: false,
+            measured_term_size: TermSize { rows: 28, cols: 90 },
             panes: HashMap::new(),
             tabs: Vec::new(),
             active_tab: 0,
             next_id: 1,
             prefs,
-            theme,
+            palette_theme: pal,
+            vt_theme,
+            left_rail: LeftRailTab::Workspaces,
             show_sidebar: true,
-            show_git_dock: false,
+            show_diff_pane: false,
+            show_git_dock: true,
+            focus_mode: false,
             remote_sessions: Vec::new(),
             last_sessions_poll: Instant::now() - Duration::from_secs(10),
             activity_log: VecDeque::with_capacity(64),
             git_dock: GitDockState::default(),
             composer: ComposerState::default(),
-            ssh_modal: SshModalState::default(),
+            new_modal: NewSessionModalState::default(),
+            find_bar: FindBarState::default(),
+            share_modal: ShareModalState {
+                mode: "viewer".to_string(),
+                ttl_secs: 3600,
+                ..Default::default()
+            },
+            help_open: false,
             palette: PaletteState::default(),
-            settings: SettingsViewState::default(),
+            settings: SettingsViewState {
+                section: SettingsSection::Appearance,
+                ..Default::default()
+            },
             toast: None,
+            last_status_msg: "Connecting to Oxidite gateway…".to_string(),
         }
     }
 
@@ -191,25 +269,37 @@ impl OxiditeApp {
         id
     }
 
-    fn push_activity(&mut self, msg: impl Into<String>) {
+    fn push_activity(
+        &mut self,
+        session_id: Option<String>,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        state_kind: impl Into<String>,
+    ) {
         if self.activity_log.len() >= 60 {
             self.activity_log.pop_front();
         }
-        self.activity_log.push_back(msg.into());
+        self.activity_log.push_back(ActivityItem {
+            session_id,
+            title: title.into(),
+            detail: detail.into(),
+            state_kind: state_kind.into(),
+        });
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
+        let s = msg.into();
+        self.last_status_msg = s.clone();
+        self.toast = Some((s, Instant::now() + Duration::from_secs(4)));
     }
 
     fn set_theme_by_name(&mut self, name: &str) {
-        if let Some(t) = Theme::preset_by_name(name) {
-            self.prefs.theme_name = t.name.clone();
-            let tokens = t.tokens();
-            theme_sync::apply_theme_visuals(&self.ctx, &t, &tokens);
-            self.theme = t;
-            self.prefs.save_to_disk();
-        }
+        let pal = web_themes::palette_by_id(name);
+        self.prefs.theme_name = pal.id.to_string();
+        self.palette_theme = pal;
+        self.vt_theme = pal.to_oxidite_theme();
+        theme_sync::apply_web_palette_visuals(&self.ctx, pal);
+        self.prefs.save_to_disk();
     }
 
     fn active_pane_id(&self) -> Option<PaneId> {
@@ -224,8 +314,28 @@ impl OxiditeApp {
         self.active_pane_id().and_then(|id| self.panes.get_mut(&id))
     }
 
+    fn initial_pane_size(&self) -> TermSize {
+        self.active_pane()
+            .map_or(self.measured_term_size, |p| p.canvas.current_size())
+    }
+
     fn spawn_pane(&mut self, target: SessionTarget, label: &str, size: TermSize) -> Option<PaneId> {
         let boot = self.bootstrap.as_ref()?;
+        let is_ssh = matches!(
+            &target,
+            SessionTarget::Create {
+                backend: BackendSpec::Ssh { .. },
+                ..
+            }
+        );
+        let shell_kind = match &target {
+            SessionTarget::Create {
+                backend: BackendSpec::LocalPty { shell: Some(s), .. },
+                ..
+            } if s.eq_ignore_ascii_case("SystemPowerShell") => Some("powershell".to_string()),
+            _ => None,
+        };
+
         let cfg = match SessionClientConfig::from_base_url(
             &boot.base_url,
             TlsPolicy::Plain,
@@ -270,51 +380,98 @@ impl OxiditeApp {
                 handle: Some(handle),
                 link: LinkState::Connecting,
                 session_state: SessionState::Starting,
+                attach_mode: AttachMode::Writer,
+                viewers_count: 0,
                 error_banner: None,
                 prompt: None,
                 bytes_rx: 0,
+                is_ssh,
+                shell_kind,
+                active_agent: None,
             },
         );
         Some(pane_id)
     }
 
     fn spawn_new_tab_target(&mut self, target: SessionTarget, label: &str) {
-        let initial_size = self.active_pane().map_or(
-            TermSize {
-                rows: 28,
-                cols: 100,
-            },
-            |p| p.canvas.current_size(),
-        );
-        let Some(pane_id) = self.spawn_pane(target, label, initial_size) else {
+        let size = match &target {
+            SessionTarget::Create { size, .. } => *size,
+            SessionTarget::Attach { .. } => self.initial_pane_size(),
+        };
+        let Some(pane_id) = self.spawn_pane(target, label, size) else {
             return;
         };
-        self.tabs.push(TabWorkspace {
+        let new_tab = TabWorkspace {
             tree: SplitNode::Leaf(pane_id),
             focused_pane: pane_id,
             zoomed: false,
-        });
-        self.active_tab = self.tabs.len() - 1;
+        };
+        if self.prefs.new_tab_position == "afterCurrent" && !self.tabs.is_empty() {
+            let insert_at = (self.active_tab + 1).min(self.tabs.len());
+            self.tabs.insert(insert_at, new_tab);
+            self.active_tab = insert_at;
+        } else {
+            self.tabs.push(new_tab);
+            self.active_tab = self.tabs.len() - 1;
+        }
         self.poll_sessions_now();
     }
 
     fn spawn_local_tab(&mut self) {
-        let initial_size = self.active_pane().map_or(
-            TermSize {
-                rows: 28,
-                cols: 100,
-            },
-            |p| p.canvas.current_size(),
-        );
+        let size = self.initial_pane_size();
         self.spawn_new_tab_target(
             SessionTarget::Create {
                 backend: BackendSpec::LocalPty {
                     shell: None,
                     cwd: None,
                 },
-                size: initial_size,
+                size,
             },
             "shell",
+        );
+    }
+
+    fn start_requested_session(&mut self, req: NewSessionRequest) {
+        if let Some(ref branch) = req.worktree_branch {
+            if let (Some(r), Some(sid)) = (
+                self.rest.clone(),
+                self.active_pane()
+                    .and_then(|p| p.session_id.map(|id| id.to_string())),
+            ) {
+                let b = branch.clone();
+                let backend = req.backend;
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                self.set_toast(format!("Creating worktree '{b}'…"));
+                self.rt.spawn(async move {
+                    let res = match r.git_worktree(&sid, &b).await {
+                        Ok(wt) => {
+                            let updated = match backend {
+                                BackendSpec::LocalPty { shell, .. } => BackendSpec::LocalPty {
+                                    shell,
+                                    cwd: Some(wt.path.clone()),
+                                },
+                                other => other,
+                            };
+                            Ok((wt.path, wt.branch, updated))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let _ = tx.send(AppMsg::WorktreeCreated(res));
+                    ctx.request_repaint();
+                });
+                return;
+            }
+            self.set_toast("Open a session in a Git folder first to branch a worktree.");
+        }
+
+        let size = self.initial_pane_size();
+        self.spawn_new_tab_target(
+            SessionTarget::Create {
+                backend: req.backend,
+                size,
+            },
+            &req.label,
         );
     }
 
@@ -327,7 +484,7 @@ impl OxiditeApp {
         let cur_size = self
             .panes
             .get(&target_pane)
-            .map_or(TermSize { rows: 24, cols: 80 }, |p| p.canvas.current_size());
+            .map_or(self.measured_term_size, |p| p.canvas.current_size());
         let half_size = match axis {
             SplitAxis::Horizontal => TermSize {
                 rows: cur_size.rows,
@@ -358,6 +515,41 @@ impl OxiditeApp {
             tab_mut.zoomed = false;
         }
         self.poll_sessions_now();
+    }
+
+    /// Suspends the open session (`detach`, keeping backend process running on gateway).
+    fn suspend_tab_by_session(&mut self, sid: SessionId) {
+        let mut target_tab = None;
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let mut leaves = Vec::new();
+            tab.tree.collect_leaves(&mut leaves);
+            if leaves
+                .iter()
+                .any(|pid| self.panes.get(pid).and_then(|p| p.session_id) == Some(sid))
+            {
+                target_tab = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = target_tab {
+            let tab = self.tabs.remove(idx);
+            let mut leaves = Vec::new();
+            tab.tree.collect_leaves(&mut leaves);
+            for pid in leaves {
+                if let Some(p) = self.panes.remove(&pid)
+                    && let Some(h) = p.handle
+                {
+                    self.rt.spawn(async move {
+                        let _ = h.detach().await;
+                    });
+                }
+            }
+            if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
+                self.active_tab = self.tabs.len() - 1;
+            }
+            self.set_toast("Session kept running in background");
+            self.poll_sessions_now();
+        }
     }
 
     fn close_pane(&mut self, tab_idx: usize, pane_id: PaneId) {
@@ -457,8 +649,9 @@ impl OxiditeApp {
             }
         }
         let label = rec
-            .label
+            .agent_label
             .clone()
+            .or_else(|| rec.label.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "shell".to_string());
         self.spawn_new_tab_target(
@@ -485,6 +678,50 @@ impl OxiditeApp {
         }
     }
 
+    fn upload_files_to_active(&mut self, paths: Vec<PathBuf>) {
+        let (Some(pane_id), Some(sid), Some(rest)) = (
+            self.active_pane_id(),
+            self.active_pane()
+                .and_then(|p| p.session_id.map(|id| id.to_string())),
+            self.rest.clone(),
+        ) else {
+            self.set_toast("Open an active session before attaching files.");
+            return;
+        };
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            for p in paths {
+                let filename = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("attachment.bin")
+                    .to_string();
+                let res = match tokio::fs::read(&p).await {
+                    Ok(bytes) => rest
+                        .upload_attachment(&sid, &filename, &bytes)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(format!("Failed reading {filename}: {e}")),
+                };
+                let _ = tx.send(AppMsg::AttachmentUploaded(pane_id, res));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_native_attach_picker(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let paths = pick_files_native();
+            if !paths.is_empty() {
+                let _ = tx.send(AppMsg::FilesChosenForAttach(paths));
+                ctx.request_repaint();
+            }
+        });
+    }
+
     fn drain_messages(&mut self) {
         let active_sid = self
             .active_pane()
@@ -494,54 +731,94 @@ impl OxiditeApp {
             match msg {
                 AppMsg::GatewayReady(Ok(boot)) => {
                     self.gateway_error = None;
-                    self.rest = RestClient::new(
+                    let r_opt = RestClient::new(
                         boot.base_url.as_str(),
                         TlsPolicy::Plain,
                         Some(boot.token.clone()),
                     )
                     .ok();
+                    if let Some(ref r) = r_opt {
+                        let r_c = r.clone();
+                        let tx_c = self.tx.clone();
+                        let ctx_c = self.ctx.clone();
+                        self.rt.spawn(async move {
+                            if let Ok(shells) = r_c.list_shells().await {
+                                let local = shells.iter().any(|s| s.id == "local" && s.available);
+                                let ps = shells.iter().any(|s| s.id == "powershell" && s.available);
+                                let _ = tx_c.send(AppMsg::ShellsProbed(local, ps));
+                                ctx_c.request_repaint();
+                            }
+                            if let Ok(dto) = r_c.get_settings().await {
+                                let _ = tx_c.send(AppMsg::RemoteSettingsLoaded(dto));
+                                ctx_c.request_repaint();
+                            }
+                        });
+                    }
+                    self.rest = r_opt;
                     self.bootstrap = Some(boot);
-                    self.push_activity("Gateway connected");
+                    self.last_status_msg = "Gateway connected".to_string();
+                    self.push_activity(None, "gateway", "Connected", "Running");
                     if self.tabs.is_empty() {
-                        self.spawn_local_tab();
+                        self.pending_initial_spawn = true;
                     }
                     self.poll_sessions_now();
                 }
                 AppMsg::GatewayReady(Err(err)) => {
                     self.gateway_error = Some(err.clone());
-                    self.push_activity(format!("Gateway error: {err}"));
+                    self.last_status_msg = err.clone();
+                    self.push_activity(None, "gateway", err, "Failed");
                 }
                 AppMsg::Session(pane_id, event) => {
-                    let mut activity_note = None;
+                    let mut activity_entry: Option<(Option<String>, String, String, String)> = None;
                     let mut created_sid = None;
                     if let Some(pane) = self.panes.get_mut(&pane_id) {
+                        let pane_sid_str = pane.session_id.map(|id| id.to_string());
                         match &event {
                             SessionEvent::LinkChanged(LinkState::Connected) => {
-                                activity_note = Some(format!("{}: connected", pane.title));
+                                activity_entry = Some((
+                                    pane_sid_str.clone(),
+                                    pane.title.clone(),
+                                    "Connected".into(),
+                                    "Running".into(),
+                                ));
                             }
                             SessionEvent::LinkChanged(LinkState::Retrying { attempt }) => {
-                                activity_note =
-                                    Some(format!("{}: reconnecting (#{attempt})", pane.title));
+                                activity_entry = Some((
+                                    pane_sid_str.clone(),
+                                    pane.title.clone(),
+                                    format!("Reconnecting (#{attempt})"),
+                                    "Reconnecting".into(),
+                                ));
                             }
                             SessionEvent::Created(id) => {
                                 created_sid = Some(id.to_string());
                             }
                             SessionEvent::Error { message, .. } => {
-                                activity_note = Some(format!("{}: {message}", pane.title));
+                                activity_entry = Some((
+                                    pane_sid_str.clone(),
+                                    pane.title.clone(),
+                                    message.clone(),
+                                    "Failed".into(),
+                                ));
                             }
                             SessionEvent::Exit { code } => {
-                                activity_note = Some(format!("{}: exited ({code:?})", pane.title));
+                                activity_entry = Some((
+                                    pane_sid_str.clone(),
+                                    pane.title.clone(),
+                                    format!("Exited ({code:?})"),
+                                    "Exited".into(),
+                                ));
                             }
                             _ => {}
                         }
                         apply_session_event(pane, event);
                     }
-                    if let Some(note) = activity_note {
-                        self.push_activity(note);
+                    if let Some((sid_o, title, det, kind)) = activity_entry {
+                        self.push_activity(sid_o, title, det, kind);
                     }
                     if let Some(new_sid) = created_sid {
                         self.poll_sessions_now();
-                        if self.show_git_dock
+                        if (self.show_git_dock || self.left_rail == LeftRailTab::Worktree)
                             && active_sid.as_deref() == Some(new_sid.as_str())
                             && let Some(ref r) = self.rest
                         {
@@ -556,18 +833,38 @@ impl OxiditeApp {
                     }
                 }
                 AppMsg::RemoteSessions(Ok(list)) => {
+                    for s in &list {
+                        let Ok(uid) = Uuid::parse_str(&s.id) else {
+                            continue;
+                        };
+                        for pane in self.panes.values_mut() {
+                            if pane.session_id == Some(uid) {
+                                pane.active_agent = s.active_agent.clone();
+                                pane.shell_kind = s.shell_kind.clone();
+                                if let Some(ref ag_lbl) = s.agent_label {
+                                    pane.title = ag_lbl.clone();
+                                } else if let Some(ref lbl) = s.label
+                                    && !lbl.trim().is_empty()
+                                {
+                                    pane.title = lbl.clone();
+                                }
+                            }
+                        }
+                    }
                     self.remote_sessions = list;
                 }
                 AppMsg::RemoteSessions(Err(_)) => {}
                 AppMsg::GitDock(ev) => {
-                    self.git_dock.apply_event(
+                    if let Some(toast) = self.git_dock.apply_event(
                         ev,
                         active_sid.as_deref(),
                         &self.rt,
                         self.rest.as_ref(),
                         &self.git_tx,
                         &self.ctx,
-                    );
+                    ) {
+                        self.set_toast(toast);
+                    }
                 }
                 AppMsg::Composer(ev) => {
                     self.composer.apply_event(ev);
@@ -590,6 +887,87 @@ impl OxiditeApp {
                         });
                     }
                 }
+                AppMsg::ShellsProbed(local, ps) => {
+                    self.new_modal.local_available = local;
+                    self.new_modal.powershell_available = ps;
+                }
+                AppMsg::RemoteSettingsLoaded(dto) => {
+                    self.prefs.apply_server_dto(&dto);
+                    let pal = self.prefs.palette();
+                    self.palette_theme = pal;
+                    self.vt_theme = pal.to_oxidite_theme();
+                    theme_sync::apply_web_palette_visuals(&self.ctx, pal);
+                    self.prefs.save_to_disk();
+                }
+                AppMsg::WorktreeCreated(Ok((path, branch, backend))) => {
+                    self.set_toast(format!("Worktree '{branch}' ready"));
+                    let label = path
+                        .rsplit(['/', '\\'])
+                        .find(|s| !s.is_empty())
+                        .unwrap_or(&branch)
+                        .to_string();
+                    let size = self.initial_pane_size();
+                    self.spawn_new_tab_target(SessionTarget::Create { backend, size }, &label);
+                }
+                AppMsg::WorktreeCreated(Err(e)) => {
+                    self.set_toast(format!("Worktree failed: {e}"));
+                }
+                AppMsg::ShareCreated(Ok(resp)) => {
+                    self.share_modal.busy = false;
+                    let base = self
+                        .bootstrap
+                        .as_ref()
+                        .map(|b| b.base_url.as_str().trim_end_matches('/'))
+                        .unwrap_or("http://127.0.0.1:3030");
+                    let sid = active_sid.as_deref().unwrap_or("");
+                    let url = format!("{base}/#token={}&session={sid}", resp.token);
+                    self.ctx.copy_text(url.clone());
+                    self.share_modal.shares.insert(
+                        0,
+                        (
+                            resp.token,
+                            format!("{} | {url}", resp.mode),
+                            resp.expires_in_secs,
+                        ),
+                    );
+                    self.set_toast("Share link generated & copied to clipboard");
+                }
+                AppMsg::ShareCreated(Err(e)) => {
+                    self.share_modal.busy = false;
+                    self.share_modal.error = Some(e);
+                }
+                AppMsg::ShareRevoked(Ok(tok)) => {
+                    self.share_modal.shares.retain(|(t, _, _)| t != &tok);
+                    self.set_toast("Share link revoked");
+                }
+                AppMsg::ShareRevoked(Err(e)) => {
+                    self.share_modal.error = Some(e);
+                }
+                AppMsg::FilesChosenForAttach(paths) => {
+                    self.upload_files_to_active(paths);
+                }
+                AppMsg::AttachmentUploaded(pid, Ok(att)) => {
+                    let quoted = quote_shell_path(&att.path);
+                    if self.composer.visible {
+                        if !self.composer.buffer.is_empty() && !self.composer.buffer.ends_with(' ')
+                        {
+                            self.composer.buffer.push(' ');
+                        }
+                        self.composer.buffer.push_str(&quoted);
+                    } else if let Some(pane) = self.panes.get(&pid)
+                        && let Some(ref h) = pane.handle
+                    {
+                        let handle = h.clone();
+                        let bytes = format!("{quoted} ").into_bytes();
+                        self.rt.spawn(async move {
+                            let _ = handle.input(bytes).await;
+                        });
+                    }
+                    self.set_toast(format!("Attached {}", att.filename));
+                }
+                AppMsg::AttachmentUploaded(_, Err(e)) => {
+                    self.set_toast(format!("Attach failed: {e}"));
+                }
             }
         }
     }
@@ -608,6 +986,13 @@ impl OxiditeApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             }
             AppAction::NewTab => self.spawn_local_tab(),
+            AppAction::OpenNewSessionModal => {
+                let cwd = self
+                    .active_pane()
+                    .and_then(|p| p.canvas.terminal.cwd.as_ref())
+                    .map(|p| p.display().to_string());
+                self.new_modal.open_local(cwd.as_deref());
+            }
             AppAction::CloseTab => {
                 if let Some(tab) = self.tabs.get(self.active_tab) {
                     let pid = tab.focused_pane;
@@ -617,13 +1002,17 @@ impl OxiditeApp {
             AppAction::SplitHorizontal => self.split_active_pane(SplitAxis::Horizontal),
             AppAction::SplitVertical => self.split_active_pane(SplitAxis::Vertical),
             AppAction::ToggleZoomPane => {
+                self.focus_mode = !self.focus_mode;
                 if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                    tab.zoomed = !tab.zoomed;
+                    tab.zoomed = self.focus_mode;
                 }
             }
             AppAction::NextPane => self.focus_next_pane(),
             AppAction::ToggleCommandPalette => self.palette.toggle(),
             AppAction::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
+            AppAction::ToggleDiffPane => {
+                self.show_diff_pane = !self.show_diff_pane;
+            }
             AppAction::ToggleGitPanel => {
                 self.show_git_dock = !self.show_git_dock;
                 if self.show_git_dock
@@ -645,9 +1034,18 @@ impl OxiditeApp {
             AppAction::ToggleComposer => {
                 self.composer.visible = !self.composer.visible;
             }
+            AppAction::SearchScrollback => {
+                self.find_bar.open = !self.find_bar.open;
+                if self.find_bar.open {
+                    self.find_bar.focus_input = true;
+                }
+            }
+            AppAction::OpenHelp => {
+                self.help_open = !self.help_open;
+            }
             AppAction::OpenSettings => {
                 self.settings.open_section(
-                    SettingsSection::Gateway,
+                    SettingsSection::Appearance,
                     &self.rt,
                     self.rest.as_ref(),
                     &self.settings_tx,
@@ -682,7 +1080,22 @@ impl OxiditeApp {
     }
 
     fn handle_shortcuts_and_input(&mut self, ctx: &egui::Context) {
-        let any_modal_open = self.palette.open || self.ssh_modal.open || self.settings.open;
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|df| df.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.upload_files_to_active(dropped);
+        }
+
+        let any_modal_open = self.palette.open
+            || self.new_modal.open
+            || self.settings.open
+            || self.share_modal.open
+            || self.help_open;
         let events = ctx.input(|i| i.events.clone());
 
         let mut actions = Vec::new();
@@ -778,31 +1191,43 @@ impl OxiditeApp {
     fn build_palette_entries(&self) -> Vec<PaletteEntry> {
         let mut list = vec![
             PaletteEntry {
-                title: "New Local Shell Tab".into(),
+                title: "New Session (Local / SSH)".into(),
+                category: "Action",
+                hint: "Alt+Shift+N".into(),
+                command: PaletteCommand::OpenNewSessionModal,
+            },
+            PaletteEntry {
+                title: "New Quick Local Shell Tab".into(),
                 category: "Action",
                 hint: "Ctrl+Shift+T".into(),
                 command: PaletteCommand::NewLocalTab,
             },
             PaletteEntry {
-                title: "New SSH Session".into(),
-                category: "Action",
-                hint: "Remote shell".into(),
-                command: PaletteCommand::OpenSshModal,
-            },
-            PaletteEntry {
-                title: "Split Pane Side-by-Side".into(),
+                title: "Split Terminal Right".into(),
                 category: "Action",
                 hint: "Ctrl+Shift+D".into(),
                 command: PaletteCommand::SplitHorizontal,
             },
             PaletteEntry {
-                title: "Split Pane Top / Bottom".into(),
+                title: "Split Terminal Down".into(),
                 category: "Action",
                 hint: "Ctrl+Shift+E".into(),
                 command: PaletteCommand::SplitVertical,
             },
             PaletteEntry {
-                title: "Toggle Zoom Active Pane".into(),
+                title: "Search Scrollback".into(),
+                category: "Action",
+                hint: "Ctrl+Shift+F".into(),
+                command: PaletteCommand::SearchScrollback,
+            },
+            PaletteEntry {
+                title: "Share Live Session Link".into(),
+                category: "Action",
+                hint: "Viewer / Writer".into(),
+                command: PaletteCommand::ShareSession,
+            },
+            PaletteEntry {
+                title: "Toggle Focus Mode".into(),
                 category: "Action",
                 hint: "Ctrl+Shift+Z".into(),
                 command: PaletteCommand::ToggleZoom,
@@ -814,7 +1239,13 @@ impl OxiditeApp {
                 command: PaletteCommand::ToggleSidebar,
             },
             PaletteEntry {
-                title: "Toggle Git & Files Dock".into(),
+                title: "Toggle Side-by-Side Diff Pane".into(),
+                category: "Action",
+                hint: "Uncommitted".into(),
+                command: PaletteCommand::ToggleDiffPane,
+            },
+            PaletteEntry {
+                title: "Toggle Changes Dock".into(),
                 category: "Action",
                 hint: "Ctrl+Shift+G".into(),
                 command: PaletteCommand::ToggleGitDock,
@@ -826,7 +1257,7 @@ impl OxiditeApp {
                 command: PaletteCommand::ToggleComposer,
             },
             PaletteEntry {
-                title: "Open Settings (Gateway, Devices, Tailscale, Themes)".into(),
+                title: "Open Settings (Appearance, Gateway, QR, Tailscale)".into(),
                 category: "Settings",
                 hint: "Ctrl+,".into(),
                 command: PaletteCommand::OpenSettings(None),
@@ -844,46 +1275,59 @@ impl OxiditeApp {
                 command: PaletteCommand::OpenSettings(Some("phone")),
             },
             PaletteEntry {
-                title: "Run Diagnostics".into(),
-                category: "Settings",
-                hint: "Health & fixes".into(),
-                command: PaletteCommand::OpenSettings(Some("diagnostics")),
+                title: "Keyboard Shortcuts Cheat Sheet".into(),
+                category: "Action",
+                hint: "Alt+Shift+/".into(),
+                command: PaletteCommand::OpenHelp,
             },
         ];
 
         for sess in &self.remote_sessions {
             let label = sess
-                .label
+                .agent_label
                 .clone()
+                .or_else(|| sess.label.clone())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| sess.id.chars().take(8).collect());
             let hint = sess
                 .cwd
                 .clone()
-                .unwrap_or_else(|| sess.state.to_string().trim_matches('"').to_string());
+                .unwrap_or_else(|| session_state_label(&sess.state));
             list.push(PaletteEntry {
-                title: label,
+                title: format!("Switch Session: {label}"),
                 category: "Session",
                 hint,
                 command: PaletteCommand::FocusSession(sess.id.clone()),
             });
         }
 
-        for &preset in Theme::builtin_presets() {
+        for pal in ALL_PALETTES {
             list.push(PaletteEntry {
-                title: format!("Theme: {preset}"),
+                title: format!("Theme: {}", pal.label),
                 category: "Theme",
-                hint: if preset == self.prefs.theme_name {
+                hint: if pal.id == self.prefs.theme_name {
                     "Active".into()
                 } else {
                     String::new()
                 },
-                command: PaletteCommand::SwitchTheme(preset.to_string()),
+                command: PaletteCommand::SwitchTheme(pal.id.to_string()),
             });
         }
 
         list
     }
+}
+
+fn session_state_label(state: &serde_json::Value) -> String {
+    if let Some(s) = state.as_str() {
+        return s.to_string();
+    }
+    if let Some(obj) = state.as_object()
+        && let Some((k, _)) = obj.iter().next()
+    {
+        return k.clone();
+    }
+    "Running".to_string()
 }
 
 fn apply_session_event(pane: &mut PaneState, event: SessionEvent) {
@@ -897,7 +1341,8 @@ fn apply_session_event(pane: &mut PaneState, event: SessionEvent) {
         SessionEvent::Created(id) => {
             pane.session_id = Some(id);
         }
-        SessionEvent::Attached { .. } => {
+        SessionEvent::Attached { mode, .. } => {
+            pane.attach_mode = mode;
             pane.session_state = SessionState::Running;
             pane.error_banner = None;
         }
@@ -909,13 +1354,13 @@ fn apply_session_event(pane: &mut PaneState, event: SessionEvent) {
         SessionEvent::Output { bytes, .. } => {
             pane.bytes_rx = pane.bytes_rx.saturating_add(bytes.len() as u64);
             pane.canvas.feed_bytes(&bytes);
-            if !pane.canvas.terminal.title.trim().is_empty() {
+            if pane.active_agent.is_none() && !pane.canvas.terminal.title.trim().is_empty() {
                 pane.title = pane.canvas.terminal.title.clone();
             }
         }
         SessionEvent::State(state) => pane.session_state = state,
         SessionEvent::Title(title) => {
-            if !title.trim().is_empty() {
+            if pane.active_agent.is_none() && !title.trim().is_empty() {
                 pane.title = title;
             }
         }
@@ -934,7 +1379,9 @@ fn apply_session_event(pane: &mut PaneState, event: SessionEvent) {
                 answers: vec![String::new(); len],
             });
         }
-        SessionEvent::Presence { .. } => {}
+        SessionEvent::Presence { viewers_count, .. } => {
+            pane.viewers_count = viewers_count;
+        }
         SessionEvent::Error { message, .. } => pane.error_banner = Some(message),
         SessionEvent::Unauthorized => {
             pane.error_banner = Some("Authentication required".to_string());
@@ -944,6 +1391,69 @@ fn apply_session_event(pane: &mut PaneState, event: SessionEvent) {
             pane.link = LinkState::Closed;
         }
     }
+}
+
+fn quote_shell_path(raw: &str) -> String {
+    if cfg!(windows) {
+        let escaped = raw.replace('\'', "''");
+        format!("'{escaped}'")
+    } else {
+        let escaped = raw.replace('\'', "'\\''");
+        format!("'{escaped}'")
+    }
+}
+
+fn pick_files_native() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let script = r#"Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; $d.Title = 'Attach files'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.FileNames -join "`n" }"#;
+        if let Ok(out) = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return stdout
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args(["--file-selection", "--multiple", "--separator=\n"])
+            .output()
+            && out.status.success()
+        {
+            return String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                r#"POSIX path of (choose file with prompt "Attach file")"#,
+            ])
+            .output()
+            && out.status.success()
+        {
+            return String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+        }
+    }
+    Vec::new()
 }
 
 impl eframe::App for OxiditeApp {
@@ -960,402 +1470,316 @@ impl eframe::App for OxiditeApp {
             self.toast = None;
         }
 
-        let tokens = self.theme.tokens();
-        let top_bg = to_color32(tokens.background_secondary);
-        let side_bg = to_color32(tokens.background_secondary);
-        let border_col = to_color32(tokens.border_default);
-        let accent = to_color32(tokens.accent_primary);
-        let fg = to_color32(tokens.foreground_primary);
-        let fg_muted = to_color32(tokens.foreground_secondary);
-        let warn_col = to_color32(tokens.warning);
-        let err_col = to_color32(tokens.error);
-        let ok_col = to_color32(tokens.success);
+        let p = self.palette_theme;
+        let tokens = p.to_theme_tokens();
 
-        // Top Bar (Logo + Tabs + Workspace Actions)
-        egui::TopBottomPanel::top("oxidite-topbar")
-            .exact_height(42.0)
+        // 1. Bottom Status Bar (#bar): `[you] --- [gateway] --- [host]`, `#msg`, Reclaim button, `#off`
+        egui::TopBottomPanel::bottom("oxidite-bar")
+            .exact_height(28.0)
             .frame(
                 Frame::new()
-                    .fill(top_bg)
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .stroke(Stroke::new(1.0_f32, border_col)),
+                    .fill(p.bg32())
+                    .inner_margin(Margin::symmetric(12, 4))
+                    .stroke(Stroke::new(1.0_f32, p.line32())),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.image((self.logo_tex.id(), Vec2::new(22.0, 22.0)));
-                    ui.label(RichText::new("Oxidite").strong().size(14.5).color(fg));
-
-                    if ui
-                        .selectable_label(self.show_sidebar, "Sidebar")
-                        .on_hover_text("Toggle Workspaces sidebar (Ctrl+Shift+B)")
-                        .clicked()
-                    {
-                        self.show_sidebar = !self.show_sidebar;
-                    }
-                    ui.separator();
-
-                    if self.prefs.always_show_tabs || self.tabs.len() > 1 {
-                        let mut switch_to = None;
-                        let mut close_idx = None;
-                        for (idx, tab) in self.tabs.iter().enumerate() {
-                            let is_active = idx == self.active_tab;
-                            let focused_pane = self.panes.get(&tab.focused_pane);
-                            let raw_title = if self.prefs.use_active_title {
-                                focused_pane.map_or("shell", |p| p.title.as_str())
-                            } else {
-                                "shell"
+                ui.horizontal_centered(|ui| {
+                    let (a_state, b_state, target_lbl, kib, viewer_mode, viewers_cnt) =
+                        if let Some(pane) = self.active_pane() {
+                            let a = match pane.link {
+                                LinkState::Connected => "ok",
+                                LinkState::Retrying { .. } | LinkState::Connecting => "retry",
+                                LinkState::AuthRequired | LinkState::Closed => "down",
                             };
-                            let link = focused_pane.map_or(LinkState::Closed, |p| p.link);
-                            let dot_col = match link {
-                                LinkState::Connected => ok_col,
-                                LinkState::Retrying { .. } | LinkState::Connecting => warn_col,
-                                LinkState::AuthRequired | LinkState::Closed => err_col,
+                            let b = match &pane.session_state {
+                                SessionState::Running | SessionState::Starting => "ok",
+                                SessionState::Degraded => "warn",
+                                SessionState::Reconnecting { .. } => "retry",
+                                SessionState::Detached => "warn",
+                                SessionState::Exited { .. } | SessionState::Failed { .. } => "down",
                             };
+                            (
+                                a,
+                                b,
+                                pane.title.clone(),
+                                pane.bytes_rx / 1024,
+                                pane.attach_mode == AttachMode::Viewer,
+                                pane.viewers_count,
+                            )
+                        } else {
+                            let a = if self.rest.is_some() { "ok" } else { "retry" };
+                            (a, "down", "host".to_string(), 0, false, 0)
+                        };
 
-                            let fill = if is_active {
-                                to_color32(tokens.background_elevated)
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let stroke_c = if is_active { accent } else { border_col };
-                            Frame::new()
-                                .fill(fill)
-                                .corner_radius(CornerRadius::same(4))
-                                .stroke(Stroke::new(1.0_f32, stroke_c))
-                                .inner_margin(Margin::symmetric(8, 3))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        let (dot_rect, _) = ui.allocate_exact_size(
-                                            Vec2::new(7.0, 7.0),
-                                            Sense::hover(),
-                                        );
-                                        ui.painter().circle_filled(dot_rect.center(), 3.2, dot_col);
-                                        let short: String = if raw_title.chars().count() > 20 {
-                                            format!(
-                                                "{}…",
-                                                raw_title.chars().take(18).collect::<String>()
-                                            )
-                                        } else {
-                                            raw_title.to_string()
-                                        };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(short).size(12.5).color(fg),
-                                                )
-                                                .frame(false),
-                                            )
-                                            .clicked()
-                                        {
-                                            switch_to = Some(idx);
-                                        }
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("×").size(12.5).color(fg_muted),
-                                                )
-                                                .frame(false),
-                                            )
-                                            .clicked()
-                                        {
-                                            close_idx = Some(idx);
-                                        }
-                                    });
-                                });
+                    draw_chain_status(ui, p, a_state, b_state, &target_lbl);
+                    ui.add_space(10.0);
+
+                    let msg_txt = if let Some((ref m, _)) = self.toast {
+                        m.clone()
+                    } else if let Some(pane) = self.active_pane() {
+                        match &pane.session_state {
+                            SessionState::Running => "Running".to_string(),
+                            SessionState::Starting => "Starting…".to_string(),
+                            SessionState::Degraded => "Degraded connection".to_string(),
+                            SessionState::Reconnecting { attempt } => {
+                                format!("Reconnecting (#{attempt})…")
+                            }
+                            SessionState::Detached => "Detached".to_string(),
+                            SessionState::Exited { code } => format!("Exited ({code:?})"),
+                            SessionState::Failed { reason } => format!("Failed: {reason}"),
                         }
-                        if let Some(i) = switch_to {
-                            self.active_tab = i;
-                        }
-                        if let Some(i) = close_idx {
-                            self.close_tab(i);
-                        }
+                    } else {
+                        self.last_status_msg.clone()
+                    };
+                    ui.label(
+                        RichText::new(msg_txt)
+                            .monospace()
+                            .size(11.5)
+                            .color(p.fg32()),
+                    );
+
+                    if viewers_cnt > 0 || viewer_mode {
+                        let pill_txt = if viewer_mode {
+                            format!(
+                                "Read-only{}",
+                                if viewers_cnt > 1 {
+                                    format!(" · {viewers_cnt} watching")
+                                } else {
+                                    String::new()
+                                }
+                            )
+                        } else {
+                            format!("{viewers_cnt} viewing")
+                        };
+                        Frame::new()
+                            .fill(p.bg2_32())
+                            .stroke(Stroke::new(1.0_f32, p.line32()))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(pill_txt)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(if viewer_mode { p.warn32() } else { p.mute32() }),
+                                );
+                            });
                     }
 
-                    if ui
-                        .button("+ Shell")
-                        .on_hover_text("New local shell tab (Ctrl+Shift+T)")
-                        .clicked()
+                    if viewer_mode
+                        && let Some(pane) = self.active_pane()
+                        && let Some(ref handle) = pane.handle
                     {
-                        self.spawn_local_tab();
-                    }
-                    if ui
-                        .button("+ SSH")
-                        .on_hover_text("Connect to remote machine over SSH")
-                        .clicked()
-                    {
-                        self.ssh_modal.open = true;
+                        let rbtn = egui::Button::new(
+                            RichText::new("Reclaim control").size(11.5).color(p.fg32()),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0_f32, p.warn32()));
+                        if ui.add(rbtn).clicked() {
+                            let h = handle.clone();
+                            self.rt.spawn(async move {
+                                let _ = h.takeover_writer().await;
+                            });
+                        }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .button("Settings")
-                            .on_hover_text(
-                                "Gateway, Devices QR, Tailscale, Diagnostics & Themes (Ctrl+,)",
-                            )
-                            .clicked()
-                        {
-                            self.settings.open_section(
-                                SettingsSection::Gateway,
-                                &self.rt,
-                                self.rest.as_ref(),
-                                &self.settings_tx,
-                                ctx,
-                            );
-                        }
-                        if ui
-                            .button("Ctrl+K")
-                            .on_hover_text("Open Command Palette")
-                            .clicked()
-                        {
-                            self.palette.toggle();
-                        }
-                        if ui
-                            .selectable_label(self.show_git_dock, "Git & Files")
-                            .on_hover_text("Toggle Git & Files dock (Ctrl+Shift+G)")
-                            .clicked()
-                        {
-                            self.execute_action(AppAction::ToggleGitPanel, ctx);
-                        }
-                        if ui
-                            .selectable_label(self.composer.visible, "Composer")
-                            .on_hover_text("Toggle Command Composer (Ctrl+Space)")
-                            .clicked()
-                        {
-                            self.execute_action(AppAction::ToggleComposer, ctx);
-                        }
-                        let zoomed = self.tabs.get(self.active_tab).is_some_and(|t| t.zoomed);
-                        if ui
-                            .selectable_label(zoomed, "Zoom")
-                            .on_hover_text("Toggle zoom focused pane (Ctrl+Shift+Z)")
-                            .clicked()
-                        {
-                            self.execute_action(AppAction::ToggleZoomPane, ctx);
-                        }
-                        if ui
-                            .button("Split -")
-                            .on_hover_text("Split Top/Bottom (Ctrl+Shift+E)")
-                            .clicked()
-                        {
-                            self.split_active_pane(SplitAxis::Vertical);
-                        }
-                        if ui
-                            .button("Split |")
-                            .on_hover_text("Split Side-by-Side (Ctrl+Shift+D)")
-                            .clicked()
-                        {
-                            self.split_active_pane(SplitAxis::Horizontal);
-                        }
+                        ui.label(
+                            RichText::new(format!("{kib} KiB"))
+                                .monospace()
+                                .size(11.5)
+                                .color(p.mute32()),
+                        );
                     });
                 });
             });
 
-        // Bottom Status Bar
-        egui::TopBottomPanel::bottom("oxidite-statusbar")
-            .exact_height(25.0)
-            .frame(
-                Frame::new()
-                    .fill(top_bg)
-                    .inner_margin(Margin::symmetric(10, 3))
-                    .stroke(Stroke::new(1.0_f32, border_col)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(pane) = self.active_pane() {
-                        let link_label = match pane.link {
-                            LinkState::Connecting => "Connecting…".to_string(),
-                            LinkState::Connected => "Connected".to_string(),
-                            LinkState::Retrying { attempt } => format!("Reconnecting (#{attempt})"),
-                            LinkState::AuthRequired => "Auth required".to_string(),
-                            LinkState::Closed => "Closed".to_string(),
-                        };
-                        ui.label(RichText::new(link_label).size(11.5).color(fg_muted));
-                        ui.separator();
-                        ui.label(
-                            RichText::new(pane.session_state.name())
-                                .size(11.5)
-                                .color(fg_muted),
-                        );
-                        if let Some(cwd) = pane.canvas.terminal.cwd.as_ref() {
-                            ui.separator();
-                            ui.label(
-                                RichText::new(cwd.display().to_string())
-                                    .size(11.5)
-                                    .color(fg_muted),
-                            );
-                        }
-                        if let Some((ref msg, _)) = self.toast {
-                            ui.separator();
-                            ui.label(RichText::new(msg).size(11.5).color(accent));
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let sz = pane.canvas.current_size();
-                            let kib = pane.bytes_rx / 1024;
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}×{}  •  {:.0}pt  •  {kib} KiB",
-                                    sz.cols, sz.rows, self.prefs.font_size
-                                ))
-                                .size(11.5)
-                                .color(fg_muted),
-                            );
-                        });
-                    } else if let Some(ref err) = self.gateway_error {
-                        ui.label(RichText::new(err).size(11.5).color(err_col));
-                    } else {
-                        ui.label(
-                            RichText::new("Connecting to Oxidite gateway…")
-                                .size(11.5)
-                                .color(fg_muted),
-                        );
-                    }
-                });
-            });
-
-        // Left Workspaces & Activity Sidebar
-        if self.show_sidebar {
-            egui::SidePanel::left("oxidite-sidebar")
+        // 2. Left Sidebar (#side): .side-rail (icons) + Workspaces/Worktree + #act Activity
+        if self.show_sidebar && !self.focus_mode {
+            egui::SidePanel::left("oxidite-side")
                 .resizable(true)
-                .default_width(230.0)
-                .min_width(170.0)
-                .max_width(360.0)
+                .default_width(240.0)
+                .min_width(180.0)
+                .max_width(380.0)
                 .frame(
                     Frame::new()
-                        .fill(side_bg)
-                        .inner_margin(Margin::same(10))
-                        .stroke(Stroke::new(1.0_f32, border_col)),
+                        .fill(p.bg32())
+                        .inner_margin(Margin::ZERO)
+                        .stroke(Stroke::new(1.0_f32, p.line32())),
                 )
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Workspaces").strong().size(13.5).color(fg));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Sync").clicked() {
-                                self.poll_sessions_now();
-                            }
-                        });
-                    });
-                    ui.separator();
+                    // .side-rail (40px height)
+                    let (rail_r, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(rail_r.left(), rail_r.bottom()),
+                            Pos2::new(rail_r.right(), rail_r.bottom()),
+                        ],
+                        Stroke::new(1.0_f32, p.line32()),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(rail_r.shrink2(Vec2::new(8.0, 0.0))),
+                        |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if icons::icon_button(
+                                    ui,
+                                    IconName::Sessions,
+                                    Vec2::splat(28.0),
+                                    15.0,
+                                    self.left_rail == LeftRailTab::Workspaces,
+                                    p,
+                                    "Workspaces",
+                                )
+                                .clicked()
+                                {
+                                    self.left_rail = LeftRailTab::Workspaces;
+                                }
+                                if icons::icon_button(
+                                    ui,
+                                    IconName::Folder,
+                                    Vec2::splat(28.0),
+                                    15.0,
+                                    self.left_rail == LeftRailTab::Worktree,
+                                    p,
+                                    "Files / Worktree",
+                                )
+                                .clicked()
+                                {
+                                    self.left_rail = LeftRailTab::Worktree;
+                                }
+                                if icons::icon_button(
+                                    ui,
+                                    IconName::Devices,
+                                    Vec2::splat(28.0),
+                                    15.0,
+                                    self.settings.open
+                                        && self.settings.section == SettingsSection::Devices,
+                                    p,
+                                    "Machines & paired devices",
+                                )
+                                .clicked()
+                                {
+                                    self.settings.open_section(
+                                        SettingsSection::Devices,
+                                        &self.rt,
+                                        self.rest.as_ref(),
+                                        &self.settings_tx,
+                                        ctx,
+                                    );
+                                }
+                                if icons::icon_button(
+                                    ui,
+                                    IconName::Console,
+                                    Vec2::splat(28.0),
+                                    15.0,
+                                    self.settings.open
+                                        && self.settings.section == SettingsSection::Gateway,
+                                    p,
+                                    "Gateway & Overview",
+                                )
+                                .clicked()
+                                {
+                                    self.settings.open_section(
+                                        SettingsSection::Gateway,
+                                        &self.rt,
+                                        self.rest.as_ref(),
+                                        &self.settings_tx,
+                                        ctx,
+                                    );
+                                }
 
-                    let active_open_ids: HashSet<String> = self
-                        .panes
-                        .values()
-                        .filter_map(|p| p.session_id.map(|id| id.to_string()))
-                        .collect();
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if icons::icon_button(
+                                        ui,
+                                        IconName::Plus,
+                                        Vec2::splat(28.0),
+                                        15.0,
+                                        self.new_modal.open,
+                                        p,
+                                        "New session (Alt+Shift+N)",
+                                    )
+                                    .clicked()
+                                    {
+                                        let cwd = self
+                                            .active_pane()
+                                            .and_then(|pane| pane.canvas.terminal.cwd.as_ref())
+                                            .map(|c| c.display().to_string());
+                                        self.new_modal.open_local(cwd.as_deref());
+                                    }
+                                    if icons::icon_button(
+                                        ui,
+                                        IconName::SettingsGear,
+                                        Vec2::splat(28.0),
+                                        15.0,
+                                        self.settings.open
+                                            && self.settings.section == SettingsSection::Appearance,
+                                        p,
+                                        "Settings (Ctrl+,)",
+                                    )
+                                    .clicked()
+                                    {
+                                        self.settings.open_section(
+                                            SettingsSection::Appearance,
+                                            &self.rt,
+                                            self.rest.as_ref(),
+                                            &self.settings_tx,
+                                            ctx,
+                                        );
+                                    }
+                                });
+                            });
+                        },
+                    );
 
-                    let mut attach_target = None;
-                    let mut kill_remote_id = None;
-                    ScrollArea::vertical()
-                        .id_salt("oxidite-workspaces-list")
-                        .max_height((ui.available_height() - 160.0).max(120.0))
-                        .show(ui, |ui| {
-                            if self.remote_sessions.is_empty() {
-                                ui.label(
-                                    RichText::new("No gateway sessions yet.")
-                                        .size(12.0)
-                                        .color(fg_muted),
-                                );
-                            }
-                            for sess in &self.remote_sessions {
-                                let label = sess
-                                    .label
-                                    .clone()
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or_else(|| sess.id.chars().take(8).collect());
-                                let is_open_here = active_open_ids.contains(&sess.id);
-                                let is_current = self
-                                    .active_pane()
-                                    .and_then(|p| p.session_id)
-                                    .is_some_and(|id| id.to_string() == sess.id);
+                    // Top body above #act (max ~170px reserved for #act)
+                    let act_reserve = 175.0_f32;
+                    let body_h = (ui.available_height() - act_reserve).max(120.0);
+                    let active_sid = self
+                        .active_pane()
+                        .and_then(|pane| pane.session_id.map(|id| id.to_string()));
 
-                                Frame::new()
-                                    .fill(if is_current {
-                                        to_color32(tokens.selection_background)
-                                    } else {
-                                        to_color32(tokens.background_primary)
-                                    })
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        if is_current { accent } else { border_col },
-                                    ))
-                                    .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(Margin::symmetric(8, 6))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .selectable_label(
-                                                    is_current,
-                                                    RichText::new(&label).size(12.5).color(fg),
-                                                )
-                                                .clicked()
-                                            {
-                                                attach_target = Some(sess.clone());
-                                            }
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    if ui
-                                                        .small_button("×")
-                                                        .on_hover_text("Kill session")
-                                                        .clicked()
-                                                    {
-                                                        kill_remote_id = Some(sess.id.clone());
-                                                    }
-                                                },
-                                            );
-                                        });
-                                        let state_txt =
-                                            sess.state.as_str().unwrap_or(if is_open_here {
-                                                "Attached"
-                                            } else {
-                                                "Running"
-                                            });
-                                        let sub = sess.cwd.as_deref().unwrap_or(state_txt);
-                                        ui.label(RichText::new(sub).size(11.0).color(fg_muted));
-                                    });
-                                ui.add_space(4.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), body_h),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            match self.left_rail {
+                                LeftRailTab::Workspaces => {
+                                    self.show_workspaces_sidebar(ui, p, active_sid.as_deref());
+                                }
+                                LeftRailTab::Worktree => {
+                                    let g_tx = self.git_tx.clone();
+                                    if let Some(GitDockAction::EnsureDiffVisible) =
+                                        self.git_dock.show_worktree_sidebar(
+                                            ui,
+                                            p,
+                                            active_sid.as_deref(),
+                                            &self.rt,
+                                            self.rest.as_ref(),
+                                            &g_tx,
+                                            ctx,
+                                        )
+                                    {
+                                        self.show_diff_pane = true;
+                                    }
+                                }
                             }
-                        });
+                        },
+                    );
 
-                    if let Some(target) = attach_target {
-                        self.attach_or_focus_session(&target);
-                    }
-                    if let Some(ksid) = kill_remote_id
-                        && let Some(ref r) = self.rest
-                    {
-                        let r_c = r.clone();
-                        let tx_c = self.tx.clone();
-                        let ctx_c = ctx.clone();
-                        self.rt.spawn(async move {
-                            let _ = r_c.delete_session(&ksid).await;
-                            let res = r_c.list_sessions().await.map_err(|e| e.to_string());
-                            let _ = tx_c.send(AppMsg::RemoteSessions(res));
-                            ctx_c.request_repaint();
-                        });
-                    }
-
-                    ui.separator();
-                    ui.label(RichText::new("Activity").strong().size(12.5).color(fg));
-                    ScrollArea::vertical()
-                        .id_salt("oxidite-activity-log")
-                        .show(ui, |ui| {
-                            if self.activity_log.is_empty() {
-                                ui.label(
-                                    RichText::new("Session updates appear here.")
-                                        .size(11.5)
-                                        .color(fg_muted),
-                                );
-                            }
-                            for line in self.activity_log.iter().rev() {
-                                ui.label(RichText::new(line).size(11.0).color(fg_muted));
-                            }
-                        });
+                    // Bottom #act section
+                    self.show_activity_sidebar(ui, p);
                 });
         }
 
-        // Right Git & Files Dock
-        if self.show_git_dock {
-            let active_sid = self
-                .active_pane()
-                .and_then(|p| p.session_id.map(|id| id.to_string()));
+        // 3. Right Changes & History Dock (#chg)
+        let active_sid = self
+            .active_pane()
+            .and_then(|pane| pane.session_id.map(|id| id.to_string()));
+        if self.show_git_dock && !self.focus_mode {
             if self.git_dock.loaded_session != active_sid
                 && let (Some(sid), Some(r)) = (active_sid.clone(), self.rest.as_ref())
             {
@@ -1367,23 +1791,24 @@ impl eframe::App for OxiditeApp {
                     ctx.clone(),
                 );
             }
-
             let g_tx = self.git_tx.clone();
-            egui::SidePanel::right("oxidite-git-dock")
+            let mut dock_action = None;
+            egui::SidePanel::right("oxidite-chg")
                 .resizable(true)
-                .default_width(360.0)
-                .min_width(240.0)
-                .max_width(640.0)
+                .default_width(275.0)
+                .min_width(220.0)
+                .max_width(460.0)
                 .frame(
                     Frame::new()
-                        .fill(side_bg)
-                        .inner_margin(Margin::same(10))
-                        .stroke(Stroke::new(1.0_f32, border_col)),
+                        .fill(p.bg32())
+                        .inner_margin(Margin::ZERO)
+                        .stroke(Stroke::new(1.0_f32, p.line32())),
                 )
                 .show(ctx, |ui| {
-                    self.git_dock.show(
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    dock_action = self.git_dock.show(
                         ui,
-                        &tokens,
+                        p,
                         active_sid.as_deref(),
                         &self.rt,
                         self.rest.as_ref(),
@@ -1391,299 +1816,201 @@ impl eframe::App for OxiditeApp {
                         ctx,
                     );
                 });
+            if let Some(GitDockAction::EnsureDiffVisible) = dock_action {
+                self.show_diff_pane = true;
+            }
         }
 
-        // Bottom Command Composer
-        let active_sid_str = self
-            .active_pane()
-            .and_then(|p| p.session_id.map(|id| id.to_string()));
-        if self.composer.visible {
-            let c_tx = self.composer_tx.clone();
-            let mut composed_bytes = None;
-            egui::TopBottomPanel::bottom("oxidite-composer-bar")
-                .frame(Frame::new().fill(top_bg).inner_margin(Margin::same(0)))
+        // 4. Center-Right Diff & File Viewer (#diffpane / #filepane)
+        if (self.show_diff_pane || self.git_dock.file_viewer.open) && !self.focus_mode {
+            let screen_w = ctx.screen_rect().width().max(800.0);
+            let def_w = (screen_w * 0.34).clamp(300.0, 620.0);
+            let mut center_action = None;
+            egui::SidePanel::right("oxidite-diffpane")
+                .resizable(true)
+                .default_width(def_w)
+                .min_width(240.0)
+                .max_width(900.0)
+                .frame(
+                    Frame::new()
+                        .fill(p.bg32())
+                        .inner_margin(Margin::ZERO)
+                        .stroke(Stroke::new(1.0_f32, p.line32())),
+                )
                 .show(ctx, |ui| {
-                    composed_bytes = self.composer.show(
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    center_action = diff_pane::show_center_pane(
                         ui,
-                        &tokens,
-                        active_sid_str.as_deref(),
+                        p,
+                        self.git_dock.selected_diff_path.as_deref(),
+                        &self.git_dock.diff_rows,
+                        &mut self.git_dock.file_viewer,
+                    );
+                });
+            if let Some(act) = center_action {
+                match act {
+                    DiffPaneAction::CloseDiff | DiffPaneAction::CloseFile => {
+                        self.show_diff_pane = false;
+                    }
+                    DiffPaneAction::InsertFilePath(path_str) => {
+                        let quoted = quote_shell_path(&path_str);
+                        if self.composer.visible {
+                            if !self.composer.buffer.is_empty()
+                                && !self.composer.buffer.ends_with(' ')
+                            {
+                                self.composer.buffer.push(' ');
+                            }
+                            self.composer.buffer.push_str(&quoted);
+                        } else {
+                            self.send_to_active(format!("{quoted} ").into_bytes());
+                        }
+                        self.set_toast("Inserted path into terminal");
+                    }
+                }
+            }
+        }
+
+        // 5. Center Terminal Pane (#term-pane)
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.bg32()).inner_margin(Margin::ZERO))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                // Top .tabbar (40px, bg2, bottom 1px line)
+                let (tb_r, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
+                ui.painter().rect_filled(tb_r, 0, p.bg2_32());
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(tb_r.left(), tb_r.bottom()),
+                        Pos2::new(tb_r.right(), tb_r.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, p.line32()),
+                );
+
+                // #sb flush-left button inside .tabbar (40x40 with right 1px border)
+                let sb_rect = Rect::from_min_size(tb_r.min, Vec2::new(40.0, 40.0));
+                let sb_resp = ui.interact(sb_rect, ui.id().with("sb_toggle"), Sense::click());
+                if sb_resp.hovered() {
+                    ui.painter().rect_filled(sb_rect, 0, p.bg3_32());
+                }
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(sb_rect.right(), sb_rect.top()),
+                        Pos2::new(sb_rect.right(), sb_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, p.line32()),
+                );
+                icons::draw_icon(
+                    ui.painter(),
+                    Rect::from_center_size(sb_rect.center(), Vec2::splat(16.0)),
+                    IconName::SidebarLeft,
+                    if self.show_sidebar && !self.focus_mode {
+                        p.fg32()
+                    } else {
+                        p.mute32()
+                    },
+                );
+                if sb_resp
+                    .on_hover_text("Toggle sidebar (Ctrl+Shift+B)")
+                    .clicked()
+                {
+                    if self.focus_mode {
+                        self.focus_mode = false;
+                        self.show_sidebar = true;
+                    } else {
+                        self.show_sidebar = !self.show_sidebar;
+                    }
+                }
+
+                // Remainder of .tabbar: joined tabs + right .rib icons
+                let rest_rect =
+                    Rect::from_min_max(Pos2::new(sb_rect.right() + 1.0, tb_r.top()), tb_r.max);
+                self.show_tabbar_contents(ui, rest_rect, p);
+
+                // Optional inline Scrollback Find bar (Ctrl+Shift+F / Find button)
+                if self.find_bar.open {
+                    self.show_find_bar(ui, p);
+                }
+
+                // Reserve bottom Composer bar if open and not in alt_screen
+                let is_alt = self
+                    .active_pane()
+                    .is_some_and(|pane| pane.canvas.alt_screen());
+                let show_comp = self.composer.visible && !is_alt;
+                let comp_est_h = if show_comp {
+                    if !self.composer.completions.is_empty() {
+                        220.0
+                    } else {
+                        88.0
+                    }
+                } else {
+                    0.0
+                };
+                let term_h = (ui.available_height() - comp_est_h).max(100.0);
+                let term_avail = Vec2::new(ui.available_width(), term_h);
+
+                // Measure exact terminal dimensions before spawning the very first shell session!
+                self.measured_term_size = TerminalCanvas::measure_grid_for_size(
+                    ui,
+                    term_avail,
+                    self.prefs.font_size,
+                    self.prefs.line_height,
+                );
+                if self.pending_initial_spawn {
+                    self.pending_initial_spawn = false;
+                    self.spawn_local_tab();
+                }
+
+                ui.allocate_ui_with_layout(term_avail, Layout::top_down(Align::LEFT), |ui| {
+                    self.show_terminal_area(ui, ctx, p);
+                });
+
+                if show_comp {
+                    let c_ctx = ComposerContext {
+                        folder: self
+                            .active_pane()
+                            .and_then(|pane| pane.canvas.terminal.cwd.as_ref())
+                            .and_then(|cwd| {
+                                cwd.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(str::to_string)
+                                    .or_else(|| Some(cwd.display().to_string()))
+                            }),
+                        branch: (!self.git_dock.changes.branch.is_empty())
+                            .then(|| self.git_dock.changes.branch.clone()),
+                        files: self.git_dock.changes.files.len(),
+                        add: self.git_dock.total_add_del().0,
+                        del: self.git_dock.total_add_del().1,
+                    };
+                    let healthy = self
+                        .active_pane()
+                        .is_some_and(|pane| pane.link == LinkState::Connected);
+                    let c_tx = self.composer_tx.clone();
+                    let comp_out = self.composer.show(
+                        ui,
+                        p,
+                        &c_ctx,
+                        active_sid.as_deref(),
+                        healthy,
                         &self.rt,
                         self.rest.as_ref(),
                         &c_tx,
                         ctx,
                     );
-                });
-            if let Some(bytes) = composed_bytes {
-                self.send_to_active(bytes);
-            }
-        }
-
-        // Main Split-Pane Terminal Canvas
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(to_color32(self.theme.background)))
-            .show(ctx, |ui| {
-                if let Some(err) = self.gateway_error.clone() {
-                    let mut retry = false;
-                    ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.heading("Unable to reach Oxidite gateway");
-                            ui.label(RichText::new(&err).color(err_col));
-                            if ui.button("Retry").clicked() {
-                                retry = true;
-                            }
-                        });
-                    });
-                    if retry {
-                        self.gateway_error = None;
-                        let tx = self.tx.clone();
-                        let ctx_c = ctx.clone();
-                        self.rt.spawn(async move {
-                            let res = gateway::ensure_local_gateway().await;
-                            let _ = tx.send(AppMsg::GatewayReady(res));
-                            ctx_c.request_repaint();
-                        });
+                    if let Some(bytes) = comp_out.send {
+                        self.send_to_active(bytes);
                     }
-                    return;
-                }
-
-                let tab_idx = self.active_tab;
-                let Some(tab) = self.tabs.get(tab_idx) else {
-                    ui.centered_and_justified(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.image((self.logo_tex.id(), Vec2::new(36.0, 36.0)));
-                            ui.heading("Oxidite");
-                        });
-                    });
-                    return;
-                };
-
-                let focused_pane_id = tab.focused_pane;
-                let zoomed = tab.zoomed;
-                let full_rect = ui.available_rect_before_wrap();
-                let mut pane_rects: Vec<(PaneId, egui::Rect)> = Vec::new();
-                let mut dividers: Vec<DividerRect> = Vec::new();
-
-                if zoomed {
-                    pane_rects.push((focused_pane_id, full_rect));
-                } else {
-                    tab.tree
-                        .layout(full_rect, 1, 4.0, &mut pane_rects, &mut dividers);
-                }
-
-                let mut divider_update: Option<(u64, f32)> = None;
-                for div in dividers {
-                    let resp = ui.interact(
-                        div.rect.expand2(Vec2::splat(2.0)),
-                        ui.id().with(("split-div", div.path_id)),
-                        Sense::drag(),
-                    );
-                    if resp.hovered() || resp.dragged() {
-                        ctx.set_cursor_icon(match div.axis {
-                            SplitAxis::Horizontal => CursorIcon::ResizeHorizontal,
-                            SplitAxis::Vertical => CursorIcon::ResizeVertical,
-                        });
-                    }
-                    if resp.dragged()
-                        && let Some(pos) = resp.interact_pointer_pos()
-                    {
-                        let coord = match div.axis {
-                            SplitAxis::Horizontal => pos.x,
-                            SplitAxis::Vertical => pos.y,
-                        };
-                        let new_ratio = (coord - div.span_start) / div.span_len;
-                        divider_update = Some((div.path_id, new_ratio));
-                    }
-                    ui.painter().rect_filled(
-                        div.rect,
-                        CornerRadius::ZERO,
-                        if resp.hovered() || resp.dragged() {
-                            accent
-                        } else {
-                            border_col
-                        },
-                    );
-                }
-                if let Some((path_id, ratio)) = divider_update
-                    && let Some(tab_mut) = self.tabs.get_mut(tab_idx)
-                {
-                    tab_mut.tree.set_ratio_at_path(1, path_id, ratio);
-                }
-
-                let multiple_panes = pane_rects.len() > 1;
-                let focused_window = ctx.input(|i| i.focused);
-                let mut new_focused = None;
-                let mut pending_resizes: Vec<(SessionClientHandle, TermSize)> = Vec::new();
-                let mut pending_hostkey: Option<(PaneId, bool)> = None;
-                let mut pending_auth: Option<(PaneId, Vec<String>)> = None;
-                let mut pending_copy = None;
-                let mut zoom_steps = 0_i8;
-                let mut open_url = None;
-
-                for (pane_id, rect) in pane_rects {
-                    let is_active_pane = pane_id == focused_pane_id;
-                    let Some(pane) = self.panes.get_mut(&pane_id) else {
-                        continue;
-                    };
-
-                    if multiple_panes {
-                        ui.painter().rect_stroke(
-                            rect,
-                            CornerRadius::ZERO,
-                            Stroke::new(1.0_f32, if is_active_pane { accent } else { border_col }),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-
-                    let mut pane_ui = ui.new_child(
-                        egui::UiBuilder::new().max_rect(rect.shrink(if multiple_panes {
-                            1.0
-                        } else {
-                            0.0
-                        })),
-                    );
-
-                    if let Some(ref err) = pane.error_banner {
-                        Frame::new()
-                            .fill(to_color32(tokens.background_secondary))
-                            .inner_margin(Margin::symmetric(10, 5))
-                            .show(&mut pane_ui, |ui| {
-                                ui.label(RichText::new(err).color(err_col));
-                            });
-                    }
-
-                    if let Some(ref mut prompt) = pane.prompt {
-                        Frame::new()
-                            .fill(to_color32(tokens.background_elevated))
-                            .stroke(Stroke::new(1.0_f32, accent))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(&mut pane_ui, |ui| match &prompt.kind {
-                                PromptKind::HostKey { host, fingerprint } => {
-                                    ui.label(
-                                        RichText::new(format!("Trust SSH host '{host}'?")).strong(),
-                                    );
-                                    ui.label(
-                                        RichText::new(fingerprint).monospace().color(fg_muted),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        if ui.button("Trust").clicked() {
-                                            pending_hostkey = Some((pane_id, true));
-                                        }
-                                        if ui.button("Reject").clicked() {
-                                            pending_hostkey = Some((pane_id, false));
-                                        }
-                                    });
-                                }
-                                PromptKind::Auth { prompts } => {
-                                    ui.label(RichText::new("Authentication Prompt").strong());
-                                    for (idx, q) in prompts.iter().enumerate() {
-                                        ui.horizontal(|ui| {
-                                            ui.label(q);
-                                            if let Some(ans) = prompt.answers.get_mut(idx) {
-                                                ui.add(
-                                                    egui::TextEdit::singleline(ans).password(true),
-                                                );
-                                            }
-                                        });
-                                    }
-                                    if ui.button("Submit").clicked() {
-                                        pending_auth = Some((pane_id, prompt.answers.clone()));
-                                    }
-                                }
-                            });
-                    }
-
-                    let out = pane.canvas.show(
-                        &mut pane_ui,
-                        &self.theme,
-                        TerminalRenderOpts {
-                            font_size: self.prefs.font_size,
-                            line_height: self.prefs.line_height,
-                            focused: focused_window,
-                            is_active_pane,
-                            dim_inactive_panes: self.prefs.dim_inactive_panes && multiple_panes,
-                            auto_copy_selection: self.prefs.auto_copy_selection,
-                            ctrl_scroll_zoom: self.prefs.ctrl_scroll_zoom,
-                        },
-                    );
-                    if out.clicked && !is_active_pane {
-                        new_focused = Some(pane_id);
-                    }
-                    if let Some(new_sz) = out.resized_to
-                        && let Some(ref h) = pane.handle
-                    {
-                        pending_resizes.push((h.clone(), new_sz));
-                    }
-                    if let Some(copied) = out.auto_copied_text {
-                        pending_copy = Some(copied);
-                    }
-                    if out.zoom_delta != 0 {
-                        zoom_steps = out.zoom_delta;
-                    }
-                    if out.opened_url.is_some() {
-                        open_url = out.opened_url;
-                    }
-                }
-
-                if let Some(pid) = new_focused
-                    && let Some(tab_mut) = self.tabs.get_mut(tab_idx)
-                {
-                    tab_mut.focused_pane = pid;
-                }
-                for (handle, sz) in pending_resizes {
-                    self.rt.spawn(async move {
-                        let _ = handle.resize(sz).await;
-                    });
-                }
-                if let Some(text) = pending_copy {
-                    ctx.copy_text(text);
-                    self.set_toast("Copied selection");
-                }
-                if zoom_steps != 0 {
-                    let delta = if zoom_steps > 0 { 1.0 } else { -1.0 };
-                    self.prefs.font_size = (self.prefs.font_size + delta).clamp(10.0, 28.0);
-                    self.prefs.save_to_disk();
-                }
-                if let Some(url) = open_url {
-                    let _ = host_control::open_url_in_default_browser(&url);
-                }
-                if let Some((pid, accept)) = pending_hostkey
-                    && let Some(pane) = self.panes.get_mut(&pid)
-                {
-                    pane.prompt = None;
-                    if let Some(ref h) = pane.handle {
-                        let handle = h.clone();
-                        self.rt.spawn(async move {
-                            let _ = handle.host_key_decision(accept).await;
-                        });
-                    }
-                }
-                if let Some((pid, answers)) = pending_auth
-                    && let Some(pane) = self.panes.get_mut(&pid)
-                {
-                    pane.prompt = None;
-                    if let Some(ref h) = pane.handle {
-                        let handle = h.clone();
-                        self.rt.spawn(async move {
-                            let _ = handle.auth_response(answers).await;
-                        });
+                    if comp_out.open_changes {
+                        self.show_git_dock = true;
+                        self.git_dock.active_tab = crate::git_dock::DockTab::Changes;
                     }
                 }
             });
 
         // Modals
-        if let Some(backend) = self.ssh_modal.show(ctx, &tokens) {
-            let label = match &backend {
-                BackendSpec::Ssh { user, host, .. } => format!("{user}@{host}"),
-                BackendSpec::LocalPty { .. } => "shell".into(),
-            };
-            let size = self.active_pane().map_or(
-                TermSize {
-                    rows: 28,
-                    cols: 100,
-                },
-                |p| p.canvas.current_size(),
-            );
-            self.spawn_new_tab_target(SessionTarget::Create { backend, size }, &label);
+        if let Some(req) = self.new_modal.show(ctx, p) {
+            self.start_requested_session(req);
         }
 
         let palette_entries = if self.palette.open {
@@ -1691,10 +2018,12 @@ impl eframe::App for OxiditeApp {
         } else {
             Vec::new()
         };
-        if let Some(cmd) = self.palette.show(ctx, &tokens, &palette_entries) {
+        if let Some(cmd) = self.palette.show(ctx, p, &palette_entries) {
             match cmd {
                 PaletteCommand::NewLocalTab => self.spawn_local_tab(),
-                PaletteCommand::OpenSshModal => self.ssh_modal.open = true,
+                PaletteCommand::OpenNewSessionModal => {
+                    self.execute_action(AppAction::OpenNewSessionModal, ctx);
+                }
                 PaletteCommand::SplitHorizontal => self.split_active_pane(SplitAxis::Horizontal),
                 PaletteCommand::SplitVertical => self.split_active_pane(SplitAxis::Vertical),
                 PaletteCommand::ToggleZoom => {
@@ -1703,18 +2032,31 @@ impl eframe::App for OxiditeApp {
                 PaletteCommand::ToggleSidebar => {
                     self.execute_action(AppAction::ToggleSidebar, ctx);
                 }
+                PaletteCommand::ToggleDiffPane => {
+                    self.execute_action(AppAction::ToggleDiffPane, ctx);
+                }
                 PaletteCommand::ToggleGitDock => {
                     self.execute_action(AppAction::ToggleGitPanel, ctx);
                 }
                 PaletteCommand::ToggleComposer => {
                     self.execute_action(AppAction::ToggleComposer, ctx);
                 }
+                PaletteCommand::SearchScrollback => {
+                    self.execute_action(AppAction::SearchScrollback, ctx);
+                }
+                PaletteCommand::ShareSession => {
+                    self.share_modal.open = true;
+                    self.share_modal.error = None;
+                }
+                PaletteCommand::OpenHelp => {
+                    self.help_open = true;
+                }
                 PaletteCommand::OpenSettings(sec) => {
                     let section = match sec {
                         Some("devices") => SettingsSection::Devices,
                         Some("phone") => SettingsSection::PhoneAccess,
                         Some("diagnostics") => SettingsSection::Diagnostics,
-                        _ => SettingsSection::Gateway,
+                        _ => SettingsSection::Appearance,
                     };
                     self.settings.open_section(
                         section,
@@ -1733,6 +2075,9 @@ impl eframe::App for OxiditeApp {
             }
         }
 
+        self.show_share_modal(ctx, p);
+        self.show_help_modal(ctx, p);
+
         let s_tx = self.settings_tx.clone();
         let base_str = self
             .bootstrap
@@ -1746,6 +2091,7 @@ impl eframe::App for OxiditeApp {
             .unwrap_or("");
         if let Some(new_theme) = self.settings.show(
             ctx,
+            p,
             &tokens,
             &self.logo_tex,
             &mut self.prefs,
@@ -1771,4 +2117,1336 @@ impl eframe::App for OxiditeApp {
             });
         }
     }
+}
+
+impl OxiditeApp {
+    fn show_workspaces_sidebar(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &UiPalette,
+        active_sid: Option<&str>,
+    ) {
+        // .side-head: "Workspaces" + sync icon
+        let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+        ui.painter().line_segment(
+            [
+                Pos2::new(hr.left(), hr.bottom()),
+                Pos2::new(hr.right(), hr.bottom()),
+            ],
+            Stroke::new(1.0_f32, p.line32()),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(hr.shrink2(Vec2::new(12.0, 0.0))),
+            |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        RichText::new("Workspaces")
+                            .strong()
+                            .size(15.0)
+                            .color(p.fg32()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icons::icon_button(
+                            ui,
+                            IconName::Refresh,
+                            Vec2::splat(24.0),
+                            13.0,
+                            false,
+                            p,
+                            "Sync sessions",
+                        )
+                        .clicked()
+                        {
+                            self.poll_sessions_now();
+                        }
+                    });
+                });
+            },
+        );
+
+        let open_ids: HashSet<String> = self
+            .panes
+            .values()
+            .filter_map(|pane| pane.session_id.map(|id| id.to_string()))
+            .collect();
+
+        let mut grouped: BTreeMap<String, Vec<SessionRecord>> = BTreeMap::new();
+        for s in &self.remote_sessions {
+            let group = s
+                .workspace
+                .clone()
+                .filter(|w| !w.trim().is_empty())
+                .unwrap_or_else(|| "Sessions".to_string());
+            grouped.entry(group).or_default().push(s.clone());
+        }
+
+        let mut attach_target: Option<SessionRecord> = None;
+        let mut suspend_sid: Option<Uuid> = None;
+        let mut kill_sid: Option<String> = None;
+
+        ScrollArea::vertical()
+            .id_salt("oxidite-ws-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if grouped.is_empty() {
+                    Frame::new().inner_margin(Margin::symmetric(12, 12)).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "No sessions yet. Start one and it keeps running in the background.",
+                            )
+                            .size(12.5)
+                            .color(p.mute32()),
+                        );
+                    });
+                    return;
+                }
+
+                for (group_name, items) in grouped {
+                    Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(&group_name)
+                                .strong()
+                                .size(15.0)
+                                .color(p.fg32()),
+                        );
+                    });
+
+                    for sess in items {
+                        let is_open = open_ids.contains(&sess.id);
+                        let is_cur = active_sid == Some(sess.id.as_str());
+                        let state_lbl = session_state_label(&sess.state);
+                        let dot_col = match state_lbl.as_str() {
+                            "Running" => p.addbar32(),
+                            "Degraded" | "Reconnecting" => p.warn32(),
+                            "Failed" | "Exited" => p.delbar32(),
+                            _ => p.mute32(),
+                        };
+                        let name = sess
+                            .agent_label
+                            .clone()
+                            .or_else(|| sess.label.clone())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| sess.id.chars().take(8).collect());
+                        let sub = if is_open {
+                            format!("{state_lbl}, open")
+                        } else {
+                            state_lbl
+                        };
+
+                        let (row_r, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 44.0),
+                            Sense::hover(),
+                        );
+                        let body_r = Rect::from_min_max(
+                            row_r.min,
+                            Pos2::new(row_r.right() - 32.0, row_r.bottom()),
+                        );
+                        let row_resp = ui.interact(
+                            body_r,
+                            ui.id().with(("ws_sess", &sess.id)),
+                            Sense::click(),
+                        );
+                        if is_cur {
+                            ui.painter().rect_filled(row_r, 0, p.bg3_32());
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(row_r.min, Vec2::new(2.0, row_r.height())),
+                                0,
+                                p.acc32(),
+                            );
+                        } else if row_resp.hovered() {
+                            ui.painter().rect_filled(row_r, 0, p.bg2_32());
+                        }
+
+                        // Status dot + bold label + monospace subtitle
+                        ui.painter().circle_filled(
+                            Pos2::new(row_r.left() + 14.0, row_r.center().y),
+                            4.0,
+                            dot_col,
+                        );
+                        ui.painter().with_clip_rect(body_r).text(
+                            Pos2::new(row_r.left() + 26.0, row_r.top() + 8.0),
+                            egui::Align2::LEFT_TOP,
+                            &name,
+                            egui::FontId::proportional(13.5),
+                            p.fg32(),
+                        );
+                        ui.painter().with_clip_rect(body_r).text(
+                            Pos2::new(row_r.left() + 26.0, row_r.top() + 24.5),
+                            egui::Align2::LEFT_TOP,
+                            &sub,
+                            egui::FontId::monospace(11.0),
+                            if is_open { p.fg32() } else { p.mute32() },
+                        );
+
+                        // Right Pause / Play icon action (.sess-act)
+                        let act_r = Rect::from_center_size(
+                            Pos2::new(row_r.right() - 16.0, row_r.center().y),
+                            Vec2::splat(24.0),
+                        );
+                        let act_resp = ui.interact(
+                            act_r,
+                            ui.id().with(("ws_act", &sess.id)),
+                            Sense::click(),
+                        );
+                        if act_resp.hovered() {
+                            ui.painter().rect_filled(act_r, CornerRadius::same(5), p.bg3_32());
+                        }
+                        icons::draw_icon(
+                            ui.painter(),
+                            Rect::from_center_size(act_r.center(), Vec2::splat(13.0)),
+                            if is_open { IconName::Pause } else { IconName::Play },
+                            if act_resp.hovered() { p.fg32() } else { p.mute32() },
+                        );
+                        if act_resp
+                            .on_hover_text(if is_open {
+                                "Suspend session (keep running in background)"
+                            } else {
+                                "Resume session"
+                            })
+                            .clicked()
+                        {
+                            if is_open {
+                                if let Ok(uid) = Uuid::parse_str(&sess.id) {
+                                    suspend_sid = Some(uid);
+                                }
+                            } else {
+                                attach_target = Some(sess.clone());
+                            }
+                        }
+
+                        row_resp.context_menu(|ui| {
+                            if ui.button("Open / Focus").clicked() {
+                                attach_target = Some(sess.clone());
+                                ui.close_menu();
+                            }
+                            if is_open && ui.button("Suspend to background").clicked() {
+                                if let Ok(uid) = Uuid::parse_str(&sess.id) {
+                                    suspend_sid = Some(uid);
+                                }
+                                ui.close_menu();
+                            }
+                            if ui.button(RichText::new("Kill session").color(p.delbar32())).clicked()
+                            {
+                                kill_sid = Some(sess.id.clone());
+                                ui.close_menu();
+                            }
+                        });
+
+                        if row_resp.clicked() {
+                            attach_target = Some(sess.clone());
+                        }
+                    }
+                }
+            });
+
+        if let Some(target) = attach_target {
+            self.attach_or_focus_session(&target);
+        }
+        if let Some(uid) = suspend_sid {
+            self.suspend_tab_by_session(uid);
+        }
+        if let Some(ksid) = kill_sid
+            && let Some(ref r) = self.rest
+        {
+            let r_c = r.clone();
+            let tx_c = self.tx.clone();
+            let ctx_c = self.ctx.clone();
+            self.rt.spawn(async move {
+                let _ = r_c.delete_session(&ksid).await;
+                let res = r_c.list_sessions().await.map_err(|e| e.to_string());
+                let _ = tx_c.send(AppMsg::RemoteSessions(res));
+                ctx_c.request_repaint();
+            });
+        }
+    }
+
+    fn show_activity_sidebar(&mut self, ui: &mut egui::Ui, p: &UiPalette) {
+        let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+        ui.painter().line_segment(
+            [
+                Pos2::new(hr.left(), hr.top()),
+                Pos2::new(hr.right(), hr.top()),
+            ],
+            Stroke::new(1.0_f32, p.line32()),
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(hr.left(), hr.bottom()),
+                Pos2::new(hr.right(), hr.bottom()),
+            ],
+            Stroke::new(1.0_f32, p.line32()),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(hr.shrink2(Vec2::new(12.0, 0.0))),
+            |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        RichText::new("Activity")
+                            .strong()
+                            .size(14.0)
+                            .color(p.fg32()),
+                    );
+                    if !self.activity_log.is_empty() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} events", self.activity_log.len()))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(p.mute32()),
+                            );
+                        });
+                    }
+                });
+            },
+        );
+
+        let mut focus_sid: Option<String> = None;
+        ScrollArea::vertical()
+            .id_salt("oxidite-act-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.activity_log.is_empty() {
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Session updates appear here.")
+                                    .size(11.5)
+                                    .color(p.mute32()),
+                            );
+                        });
+                    return;
+                }
+                for item in self.activity_log.iter().rev() {
+                    let dot_col = match item.state_kind.as_str() {
+                        "Running" => p.addbar32(),
+                        "Reconnecting" | "Degraded" => p.warn32(),
+                        "Failed" | "Exited" => p.delbar32(),
+                        _ => p.mute32(),
+                    };
+                    let (r, resp) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(r, 0, p.bg2_32());
+                    }
+                    ui.painter().circle_filled(
+                        Pos2::new(r.left() + 14.0, r.center().y),
+                        3.8,
+                        dot_col,
+                    );
+                    ui.painter().with_clip_rect(r).text(
+                        Pos2::new(r.left() + 26.0, r.top() + 5.0),
+                        egui::Align2::LEFT_TOP,
+                        &item.title,
+                        egui::FontId::proportional(12.5),
+                        p.fg32(),
+                    );
+                    ui.painter().with_clip_rect(r).text(
+                        Pos2::new(r.left() + 26.0, r.top() + 20.5),
+                        egui::Align2::LEFT_TOP,
+                        &item.detail,
+                        egui::FontId::monospace(10.5),
+                        p.mute32(),
+                    );
+                    if resp.clicked()
+                        && let Some(ref sid) = item.session_id
+                    {
+                        focus_sid = Some(sid.clone());
+                    }
+                }
+            });
+        if let Some(sid) = focus_sid
+            && let Some(rec) = self.remote_sessions.iter().find(|s| s.id == sid).cloned()
+        {
+            self.attach_or_focus_session(&rec);
+        }
+    }
+
+    fn show_tabbar_contents(&mut self, ui: &mut egui::Ui, rest_rect: Rect, p: &UiPalette) {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rest_rect), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+
+                let rib_w = 276.0_f32;
+                let tabs_w = (ui.available_width() - rib_w).max(60.0);
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(tabs_w, 40.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        if self.prefs.always_show_tabs || self.tabs.len() > 1 {
+                            let mut switch_to = None;
+                            let mut close_idx = None;
+                            for (idx, tab) in self.tabs.iter().enumerate() {
+                                let is_active = idx == self.active_tab;
+                                let fp = self.panes.get(&tab.focused_pane);
+                                let title = if self.prefs.use_active_title {
+                                    fp.map_or("shell", |pane| pane.title.as_str())
+                                } else {
+                                    "shell"
+                                };
+                                let link = fp.map_or(LinkState::Closed, |pane| pane.link);
+                                let top_col = match link {
+                                    LinkState::Connected => p.acc32(),
+                                    LinkState::Retrying { .. } | LinkState::Connecting => {
+                                        p.warn32()
+                                    }
+                                    LinkState::AuthRequired | LinkState::Closed => p.delbar32(),
+                                };
+                                let tab_w = ((tabs_w - 34.0) / self.tabs.len().max(1) as f32)
+                                    .clamp(112.0, 195.0);
+                                let (t_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(tab_w, 40.0), Sense::hover());
+
+                                let body_r = Rect::from_min_max(
+                                    t_rect.min,
+                                    Pos2::new(t_rect.right() - 26.0, t_rect.bottom()),
+                                );
+                                let body_resp = ui.interact(
+                                    body_r,
+                                    ui.id().with(("tab_btn", idx)),
+                                    Sense::click(),
+                                );
+                                let close_r = Rect::from_center_size(
+                                    Pos2::new(t_rect.right() - 14.0, t_rect.center().y),
+                                    Vec2::splat(20.0),
+                                );
+                                let close_resp = ui.interact(
+                                    close_r,
+                                    ui.id().with(("tab_close", idx)),
+                                    Sense::click(),
+                                );
+
+                                if is_active {
+                                    ui.painter().rect_filled(t_rect, 0, p.bg32());
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(
+                                            t_rect.min,
+                                            Vec2::new(t_rect.width(), 2.0),
+                                        ),
+                                        0,
+                                        top_col,
+                                    );
+                                } else if body_resp.hovered() || close_resp.hovered() {
+                                    ui.painter().rect_filled(t_rect, 0, p.bg3_32());
+                                }
+                                // Split pair dashed bottom indicator
+                                if tab.tree.leaf_count() > 1 {
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(
+                                            Pos2::new(t_rect.left(), t_rect.bottom() - 2.0),
+                                            Vec2::new(t_rect.width(), 2.0),
+                                        ),
+                                        0,
+                                        p.acc2_32(),
+                                    );
+                                }
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(t_rect.right(), t_rect.top()),
+                                        Pos2::new(t_rect.right(), t_rect.bottom()),
+                                    ],
+                                    Stroke::new(1.0_f32, p.line32()),
+                                );
+
+                                // Agent / Shell logo + label
+                                let badge_r = Rect::from_center_size(
+                                    Pos2::new(t_rect.left() + 18.0, t_rect.center().y),
+                                    Vec2::splat(16.0),
+                                );
+                                icons::draw_agent_badge(
+                                    ui.painter(),
+                                    badge_r,
+                                    fp.and_then(|pane| pane.active_agent.as_deref()),
+                                    fp.and_then(|pane| pane.shell_kind.as_deref()),
+                                    fp.is_some_and(|pane| pane.is_ssh),
+                                    p,
+                                );
+
+                                let txt_r = Rect::from_min_max(
+                                    Pos2::new(badge_r.right() + 6.0, t_rect.top()),
+                                    Pos2::new(close_r.left() - 2.0, t_rect.bottom()),
+                                );
+                                ui.painter().with_clip_rect(txt_r).text(
+                                    Pos2::new(txt_r.left(), t_rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    title,
+                                    egui::FontId::proportional(13.0),
+                                    if is_active { p.fg32() } else { p.mute32() },
+                                );
+
+                                // Close button
+                                if close_resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        close_r,
+                                        CornerRadius::same(4),
+                                        p.bg3_32(),
+                                    );
+                                }
+                                icons::draw_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(close_r.center(), Vec2::splat(10.0)),
+                                    IconName::Close,
+                                    if close_resp.hovered() {
+                                        p.fg32()
+                                    } else {
+                                        p.mute32()
+                                    },
+                                );
+
+                                if close_resp.clicked() {
+                                    close_idx = Some(idx);
+                                } else if body_resp.clicked() {
+                                    switch_to = Some(idx);
+                                }
+                            }
+                            if let Some(i) = switch_to {
+                                self.active_tab = i;
+                            }
+                            if let Some(i) = close_idx {
+                                self.close_tab(i);
+                            }
+                        }
+
+                        // '+' addtab button
+                        if icons::icon_button(
+                            ui,
+                            IconName::Plus,
+                            Vec2::new(32.0, 32.0),
+                            15.0,
+                            false,
+                            p,
+                            "New quick shell tab (Ctrl+Shift+T)",
+                        )
+                        .clicked()
+                        {
+                            self.spawn_local_tab();
+                        }
+                    },
+                );
+
+                // Right .rib cluster: Find Attach Share | Split Diff Changes | Cmd ? Expand
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.add_space(4.0);
+
+                    if icons::icon_button(
+                        ui,
+                        IconName::Expand,
+                        Vec2::splat(28.0),
+                        15.0,
+                        self.focus_mode,
+                        p,
+                        "Focus mode (Ctrl+Shift+Z)",
+                    )
+                    .clicked()
+                    {
+                        self.execute_action(AppAction::ToggleZoomPane, ui.ctx());
+                    }
+
+                    if rib_text_btn(ui, p, "?", self.help_open, "Keyboard shortcuts").clicked() {
+                        self.help_open = !self.help_open;
+                    }
+                    if rib_text_btn(
+                        ui,
+                        p,
+                        "Cmd",
+                        self.composer.visible,
+                        "Toggle Command Composer (Ctrl+Space)",
+                    )
+                    .clicked()
+                    {
+                        self.composer.visible = !self.composer.visible;
+                    }
+
+                    draw_rib_sep(ui, p);
+
+                    if icons::icon_button(
+                        ui,
+                        IconName::SidebarRight,
+                        Vec2::splat(28.0),
+                        15.0,
+                        self.show_git_dock && !self.focus_mode,
+                        p,
+                        "Toggle changes pane (Ctrl+Shift+G)",
+                    )
+                    .clicked()
+                    {
+                        if self.focus_mode {
+                            self.focus_mode = false;
+                            self.show_git_dock = true;
+                        } else {
+                            self.execute_action(AppAction::ToggleGitPanel, ui.ctx());
+                        }
+                    }
+
+                    if icons::icon_button(
+                        ui,
+                        IconName::Diff,
+                        Vec2::splat(28.0),
+                        15.0,
+                        self.show_diff_pane && !self.focus_mode,
+                        p,
+                        "Toggle diff pane",
+                    )
+                    .clicked()
+                    {
+                        if self.focus_mode {
+                            self.focus_mode = false;
+                            self.show_diff_pane = true;
+                        } else {
+                            self.show_diff_pane = !self.show_diff_pane;
+                        }
+                    }
+
+                    let is_split = self
+                        .tabs
+                        .get(self.active_tab)
+                        .is_some_and(|t| t.tree.leaf_count() > 1);
+                    if icons::icon_button(
+                        ui,
+                        IconName::Split,
+                        Vec2::splat(28.0),
+                        15.0,
+                        is_split,
+                        p,
+                        "Split terminal right (Ctrl+Shift+D)",
+                    )
+                    .clicked()
+                    {
+                        self.split_active_pane(SplitAxis::Horizontal);
+                    }
+
+                    draw_rib_sep(ui, p);
+
+                    if rib_text_btn(
+                        ui,
+                        p,
+                        "Share",
+                        self.share_modal.open,
+                        "Share live session link",
+                    )
+                    .clicked()
+                    {
+                        self.share_modal.open = true;
+                        self.share_modal.error = None;
+                    }
+                    if rib_text_btn(
+                        ui,
+                        p,
+                        "Attach",
+                        false,
+                        "Attach file or screenshot into terminal",
+                    )
+                    .clicked()
+                    {
+                        self.spawn_native_attach_picker();
+                    }
+                    if rib_text_btn(
+                        ui,
+                        p,
+                        "Find",
+                        self.find_bar.open,
+                        "Search scrollback (Ctrl+Shift+F)",
+                    )
+                    .clicked()
+                    {
+                        self.find_bar.open = !self.find_bar.open;
+                        if self.find_bar.open {
+                            self.find_bar.focus_input = true;
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn show_find_bar(&mut self, ui: &mut egui::Ui, p: &UiPalette) {
+        Frame::new()
+            .fill(p.bg2_32())
+            .stroke(Stroke::new(1.0_f32, p.line32()))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let edit = ui.add(
+                        TextEdit::singleline(&mut self.find_bar.query)
+                            .desired_width(220.0)
+                            .hint_text("Search scrollback…"),
+                    );
+                    if self.find_bar.focus_input {
+                        edit.request_focus();
+                        self.find_bar.focus_input = false;
+                    }
+                    if edit.changed() {
+                        self.find_bar.match_idx = 0;
+                        let q = self.find_bar.query.clone();
+                        let idx = self.find_bar.match_idx;
+                        if let Some(pane) = self.active_pane_mut() {
+                            self.find_bar.total_matches =
+                                pane.canvas.count_and_jump_search(&q, idx);
+                        }
+                    }
+                    if ui.button("Prev").clicked() && self.find_bar.total_matches > 0 {
+                        self.find_bar.match_idx =
+                            (self.find_bar.match_idx + self.find_bar.total_matches - 1)
+                                % self.find_bar.total_matches;
+                        let q = self.find_bar.query.clone();
+                        let idx = self.find_bar.match_idx;
+                        if let Some(pane) = self.active_pane_mut() {
+                            self.find_bar.total_matches =
+                                pane.canvas.count_and_jump_search(&q, idx);
+                        }
+                    }
+                    if ui.button("Next").clicked() && self.find_bar.total_matches > 0 {
+                        self.find_bar.match_idx =
+                            (self.find_bar.match_idx + 1) % self.find_bar.total_matches;
+                        let q = self.find_bar.query.clone();
+                        let idx = self.find_bar.match_idx;
+                        if let Some(pane) = self.active_pane_mut() {
+                            self.find_bar.total_matches =
+                                pane.canvas.count_and_jump_search(&q, idx);
+                        }
+                    }
+                    if !self.find_bar.query.is_empty() {
+                        let summary = if self.find_bar.total_matches == 0 {
+                            "0 matches".to_string()
+                        } else {
+                            format!(
+                                "{}/{}",
+                                self.find_bar.match_idx + 1,
+                                self.find_bar.total_matches
+                            )
+                        };
+                        ui.label(
+                            RichText::new(summary)
+                                .monospace()
+                                .size(11.5)
+                                .color(p.mute32()),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icons::icon_button(
+                            ui,
+                            IconName::Close,
+                            Vec2::splat(22.0),
+                            12.0,
+                            false,
+                            p,
+                            "Close search",
+                        )
+                        .clicked()
+                        {
+                            self.find_bar.open = false;
+                            self.find_bar.query.clear();
+                            self.find_bar.total_matches = 0;
+                        }
+                    });
+                });
+            });
+    }
+
+    fn show_terminal_area(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &UiPalette) {
+        if let Some(err) = self.gateway_error.clone() {
+            let mut retry = false;
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.heading("Unable to reach Oxidite gateway");
+                    ui.label(RichText::new(&err).color(p.delbar32()));
+                    if ui.button("Retry").clicked() {
+                        retry = true;
+                    }
+                });
+            });
+            if retry {
+                self.gateway_error = None;
+                let tx = self.tx.clone();
+                let ctx_c = ctx.clone();
+                self.rt.spawn(async move {
+                    let res = gateway::ensure_local_gateway().await;
+                    let _ = tx.send(AppMsg::GatewayReady(res));
+                    ctx_c.request_repaint();
+                });
+            }
+            return;
+        }
+
+        let tab_idx = self.active_tab;
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.image((self.logo_tex.id(), Vec2::new(40.0, 40.0)));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Nothing attached")
+                            .strong()
+                            .size(22.0)
+                            .color(p.fg32()),
+                    );
+                    ui.label(
+                        RichText::new("Pick a session on the left, or press + to start one.")
+                            .size(13.5)
+                            .color(p.mute32()),
+                    );
+                });
+            });
+            return;
+        };
+
+        let focused_pane_id = tab.focused_pane;
+        let zoomed = tab.zoomed;
+        let full_rect = ui.available_rect_before_wrap();
+        let mut pane_rects: Vec<(PaneId, Rect)> = Vec::new();
+        let mut dividers: Vec<DividerRect> = Vec::new();
+
+        if zoomed {
+            pane_rects.push((focused_pane_id, full_rect));
+        } else {
+            tab.tree
+                .layout(full_rect, 1, 2.0, &mut pane_rects, &mut dividers);
+        }
+
+        let mut divider_update: Option<(u64, f32)> = None;
+        for div in dividers {
+            let resp = ui.interact(
+                div.rect.expand2(Vec2::splat(3.0)),
+                ui.id().with(("split-div", div.path_id)),
+                Sense::drag(),
+            );
+            if resp.hovered() || resp.dragged() {
+                ctx.set_cursor_icon(match div.axis {
+                    SplitAxis::Horizontal => CursorIcon::ResizeHorizontal,
+                    SplitAxis::Vertical => CursorIcon::ResizeVertical,
+                });
+            }
+            if resp.dragged()
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                let coord = match div.axis {
+                    SplitAxis::Horizontal => pos.x,
+                    SplitAxis::Vertical => pos.y,
+                };
+                let new_ratio = (coord - div.span_start) / div.span_len;
+                divider_update = Some((div.path_id, new_ratio));
+            }
+            ui.painter().rect_filled(
+                div.rect,
+                CornerRadius::ZERO,
+                if resp.hovered() || resp.dragged() {
+                    p.acc32()
+                } else {
+                    p.line32()
+                },
+            );
+        }
+        if let Some((path_id, ratio)) = divider_update
+            && let Some(tab_mut) = self.tabs.get_mut(tab_idx)
+        {
+            tab_mut.tree.set_ratio_at_path(1, path_id, ratio);
+        }
+
+        let multiple_panes = pane_rects.len() > 1;
+        let focused_window = ctx.input(|i| i.focused);
+        let mut new_focused = None;
+        let mut pending_resizes: Vec<(SessionClientHandle, TermSize)> = Vec::new();
+        let mut pending_hostkey: Option<(PaneId, bool)> = None;
+        let mut pending_auth: Option<(PaneId, Vec<String>)> = None;
+        let mut pending_copy = None;
+        let mut zoom_steps = 0_i8;
+        let mut open_url = None;
+        let search_q = if self.find_bar.open {
+            self.find_bar.query.clone()
+        } else {
+            String::new()
+        };
+
+        for (pane_id, rect) in pane_rects {
+            let is_active_pane = pane_id == focused_pane_id;
+            let Some(pane) = self.panes.get_mut(&pane_id) else {
+                continue;
+            };
+
+            if multiple_panes {
+                // Top 2px accent bar matching `.pane:focus-within { border-top-color: var(--acc); }`
+                if is_active_pane {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0)),
+                        0,
+                        p.acc32(),
+                    );
+                }
+            }
+
+            let inner_rect = if is_active_pane && multiple_panes {
+                Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 2.0), rect.max)
+            } else {
+                rect
+            };
+            let mut pane_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+
+            if let Some(ref err) = pane.error_banner {
+                Frame::new()
+                    .fill(p.bg2_32())
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(&mut pane_ui, |ui| {
+                        ui.label(RichText::new(err).color(p.delbar32()));
+                    });
+            }
+
+            if let Some(ref mut prompt) = pane.prompt {
+                Frame::new()
+                    .fill(p.bg2_32())
+                    .stroke(Stroke::new(1.0_f32, p.acc32()))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(&mut pane_ui, |ui| match &prompt.kind {
+                        PromptKind::HostKey { host, fingerprint } => {
+                            ui.label(RichText::new(format!("Trust SSH host '{host}'?")).strong());
+                            ui.label(RichText::new(fingerprint).monospace().color(p.mute32()));
+                            ui.horizontal(|ui| {
+                                if ui.button("Trust").clicked() {
+                                    pending_hostkey = Some((pane_id, true));
+                                }
+                                if ui.button("Reject").clicked() {
+                                    pending_hostkey = Some((pane_id, false));
+                                }
+                            });
+                        }
+                        PromptKind::Auth { prompts } => {
+                            ui.label(RichText::new("Authentication Prompt").strong());
+                            for (idx, q) in prompts.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(q);
+                                    if let Some(ans) = prompt.answers.get_mut(idx) {
+                                        ui.add(egui::TextEdit::singleline(ans).password(true));
+                                    }
+                                });
+                            }
+                            if ui.button("Submit").clicked() {
+                                pending_auth = Some((pane_id, prompt.answers.clone()));
+                            }
+                        }
+                    });
+            }
+
+            let out = pane.canvas.show(
+                &mut pane_ui,
+                &self.vt_theme,
+                TerminalRenderOpts {
+                    pane_id_salt: pane_id,
+                    font_size: self.prefs.font_size,
+                    line_height: self.prefs.line_height,
+                    focused: focused_window,
+                    is_active_pane,
+                    dim_inactive_panes: self.prefs.dim_inactive_panes && multiple_panes,
+                    auto_copy_selection: self.prefs.auto_copy_selection,
+                    ctrl_scroll_zoom: self.prefs.ctrl_scroll_zoom,
+                    cursor_style: &self.prefs.cursor_style,
+                    cursor_blink: self.prefs.cursor_blink,
+                    detect_urls: self.prefs.detect_urls,
+                    search_query: &search_q,
+                    palette: p,
+                },
+            );
+            if out.clicked && !is_active_pane {
+                new_focused = Some(pane_id);
+            }
+            if let Some(new_sz) = out.resized_to
+                && let Some(ref h) = pane.handle
+            {
+                pending_resizes.push((h.clone(), new_sz));
+            }
+            if let Some(copied) = out.auto_copied_text {
+                pending_copy = Some(copied);
+            }
+            if out.zoom_delta != 0 {
+                zoom_steps = out.zoom_delta;
+            }
+            if out.opened_url.is_some() {
+                open_url = out.opened_url;
+            }
+        }
+
+        if let Some(pid) = new_focused
+            && let Some(tab_mut) = self.tabs.get_mut(tab_idx)
+        {
+            tab_mut.focused_pane = pid;
+        }
+        for (handle, sz) in pending_resizes {
+            self.rt.spawn(async move {
+                let _ = handle.resize(sz).await;
+            });
+        }
+        if let Some(text) = pending_copy {
+            ctx.copy_text(text);
+            self.set_toast("Copied selection");
+        }
+        if zoom_steps != 0 {
+            let delta = if zoom_steps > 0 { 1.0 } else { -1.0 };
+            self.prefs.font_size = (self.prefs.font_size + delta).clamp(10.0, 28.0);
+            self.prefs.save_to_disk();
+        }
+        if let Some(url) = open_url {
+            let _ = host_control::open_url_in_default_browser(&url);
+        }
+        if let Some((pid, accept)) = pending_hostkey
+            && let Some(pane) = self.panes.get_mut(&pid)
+        {
+            pane.prompt = None;
+            if let Some(ref h) = pane.handle {
+                let handle = h.clone();
+                self.rt.spawn(async move {
+                    let _ = handle.host_key_decision(accept).await;
+                });
+            }
+        }
+        if let Some((pid, answers)) = pending_auth
+            && let Some(pane) = self.panes.get_mut(&pid)
+        {
+            pane.prompt = None;
+            if let Some(ref h) = pane.handle {
+                let handle = h.clone();
+                self.rt.spawn(async move {
+                    let _ = handle.auth_response(answers).await;
+                });
+            }
+        }
+    }
+
+    fn show_share_modal(&mut self, ctx: &egui::Context, p: &UiPalette) {
+        if !self.share_modal.open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.share_modal.open = false;
+            return;
+        }
+        let sid = self
+            .active_pane()
+            .and_then(|pane| pane.session_id.map(|id| id.to_string()));
+        let mut close = false;
+        let mut create_now = false;
+        let mut revoke_tok: Option<String> = None;
+
+        egui::Window::new("Share session")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([440.0, 340.0])
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(p.bg32())
+                    .stroke(Stroke::new(1.0_f32, p.mute32()))
+                    .corner_radius(CornerRadius::same(0))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Share session")
+                        .strong()
+                        .size(19.0)
+                        .color(p.fg32()),
+                );
+                ui.label(
+                    RichText::new("Generate a scoped, expiring share link. Viewers cannot type or run commands.")
+                        .size(12.5)
+                        .color(p.mute32()),
+                );
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    ui.label("Permission:");
+                    ui.selectable_value(&mut self.share_modal.mode, "viewer".into(), "Viewer (read-only)");
+                    ui.selectable_value(&mut self.share_modal.mode, "writer".into(), "Writer (interactive)");
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Expires:");
+                    ui.selectable_value(&mut self.share_modal.ttl_secs, 600, "10 min");
+                    ui.selectable_value(&mut self.share_modal.ttl_secs, 3600, "1 hour");
+                    ui.selectable_value(&mut self.share_modal.ttl_secs, 86400, "24 hours");
+                });
+                ui.add_space(10.0);
+
+                if let Some(ref err) = self.share_modal.error {
+                    ui.label(RichText::new(err).color(p.delbar32()));
+                    ui.add_space(6.0);
+                }
+
+                ScrollArea::vertical()
+                    .id_salt("share-links-list")
+                    .max_height(130.0)
+                    .show(ui, |ui| {
+                        for (tok, summary, ttl) in &self.share_modal.shares {
+                            Frame::new()
+                                .fill(p.bg2_32())
+                                .stroke(Stroke::new(1.0_f32, p.line32()))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{summary} ({ttl}s)"))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.fg32()),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.small_button("Revoke").clicked() {
+                                                revoke_tok = Some(tok.clone());
+                                            }
+                                        });
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                    });
+
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let gen_btn = egui::Button::new(
+                        RichText::new("Generate link").strong().color(p.bg32()),
+                    )
+                    .fill(p.fg32());
+                    if ui
+                        .add_enabled(sid.is_some() && !self.share_modal.busy, gen_btn)
+                        .clicked()
+                    {
+                        create_now = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+
+        if create_now && let (Some(sid_s), Some(r)) = (sid, self.rest.clone()) {
+            self.share_modal.busy = true;
+            let mode = self.share_modal.mode.clone();
+            let ttl = self.share_modal.ttl_secs;
+            let tx = self.tx.clone();
+            let ctx_c = ctx.clone();
+            self.rt.spawn(async move {
+                let res = r
+                    .create_share(&sid_s, &mode, ttl)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(AppMsg::ShareCreated(res));
+                ctx_c.request_repaint();
+            });
+        }
+        if let Some(tok) = revoke_tok
+            && let Some(r) = self.rest.clone()
+        {
+            let tx = self.tx.clone();
+            let ctx_c = ctx.clone();
+            self.rt.spawn(async move {
+                let res = r
+                    .revoke_share(&tok)
+                    .await
+                    .map(|()| tok)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(AppMsg::ShareRevoked(res));
+                ctx_c.request_repaint();
+            });
+        }
+        if close {
+            self.share_modal.open = false;
+        }
+    }
+
+    fn show_help_modal(&mut self, ctx: &egui::Context, p: &UiPalette) {
+        if !self.help_open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.help_open = false;
+            return;
+        }
+        let mut close = false;
+        egui::Window::new("Keyboard shortcuts")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([460.0, 380.0])
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(p.bg32())
+                    .stroke(Stroke::new(1.0_f32, p.mute32()))
+                    .corner_radius(CornerRadius::same(0))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Keyboard shortcuts")
+                        .strong()
+                        .size(19.0)
+                        .color(p.fg32()),
+                );
+                ui.add_space(10.0);
+                for (keys, desc) in [
+                    ("Ctrl+K / Ctrl+Shift+P", "Command palette"),
+                    ("Alt+Shift+N / Ctrl+Shift+T", "New session / Quick shell"),
+                    ("Ctrl+Shift+D / Alt+Shift+D", "Split terminal right"),
+                    ("Ctrl+Shift+E / Alt+Shift+S", "Split terminal down"),
+                    ("Ctrl+Shift+F", "Search scrollback"),
+                    ("Ctrl+Shift+Z / Alt+Shift+Z", "Focus mode"),
+                    ("Ctrl+Shift+B", "Toggle Workspaces sidebar"),
+                    ("Ctrl+Shift+G", "Toggle Changes dock"),
+                    ("Ctrl+Space", "Toggle Command Composer"),
+                    ("Ctrl+,", "Settings & Appearance"),
+                    ("Ctrl+Shift+C / V", "Copy selection / Paste"),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(keys).monospace().size(12.0).color(p.acc32()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(desc).size(12.5).color(p.fg32()));
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Done").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.help_open = false;
+        }
+    }
+}
+
+fn rib_text_btn(
+    ui: &mut egui::Ui,
+    p: &UiPalette,
+    label: &str,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(12.5),
+        p.fg32(),
+    );
+    let w = galley.size().x + 12.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    if active {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(p.acc.r, p.acc.g, p.acc.b, 36),
+        );
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), p.bg3_32());
+    }
+    let col = if active {
+        p.acc32()
+    } else if resp.hovered() {
+        p.fg32()
+    } else {
+        p.mute32()
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(12.5),
+        col,
+    );
+    resp.on_hover_text(tooltip)
+}
+
+fn draw_rib_sep(ui: &mut egui::Ui, p: &UiPalette) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
+    ui.painter().line_segment(
+        [
+            Pos2::new(r.center().x, r.top() + 1.0),
+            Pos2::new(r.center().x, r.bottom() - 1.0),
+        ],
+        Stroke::new(1.0_f32, p.line32()),
+    );
+}
+
+fn draw_chain_status(
+    ui: &mut egui::Ui,
+    p: &UiPalette,
+    a_state: &str,
+    b_state: &str,
+    target_label: &str,
+) {
+    let draw_node = |ui: &mut egui::Ui, txt: &str, max_w: f32| {
+        let clipped: String = if txt.chars().count() > 14 {
+            format!("{}…", txt.chars().take(12).collect::<String>())
+        } else {
+            txt.to_string()
+        };
+        let galley =
+            ui.painter()
+                .layout_no_wrap(clipped, egui::FontId::monospace(11.0), p.mute32());
+        let w = (galley.size().x + 12.0).min(max_w);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+        ui.painter().rect_stroke(
+            rect,
+            0,
+            Stroke::new(1.0_f32, p.line32()),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().with_clip_rect(rect).galley(
+            Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            p.mute32(),
+        );
+    };
+
+    let t = ui.input(|i| i.time) as f32;
+    let draw_link = |ui: &mut egui::Ui, st: &str, col_ok: Color32| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(34.0, 12.0), Sense::hover());
+        let y = rect.center().y;
+        let col = match st {
+            "ok" => col_ok,
+            "retry" | "warn" => p.warn32(),
+            _ => p.delbar32(),
+        };
+        if st == "down" {
+            let gap = 6.0;
+            let seg = (rect.width() - gap) * 0.5;
+            ui.painter().line_segment(
+                [Pos2::new(rect.left(), y), Pos2::new(rect.left() + seg, y)],
+                Stroke::new(2.5_f32, col),
+            );
+            ui.painter().line_segment(
+                [Pos2::new(rect.right() - seg, y), Pos2::new(rect.right(), y)],
+                Stroke::new(2.5_f32, col),
+            );
+        } else {
+            ui.ctx().request_repaint_after(Duration::from_millis(90));
+            let phase = ((t * 16.0) % 12.0) - 12.0;
+            let mut x = rect.left() + phase;
+            let clipped = ui.painter().with_clip_rect(rect);
+            while x < rect.right() {
+                let x0 = x.max(rect.left());
+                let x1 = (x + 7.0).min(rect.right());
+                if x1 > x0 {
+                    clipped.line_segment(
+                        [Pos2::new(x0, y), Pos2::new(x1, y)],
+                        Stroke::new(2.2_f32, col),
+                    );
+                }
+                x += 12.0;
+            }
+        }
+    };
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        draw_node(ui, "you", 72.0);
+        draw_link(ui, a_state, p.acc32());
+        draw_node(ui, "gateway", 84.0);
+        draw_link(ui, b_state, p.acc2_32());
+        draw_node(ui, target_label, 118.0);
+    });
 }
