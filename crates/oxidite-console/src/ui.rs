@@ -3463,7 +3463,7 @@ impl ConsoleApp {
                 )
                 .show(ctx, |ui| {
                     ui.label(
-                        RichText::new("Oxidite Console renders natively in Rust. Tailscale is recommended for private phone access.")
+                        RichText::new("Oxidite renders natively in Rust. Tailscale is recommended for private phone access.")
                             .size(12.5)
                             .color(p.text_secondary),
                     );

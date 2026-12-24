@@ -2597,10 +2597,7 @@ pub(crate) fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> 
     }
     let last_err = unsafe { GetLastError() };
     if last_err == ERROR_ALREADY_EXISTS {
-        let title: Vec<u16> = OsStr::new("Oxidite Console")
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
+        let title: Vec<u16> = OsStr::new("Oxidite").encode_wide().chain(Some(0)).collect();
         unsafe {
             let hwnd = FindWindowW(null(), title.as_ptr());
             if !hwnd.is_null() {

@@ -7,8 +7,8 @@ fn main() {
     {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("icons/icon.ico");
-        res.set("ProductName", "Oxidite Console");
-        res.set("FileDescription", "Oxidite Terminal Gateway Control Panel");
+        res.set("ProductName", "Oxidite");
+        res.set("FileDescription", "Oxidite");
         if let Err(err) = res.compile() {
             println!("cargo:warning=Could not embed Windows PE icon resource: {err}");
         }

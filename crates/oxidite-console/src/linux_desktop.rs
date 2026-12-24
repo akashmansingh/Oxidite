@@ -48,8 +48,8 @@ fn desktop_file_contents(exe: &Path) -> Option<String> {
     Some(format!(
         "[Desktop Entry]\n\
          Type=Application\n\
-         Name=Oxidite Console\n\
-         Comment=Oxidite Terminal Session Gateway Control Panel\n\
+         Name=Oxidite\n\
+         Comment=Oxidite\n\
          Exec={exec}\n\
          Icon={ICON_NAME}\n\
          Terminal=false\n\

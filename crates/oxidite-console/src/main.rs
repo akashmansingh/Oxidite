@@ -48,7 +48,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1140.0, 740.0])
             .with_min_inner_size([780.0, 540.0])
-            .with_title("Oxidite Console")
+            .with_title("Oxidite")
             // Wayland app_id / X11 WM_CLASS: must match `oxidite-console.desktop` so the dock
             // shows the logo from that entry instead of a generic icon.
             .with_app_id(APP_ID)
@@ -57,7 +57,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "Oxidite Console",
+        "Oxidite",
         native_options,
         Box::new(move |cc| Ok(Box::new(ui::ConsoleApp::new(cc, console_state)))),
     )
