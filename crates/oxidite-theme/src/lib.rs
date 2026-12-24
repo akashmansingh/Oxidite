@@ -64,8 +64,12 @@ impl Rgb {
     pub fn from_hex(s: &str) -> Result<Self, ParseRgbError> {
         let clean = s.trim();
         let hex = clean.strip_prefix('#').unwrap_or(clean);
-        if hex.len() != 6 {
-            return Err(ParseRgbError::InvalidLength(clean.len()));
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(if hex.chars().count() == 6 {
+                ParseRgbError::InvalidHex(clean.to_string())
+            } else {
+                ParseRgbError::InvalidLength(clean.len())
+            });
         }
 
         let r = u8::from_str_radix(&hex[0..2], 16)
@@ -1163,5 +1167,21 @@ ansi = [
             assert_ne!(theme.foreground, theme.background);
         }
         assert!(Theme::preset_by_name("nonexistent-theme").is_none());
+    }
+
+    #[test]
+    fn from_hex_rejects_multibyte_utf8_and_non_hex_ascii_without_panicking() {
+        assert_eq!(
+            Rgb::from_hex("#1a2b3c").unwrap(),
+            Rgb::new(0x1a, 0x2b, 0x3c)
+        );
+        assert!(matches!(
+            Rgb::from_hex("🦀ab"),
+            Err(ParseRgbError::InvalidLength(_))
+        ));
+        assert!(matches!(
+            Rgb::from_hex("#+1+2+3"),
+            Err(ParseRgbError::InvalidHex(_))
+        ));
     }
 }

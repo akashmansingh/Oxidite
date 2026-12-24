@@ -6,7 +6,7 @@
 
 #![allow(clippy::similar_names, clippy::if_not_else)]
 
-use crate::grid::{Attrs, Color, Grid};
+use crate::grid::{Attrs, Color, CursorShape, Grid};
 use crate::terminal::Terminal;
 use std::io::Write;
 
@@ -16,8 +16,41 @@ pub fn serialize_snapshot(terminal: &Terminal) -> Vec<u8> {
     let mut out = Vec::with_capacity((terminal.grid.rows * terminal.grid.cols / 2).max(256));
     if terminal.modes.alternate_screen {
         out.extend_from_slice(b"\x1b[?1049h");
+    } else {
+        out.extend_from_slice(b"\x1b[?1049l");
     }
     write_grid_snapshot(&mut out, &terminal.grid, terminal.modes.cursor_visible);
+    // Restore cursor shape and blink state (DECSCUSR).
+    let decscusr = match (terminal.grid.cursor.shape, terminal.cursor_blinking) {
+        (CursorShape::Block, true) => 1,
+        (CursorShape::Block, false) => 2,
+        (CursorShape::Underline, true) => 3,
+        (CursorShape::Underline, false) => 4,
+        (CursorShape::Bar, true) => 5,
+        (CursorShape::Bar, false) => 6,
+    };
+    let _ = write!(out, "\x1b[{decscusr} q");
+    // Restore key DEC private modes.
+    out.extend_from_slice(if terminal.modes.autowrap {
+        b"\x1b[?7h"
+    } else {
+        b"\x1b[?7l"
+    });
+    out.extend_from_slice(if terminal.modes.application_cursor_keys {
+        b"\x1b[?1h"
+    } else {
+        b"\x1b[?1l"
+    });
+    out.extend_from_slice(if terminal.modes.bracketed_paste {
+        b"\x1b[?2004h"
+    } else {
+        b"\x1b[?2004l"
+    });
+    out.extend_from_slice(if terminal.modes.mouse_reporting {
+        b"\x1b[?1006h"
+    } else {
+        b"\x1b[?1006l"
+    });
     out
 }
 
@@ -32,8 +65,18 @@ pub fn serialize_grid_snapshot(grid: &Grid, cursor_visible: bool) -> Vec<u8> {
 fn write_grid_snapshot(out: &mut Vec<u8>, grid: &Grid, cursor_visible: bool) {
     // 1. Hide cursor during screen repaint
     out.extend_from_slice(b"\x1b[?25l");
-    // 2. Clear entire screen
-    out.extend_from_slice(b"\x1b[2J");
+    // 2. Reset SGR before clearing so a stale background color cannot bleed across the screen
+    out.extend_from_slice(b"\x1b[0m\x1b[2J");
+    // 3. Restore scroll region before painting rows so cursor positioning below stays intact
+    let scroll_top = *grid.scroll_region.start();
+    let scroll_bottom = *grid.scroll_region.end();
+    if scroll_top != 0 || scroll_bottom + 1 != grid.rows {
+        let top_1 = scroll_top + 1;
+        let bottom_1 = (scroll_bottom + 1).min(grid.rows);
+        let _ = write!(out, "\x1b[{top_1};{bottom_1}r");
+    } else {
+        out.extend_from_slice(b"\x1b[r");
+    }
 
     let mut cur_fg = Color::Default;
     let mut cur_bg = Color::Default;
@@ -186,7 +229,7 @@ mod tests {
 
         let snapshot = serialize_snapshot(&term);
         assert!(!snapshot.is_empty(), "snapshot should not be empty");
-        assert!(snapshot.starts_with(b"\x1b[?25l\x1b[2J"));
+        assert!(snapshot.starts_with(b"\x1b[?1049l\x1b[?25l\x1b[0m\x1b[2J"));
         let mut second = Terminal::new(80, 24);
         let mut second_parser = Parser::new();
         second_parser.advance(&mut second, &snapshot);
@@ -196,6 +239,30 @@ mod tests {
         assert_eq!(second.grid[0][11].ch, '!');
         assert_eq!(second.grid[1][0].ch, 'L');
         assert_eq!(second.grid[1][12].ch, 'R');
+    }
+
+    #[test]
+    fn test_serialize_snapshot_restores_modes_and_scroll_region() {
+        let mut term = Terminal::new(80, 24);
+        let mut parser = Parser::new();
+        parser.advance(
+            &mut term,
+            b"\x1b[3;20r\x1b[?2004h\x1b[?1h\x1b[?7l\x1b[?1006h\x1b[3 q",
+        );
+
+        let snapshot = serialize_snapshot(&term);
+        let mut restored = Terminal::new(80, 24);
+        let mut restored_parser = Parser::new();
+        restored_parser.advance(&mut restored, &snapshot);
+
+        assert!(!restored.modes.alternate_screen);
+        assert_eq!(restored.grid.scroll_region, 2..=19);
+        assert!(restored.modes.bracketed_paste);
+        assert!(restored.modes.application_cursor_keys);
+        assert!(!restored.modes.autowrap);
+        assert!(restored.modes.mouse_reporting);
+        assert_eq!(restored.grid.cursor.shape, CursorShape::Underline);
+        assert!(restored.cursor_blinking);
     }
 
     #[test]
