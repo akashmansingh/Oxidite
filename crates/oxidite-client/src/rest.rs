@@ -1,0 +1,626 @@
+//! Bounded async HTTP/1.1 client for Oxidite `/api/v1/*` endpoints.
+//!
+//! Uses `connect_stream` directly so pinned self-signed TLS and plaintext loopback share the
+//! exact same security policy without pulling in an external HTTP client dependency.
+
+use crate::ClientError;
+use crate::tls::{TlsPolicy, connect_stream, parse_endpoint_addr};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use url::Url;
+
+/// Default per-request network timeout.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Hard cap on HTTP response body size (16 MiB) so a misbehaving server cannot OOM the client.
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard cap on HTTP response header block size (64 KiB).
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiErrorDetail {
+    pub code: String,
+    pub message: String,
+    #[serde(default)]
+    pub status: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiErrorResponse {
+    pub error: ApiErrorDetail,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PaginatedEnvelope<T> {
+    pub items: Vec<T>,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VersionRecord {
+    pub api_version: String,
+    #[serde(default)]
+    pub server_version: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OverviewSessions {
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub running: usize,
+    #[serde(default)]
+    pub detached: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OverviewDevices {
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub connected: usize,
+    #[serde(default)]
+    pub revoked: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OverviewNodes {
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub healthy: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OverviewRecord {
+    #[serde(default)]
+    pub sessions: OverviewSessions,
+    #[serde(default)]
+    pub devices: OverviewDevices,
+    #[serde(default)]
+    pub nodes: OverviewNodes,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionRecord {
+    pub id: String,
+    #[serde(default)]
+    pub state: serde_json::Value,
+    pub label: Option<String>,
+    #[serde(default)]
+    pub custom_label: bool,
+    pub workspace: Option<String>,
+    pub cwd: Option<String>,
+    pub active_agent: Option<String>,
+    pub agent_label: Option<String>,
+    pub shell_kind: Option<String>,
+    pub owner_node_id: Option<String>,
+    pub is_local: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeviceRecord {
+    pub device_id: String,
+    pub user_id: String,
+    pub label: String,
+    pub created_at_secs: u64,
+    pub last_seen_at_secs: Option<u64>,
+    pub revoked: bool,
+    #[serde(default)]
+    pub connected: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GrantRecord {
+    pub grant_id: String,
+    pub grant: String,
+    pub expires_in_secs: u64,
+    #[serde(default)]
+    pub share_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EnrollResponse {
+    pub device_id: String,
+    #[serde(default)]
+    pub user_id: String,
+    pub token: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NodeRecord {
+    pub node_id: String,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub healthy: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ShellRecord {
+    pub id: String,
+    pub available: bool,
+}
+
+/// Async REST client targeting one Oxidite gateway endpoint.
+#[derive(Debug, Clone)]
+pub struct RestClient {
+    base_url: Url,
+    tls_policy: TlsPolicy,
+    token: Option<String>,
+    timeout: Duration,
+}
+
+impl RestClient {
+    /// Builds a REST client for `base_url` (`http://` or `https://`).
+    pub fn new(
+        base_url: impl AsRef<str>,
+        tls_policy: TlsPolicy,
+        token: Option<String>,
+    ) -> Result<Self, ClientError> {
+        let raw = base_url.as_ref().trim_end_matches('/');
+        let url = Url::parse(raw).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+        let (_, _, is_tls) = parse_endpoint_addr(&url)?;
+        if matches!(tls_policy, TlsPolicy::PinnedCertSha256(_)) && !is_tls {
+            return Err(ClientError::InsecureTransport(format!(
+                "scheme '{}' is not encrypted",
+                url.scheme()
+            )));
+        }
+        if let Some(ref t) = token
+            && (t.contains('\r') || t.contains('\n'))
+        {
+            return Err(ClientError::InvalidHeader);
+        }
+        Ok(Self {
+            base_url: url,
+            tls_policy,
+            token,
+            timeout: DEFAULT_REQUEST_TIMEOUT,
+        })
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    pub fn set_token(&mut self, token: Option<String>) -> Result<(), ClientError> {
+        if let Some(ref t) = token
+            && (t.contains('\r') || t.contains('\n'))
+        {
+            return Err(ClientError::InvalidHeader);
+        }
+        self.token = token;
+        Ok(())
+    }
+
+    pub async fn health(&self) -> Result<(), ClientError> {
+        let (status, body) = self.request_raw("GET", "/health", None, false).await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn version(&self) -> Result<VersionRecord, ClientError> {
+        self.get_json("/api/v1/version").await
+    }
+
+    pub async fn overview(&self) -> Result<OverviewRecord, ClientError> {
+        self.get_json("/api/v1/overview").await
+    }
+
+    pub async fn list_sessions(&self) -> Result<Vec<SessionRecord>, ClientError> {
+        self.get_json("/api/v1/sessions").await
+    }
+
+    pub async fn rename_session(&self, session_id: &str, label: &str) -> Result<(), ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            label: &'a str,
+        }
+        let path = format!("/api/v1/sessions/{}", encode_path_seg(session_id));
+        let (status, body) = self
+            .request_json("PATCH", &path, Some(&Body { label }), true)
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> Result<(), ClientError> {
+        let path = format!("/api/v1/sessions/{}", encode_path_seg(session_id));
+        let (status, body) = self.request_raw("DELETE", &path, None, true).await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn list_devices(
+        &self,
+        include_revoked: bool,
+    ) -> Result<Vec<DeviceRecord>, ClientError> {
+        let path = if include_revoked {
+            "/api/v1/devices?include_revoked=true"
+        } else {
+            "/api/v1/devices"
+        };
+        self.get_json(path).await
+    }
+
+    pub async fn create_grant(&self) -> Result<GrantRecord, ClientError> {
+        self.post_json("/api/v1/devices/grant", &serde_json::json!({}))
+            .await
+    }
+
+    pub async fn enroll_device(
+        &self,
+        grant: &str,
+        label: &str,
+        replace_device_id: Option<&str>,
+    ) -> Result<EnrollResponse, ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            grant: &'a str,
+            label: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            replace_device_id: Option<&'a str>,
+        }
+        let (status, body) = self
+            .request_json(
+                "POST",
+                "/api/v1/devices/enroll",
+                Some(&Body {
+                    grant,
+                    label,
+                    replace_device_id,
+                }),
+                false,
+            )
+            .await?;
+        if (200..300).contains(&status) {
+            serde_json::from_slice(&body).map_err(ClientError::Json)
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn rename_device(&self, device_id: &str, label: &str) -> Result<(), ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            label: &'a str,
+        }
+        let path = format!("/api/v1/devices/{}", encode_path_seg(device_id));
+        let (status, body) = self
+            .request_json("PATCH", &path, Some(&Body { label }), true)
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn revoke_device(&self, device_id: &str) -> Result<(), ClientError> {
+        let path = format!("/api/v1/devices/{}", encode_path_seg(device_id));
+        let (status, body) = self.request_raw("DELETE", &path, None, true).await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn list_nodes(&self) -> Result<Vec<NodeRecord>, ClientError> {
+        self.get_json("/api/v1/nodes").await
+    }
+
+    pub async fn list_shells(&self) -> Result<Vec<ShellRecord>, ClientError> {
+        self.get_json("/api/v1/shells").await
+    }
+
+    pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
+        let (status, body) = self.request_raw("GET", path, None, true).await?;
+        if (200..300).contains(&status) {
+            serde_json::from_slice(&body).map_err(ClientError::Json)
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub async fn post_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        payload: &B,
+    ) -> Result<T, ClientError> {
+        let (status, body) = self.request_json("POST", path, Some(payload), true).await?;
+        if (200..300).contains(&status) {
+            serde_json::from_slice(&body).map_err(ClientError::Json)
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    async fn request_json<B: Serialize>(
+        &self,
+        method: &str,
+        path: &str,
+        payload: Option<&B>,
+        send_auth: bool,
+    ) -> Result<(u16, Vec<u8>), ClientError> {
+        let encoded = match payload {
+            Some(p) => Some(serde_json::to_vec(p)?),
+            None => None,
+        };
+        self.request_raw(method, path, encoded.as_deref(), send_auth)
+            .await
+    }
+
+    async fn request_raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        send_auth: bool,
+    ) -> Result<(u16, Vec<u8>), ClientError> {
+        if path.contains('\r') || path.contains('\n') || !path.starts_with('/') {
+            return Err(ClientError::InvalidHeader);
+        }
+        let (host, port, is_tls) = parse_endpoint_addr(&self.base_url)?;
+        let default_port = if is_tls { 443 } else { 80 };
+        let host_header = if port == default_port {
+            host
+        } else {
+            format!("{host}:{port}")
+        };
+
+        let mut req = String::with_capacity(256);
+        req.push_str(method);
+        req.push(' ');
+        req.push_str(path);
+        req.push_str(" HTTP/1.1\r\nHost: ");
+        req.push_str(&host_header);
+        req.push_str("\r\nConnection: close\r\nAccept: application/json\r\n");
+        if send_auth && let Some(ref token) = self.token {
+            req.push_str("Authorization: Bearer ");
+            req.push_str(token);
+            req.push_str("\r\n");
+        }
+        if let Some(payload) = body {
+            req.push_str("Content-Type: application/json\r\nContent-Length: ");
+            req.push_str(&payload.len().to_string());
+            req.push_str("\r\n");
+        }
+        req.push_str("\r\n");
+
+        let fut = async {
+            let mut stream = connect_stream(&self.base_url, &self.tls_policy, self.timeout).await?;
+            stream.write_all(req.as_bytes()).await?;
+            if let Some(payload) = body {
+                stream.write_all(payload).await?;
+            }
+            stream.flush().await?;
+            read_http_response(&mut stream).await
+        };
+
+        tokio::time::timeout(self.timeout, fut)
+            .await
+            .map_err(|_| ClientError::Timeout)?
+    }
+}
+
+fn parse_api_error(status: u16, body: &[u8]) -> ClientError {
+    if let Ok(parsed) = serde_json::from_slice::<ApiErrorResponse>(body) {
+        return ClientError::Api {
+            status,
+            code: parsed.error.code,
+            message: parsed.error.message,
+        };
+    }
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
+    let message = if trimmed.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        trimmed.chars().take(240).collect()
+    };
+    ClientError::Api {
+        status,
+        code: format!("HTTP_{status}"),
+        message,
+    }
+}
+
+fn encode_path_seg(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02X}"));
+        }
+    }
+    out
+}
+
+async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<(u16, Vec<u8>), ClientError> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 8192];
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(ClientError::Http("response headers exceeded 64 KiB".into()));
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(ClientError::Http("connection closed before headers".into()));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let header_bytes = &buf[..header_end];
+    let header_text = std::str::from_utf8(header_bytes)
+        .map_err(|_| ClientError::Http("non-UTF-8 response headers".into()))?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| ClientError::Http("missing HTTP status line".into()))?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| ClientError::Http("malformed HTTP status line".into()))?;
+
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse::<usize>().ok();
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+
+    let mut body = buf[header_end + 4..].to_vec();
+    if let Some(expected) = content_length {
+        if expected > MAX_RESPONSE_BYTES {
+            return Err(ClientError::ResponseTooLarge {
+                limit: MAX_RESPONSE_BYTES,
+            });
+        }
+        while body.len() < expected {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(ClientError::Http("truncated HTTP response body".into()));
+            }
+            let remaining = expected - body.len();
+            body.extend_from_slice(&tmp[..n.min(remaining)]);
+        }
+        body.truncate(expected);
+        Ok((status, body))
+    } else if chunked {
+        while !has_chunked_terminator(&body) {
+            if body.len() > MAX_RESPONSE_BYTES.saturating_add(65536) {
+                return Err(ClientError::ResponseTooLarge {
+                    limit: MAX_RESPONSE_BYTES,
+                });
+            }
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        let decoded = decode_chunked(&body)?;
+        Ok((status, decoded))
+    } else {
+        loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            if body.len().saturating_add(n) > MAX_RESPONSE_BYTES {
+                return Err(ClientError::ResponseTooLarge {
+                    limit: MAX_RESPONSE_BYTES,
+                });
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        Ok((status, body))
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn has_chunked_terminator(buf: &[u8]) -> bool {
+    buf.starts_with(b"0\r\n\r\n") || buf.windows(5).any(|w| w == b"\r\n0\r\n")
+}
+
+pub(crate) fn decode_chunked(input: &[u8]) -> Result<Vec<u8>, ClientError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let rel_crlf = input[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| ClientError::Http("malformed chunked encoding".into()))?;
+        let size_line = std::str::from_utf8(&input[pos..pos + rel_crlf])
+            .map_err(|_| ClientError::Http("non-UTF-8 chunk size".into()))?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| ClientError::Http("invalid chunk size".into()))?;
+        pos += rel_crlf + 2;
+        if size == 0 {
+            break;
+        }
+        if out.len().saturating_add(size) > MAX_RESPONSE_BYTES {
+            return Err(ClientError::ResponseTooLarge {
+                limit: MAX_RESPONSE_BYTES,
+            });
+        }
+        let end = pos
+            .checked_add(size)
+            .filter(|e| *e <= input.len())
+            .ok_or_else(|| ClientError::Http("truncated chunk payload".into()))?;
+        out.extend_from_slice(&input[pos..end]);
+        pos = end;
+        if input[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else {
+            return Err(ClientError::Http("missing CRLF after chunk".into()));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_chunked_payload_and_rejects_truncation() {
+        let raw = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked(raw).unwrap(), b"hello world");
+        assert!(decode_chunked(b"a\r\nshort\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked(b"ffffffffffffffff\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn rejects_plaintext_when_tls_pinned() {
+        let err = RestClient::new(
+            "http://192.168.1.5:8443",
+            TlsPolicy::PinnedCertSha256([0x11; 32]),
+            None,
+        );
+        assert!(matches!(err, Err(ClientError::InsecureTransport(_))));
+    }
+}

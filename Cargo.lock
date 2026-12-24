@@ -3245,6 +3245,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidite-client"
+version = "0.4.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "hex",
+ "http",
+ "oxidite-directory",
+ "oxidite-proto",
+ "oxidite-pty",
+ "oxidite-server",
+ "oxidite-session",
+ "oxidite-ssh",
+ "rand 0.8.8",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "oxidite-console"
 version = "0.4.0"
 dependencies = [
