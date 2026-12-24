@@ -29,7 +29,6 @@ pub enum IconName {
     ResizeDiag,
     Play,
     Pause,
-    Console,
     SettingsGear,
 }
 
@@ -310,17 +309,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) 
             painter.line_segment([p16(5.5, 3.5), p16(5.5, 12.5)], stroke);
             painter.line_segment([p16(10.5, 3.5), p16(10.5, 12.5)], stroke);
         }
-        IconName::Console => {
-            let rad = (1.0 * scale).round() as u8;
-            for (x, y) in [(2.5, 2.5), (9.0, 2.5), (2.5, 9.0), (9.0, 9.0)] {
-                painter.rect_stroke(
-                    r16(x, y, 4.5, 4.5),
-                    CornerRadius::same(rad),
-                    stroke,
-                    egui::StrokeKind::Middle,
-                );
-            }
-        }
         IconName::SettingsGear => {
             let c = p16(8.0, 8.0);
             let outer_r = 5.8 * (rect.width() / 16.0);
@@ -375,6 +363,60 @@ pub fn icon_button(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct TextureIconStyle {
+    pub btn_size: Vec2,
+    pub icon_px: f32,
+    pub pressed: bool,
+    pub tint_fg: bool,
+}
+
+/// Texture-backed icon button matching `/icons/setting.ico` and `/icons/console.ico`.
+pub fn texture_icon_button(
+    ui: &mut egui::Ui,
+    tex: &egui::TextureHandle,
+    style: TextureIconStyle,
+    palette: &UiPalette,
+    tooltip: &str,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(style.btn_size, Sense::click());
+    let bg = if style.pressed {
+        Color32::from_rgba_unmultiplied(palette.acc.r, palette.acc.g, palette.acc.b, 36)
+    } else if resp.hovered() {
+        palette.bg3_32()
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    }
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(style.icon_px));
+    let tint = if style.tint_fg {
+        if style.pressed {
+            palette.acc32()
+        } else if resp.hovered() {
+            palette.fg32()
+        } else {
+            palette.mute32()
+        }
+    } else if style.pressed || resp.hovered() {
+        Color32::WHITE
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 200)
+    };
+    ui.painter().image(
+        tex.id(),
+        icon_rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        tint,
+    );
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
+}
+
 /// Paints a crisp 16x16 agent or shell badge icon in tab headers and session cards.
 pub fn draw_agent_badge(
     painter: &Painter,
@@ -420,17 +462,18 @@ pub fn draw_agent_badge(
     }
 
     if key.contains("claude") {
-        // Warm terracotta pill + starburst ticks
+        // Claude starburst mark matching `web/public/logos/claude.svg`
         let col = Color32::from_rgb(0xd9, 0x77, 0x57);
-        painter.circle_filled(c, r * 0.22, col);
-        for i in 0..8 {
-            let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+        painter.circle_filled(c, r * 0.25, col);
+        for i in 0..12 {
+            let a = (i as f32) * (std::f32::consts::TAU / 12.0) + 0.14;
+            let outer = if i % 2 == 0 { 0.92 } else { 0.72 };
             painter.line_segment(
                 [
-                    Pos2::new(c.x + r * 0.28 * a.cos(), c.y + r * 0.28 * a.sin()),
-                    Pos2::new(c.x + r * 0.88 * a.cos(), c.y + r * 0.88 * a.sin()),
+                    Pos2::new(c.x + r * 0.24 * a.cos(), c.y + r * 0.24 * a.sin()),
+                    Pos2::new(c.x + r * outer * a.cos(), c.y + r * outer * a.sin()),
                 ],
-                Stroke::new(sw, col),
+                Stroke::new((sw * 0.9).max(1.1), col),
             );
         }
         return;

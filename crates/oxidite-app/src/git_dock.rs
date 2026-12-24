@@ -99,6 +99,10 @@ pub struct GitDockState {
     pub active_tab: DockTab,
     pub commit_mode: CommitMode,
     pub commit_expanded: bool,
+    pub branch_menu_open: bool,
+    pub fetch_menu_open: bool,
+    pub commit_menu_open: bool,
+    pub commit_msg_focused: bool,
     pub loaded_session: Option<String>,
     pub busy: bool,
     pub fetch_label: Option<&'static str>,
@@ -796,123 +800,200 @@ impl GitDockState {
                         "No repository".to_string()
                     };
 
-                    let branch_w = (ui.available_width() - 96.0).max(80.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(branch_w, 26.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            let mut checkout_target = None;
-                            egui::ComboBox::from_id_salt("oxidite-branch-menu")
-                                .width(branch_w)
-                                .selected_text(RichText::new(&cur_branch).monospace().size(12.5))
-                                .show_ui(ui, |ui| {
-                                    if self.branches.branches.is_empty() {
+                    // Flat borderless branch selector button + Fetch split button
+                    let fetch_w = 104.0_f32;
+                    let branch_w = (ui.available_width() - fetch_w - 8.0).max(72.0);
+                    let (b_rect, b_resp) =
+                        ui.allocate_exact_size(Vec2::new(branch_w, 28.0), Sense::click());
+                    if b_resp.hovered() || self.branch_menu_open {
+                        ui.painter()
+                            .rect_filled(b_rect, CornerRadius::same(5), palette.bg3_32());
+                    }
+                    icons::draw_icon(
+                        ui.painter(),
+                        Rect::from_center_size(
+                            Pos2::new(b_rect.left() + 10.0, b_rect.center().y),
+                            Vec2::splat(13.0),
+                        ),
+                        IconName::Branch,
+                        palette.mute32(),
+                    );
+                    let chev_r = Rect::from_center_size(
+                        Pos2::new(b_rect.right() - 10.0, b_rect.center().y),
+                        Vec2::splat(10.0),
+                    );
+                    icons::draw_icon(
+                        ui.painter(),
+                        chev_r,
+                        IconName::ChevronDown,
+                        palette.mute32(),
+                    );
+                    let lbl_r = Rect::from_min_max(
+                        Pos2::new(b_rect.left() + 22.0, b_rect.top()),
+                        Pos2::new(chev_r.left() - 4.0, b_rect.bottom()),
+                    );
+                    ui.painter().with_clip_rect(lbl_r).text(
+                        Pos2::new(lbl_r.left(), lbl_r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &cur_branch,
+                        egui::FontId::monospace(12.5),
+                        palette.fg32(),
+                    );
+                    if b_resp.clicked() {
+                        self.branch_menu_open = !self.branch_menu_open;
+                        self.fetch_menu_open = false;
+                        self.commit_menu_open = false;
+                    }
+
+                    // Split Fetch button strictly LEFT-TO-RIGHT: [Refresh Fetch | ▾]
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let f_lbl = self.fetch_label.unwrap_or("Fetch");
+                        let (split_rect, main_clicked, caret_clicked) = draw_split_button(
+                            ui,
+                            palette,
+                            Some(IconName::Refresh),
+                            f_lbl,
+                            !self.busy,
+                        );
+                        if main_clicked {
+                            self.fetch_menu_open = false;
+                            self.spawn_git_net_op(
+                                rt,
+                                r.clone(),
+                                sid.to_string(),
+                                0,
+                                "Fetching",
+                                tx.clone(),
+                                ctx.clone(),
+                            );
+                        }
+                        if caret_clicked {
+                            self.fetch_menu_open = !self.fetch_menu_open;
+                            self.branch_menu_open = false;
+                            self.commit_menu_open = false;
+                        }
+
+                        if self.branch_menu_open {
+                            let branches = self.branches.branches.clone();
+                            let mut picked = None;
+                            let dismiss = show_shadow_menu(
+                                ctx,
+                                ui.id().with("branch_shadow_menu"),
+                                ShadowMenuSpec {
+                                    anchor: Pos2::new(b_rect.left(), b_rect.bottom() + 4.0),
+                                    width: 210.0,
+                                    anchor_bottom: false,
+                                },
+                                palette,
+                                |ui| {
+                                    if branches.is_empty() {
                                         ui.label(
                                             RichText::new("No branches available.")
+                                                .size(12.0)
                                                 .color(palette.mute32()),
                                         );
                                     } else {
-                                        for b in &self.branches.branches {
-                                            if ui.selectable_label(b == &cur_branch, b).clicked()
-                                                && b != &cur_branch
-                                            {
-                                                checkout_target = Some(b.clone());
+                                        for br in &branches {
+                                            if shadow_menu_row(
+                                                ui,
+                                                palette,
+                                                br,
+                                                "",
+                                                br == &cur_branch,
+                                            ) {
+                                                picked = Some(br.clone());
                                             }
                                         }
                                     }
-                                });
-                            if let Some(target_branch) = checkout_target {
-                                self.spawn_checkout(
-                                    rt,
-                                    r.clone(),
-                                    sid.to_string(),
-                                    target_branch,
-                                    tx.clone(),
-                                    ctx.clone(),
-                                );
+                                },
+                            );
+                            if let Some(br) = picked {
+                                self.branch_menu_open = false;
+                                if br != cur_branch {
+                                    self.spawn_checkout(
+                                        rt,
+                                        r.clone(),
+                                        sid.to_string(),
+                                        br,
+                                        tx.clone(),
+                                        ctx.clone(),
+                                    );
+                                }
+                            } else if dismiss && !b_resp.clicked() {
+                                self.branch_menu_open = false;
                             }
-                        },
-                    );
+                        }
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Fetch split button matching .split-btn
-                        Frame::new()
-                            .fill(palette.bg2_32())
-                            .stroke(Stroke::new(1.0_f32, palette.line32()))
-                            .corner_radius(CornerRadius::same(5))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                    let f_lbl = self.fetch_label.unwrap_or("Fetch");
-                                    let main_btn = ui.add_enabled(
-                                        !self.busy,
-                                        egui::Button::new(RichText::new(f_lbl).size(12.0))
-                                            .frame(false),
-                                    );
-                                    if main_btn.clicked() {
-                                        self.spawn_git_net_op(
-                                            rt,
-                                            r.clone(),
-                                            sid.to_string(),
-                                            0,
-                                            "Fetching",
-                                            tx.clone(),
-                                            ctx.clone(),
-                                        );
+                        if self.fetch_menu_open {
+                            let mut chosen = None;
+                            let menu_w = 168.0_f32;
+                            let dismiss = show_shadow_menu(
+                                ctx,
+                                ui.id().with("fetch_shadow_menu"),
+                                ShadowMenuSpec {
+                                    anchor: Pos2::new(
+                                        (split_rect.right() - menu_w).max(8.0),
+                                        split_rect.bottom() + 4.0,
+                                    ),
+                                    width: menu_w,
+                                    anchor_bottom: false,
+                                },
+                                palette,
+                                |ui| {
+                                    for (op_id, lbl) in [
+                                        (1u8, "Pull (--ff-only)"),
+                                        (2, "Push"),
+                                        (0, "Fetch remote"),
+                                        (3, "Refresh status"),
+                                    ] {
+                                        if shadow_menu_row(ui, palette, lbl, "", false) {
+                                            chosen = Some(op_id);
+                                        }
                                     }
-                                    ui.menu_button(
-                                        RichText::new("▾").size(11.0).color(palette.mute32()),
-                                        |ui| {
-                                            if ui.button("Pull (--ff-only)").clicked() {
-                                                ui.close_menu();
-                                                self.spawn_git_net_op(
-                                                    rt,
-                                                    r.clone(),
-                                                    sid.to_string(),
-                                                    1,
-                                                    "Pulling",
-                                                    tx.clone(),
-                                                    ctx.clone(),
-                                                );
-                                            }
-                                            if ui.button("Push").clicked() {
-                                                ui.close_menu();
-                                                self.spawn_git_net_op(
-                                                    rt,
-                                                    r.clone(),
-                                                    sid.to_string(),
-                                                    2,
-                                                    "Pushing",
-                                                    tx.clone(),
-                                                    ctx.clone(),
-                                                );
-                                            }
-                                            if ui.button("Fetch remote").clicked() {
-                                                ui.close_menu();
-                                                self.spawn_git_net_op(
-                                                    rt,
-                                                    r.clone(),
-                                                    sid.to_string(),
-                                                    0,
-                                                    "Fetching",
-                                                    tx.clone(),
-                                                    ctx.clone(),
-                                                );
-                                            }
-                                            if ui.button("Refresh status").clicked() {
-                                                ui.close_menu();
-                                                self.spawn_refresh(
-                                                    rt,
-                                                    r.clone(),
-                                                    sid.to_string(),
-                                                    tx.clone(),
-                                                    ctx.clone(),
-                                                );
-                                            }
-                                        },
-                                    );
-                                });
-                            });
+                                },
+                            );
+                            if let Some(op) = chosen {
+                                self.fetch_menu_open = false;
+                                match op {
+                                    0 => self.spawn_git_net_op(
+                                        rt,
+                                        r.clone(),
+                                        sid.to_string(),
+                                        0,
+                                        "Fetching",
+                                        tx.clone(),
+                                        ctx.clone(),
+                                    ),
+                                    1 => self.spawn_git_net_op(
+                                        rt,
+                                        r.clone(),
+                                        sid.to_string(),
+                                        1,
+                                        "Pulling",
+                                        tx.clone(),
+                                        ctx.clone(),
+                                    ),
+                                    2 => self.spawn_git_net_op(
+                                        rt,
+                                        r.clone(),
+                                        sid.to_string(),
+                                        2,
+                                        "Pushing",
+                                        tx.clone(),
+                                        ctx.clone(),
+                                    ),
+                                    _ => self.spawn_refresh(
+                                        rt,
+                                        r.clone(),
+                                        sid.to_string(),
+                                        tx.clone(),
+                                        ctx.clone(),
+                                    ),
+                                }
+                            } else if dismiss && !caret_clicked {
+                                self.fetch_menu_open = false;
+                            }
+                        }
                     });
                 });
             },
@@ -990,9 +1071,10 @@ impl GitDockState {
             },
         );
 
-        // Bottom commitbox height reservation so file list scrolls cleanly above it
-        let commit_h = if self.commit_expanded { 164.0 } else { 108.0 };
-        let list_h = (ui.available_height() - commit_h).max(72.0);
+        // Reserve full #commitbox height cleanly so Commit Tracked | ▾ is never clipped!
+        self.commit_msg_focused = false;
+        let commit_h = if self.commit_expanded { 196.0 } else { 132.0 };
+        let list_h = (ui.available_height() - commit_h).max(64.0);
 
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), list_h),
@@ -1131,7 +1213,10 @@ impl GitDockState {
         );
 
         // #commitbox at bottom of #chg
-        let (cb_rect, _) = ui.allocate_exact_size(ui.available_size_before_wrap(), Sense::hover());
+        let (cb_rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), ui.available_height().max(commit_h)),
+            Sense::hover(),
+        );
         ui.painter().rect_filled(cb_rect, 0, palette.bg32());
         ui.painter().line_segment(
             [
@@ -1144,8 +1229,8 @@ impl GitDockState {
             egui::UiBuilder::new().max_rect(cb_rect.shrink2(Vec2::new(10.0, 8.0))),
             |ui| {
                 ui.vertical(|ui| {
-                    let rows = if self.commit_expanded { 7 } else { 3 };
-                    ui.add(
+                    let rows = if self.commit_expanded { 6 } else { 2 };
+                    let ta_resp = ui.add(
                         TextEdit::multiline(&mut self.commit_msg)
                             .hint_text("Enter commit message")
                             .desired_rows(rows)
@@ -1153,6 +1238,9 @@ impl GitDockState {
                             .frame(false)
                             .font(egui::TextStyle::Monospace),
                     );
+                    if ta_resp.has_focus() {
+                        self.commit_msg_focused = true;
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // Expand commitbox toggle
                         if icons::icon_button(
@@ -1171,55 +1259,63 @@ impl GitDockState {
                     });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        Frame::new()
-                            .fill(palette.bg2_32())
-                            .stroke(Stroke::new(1.0_f32, palette.line32()))
-                            .corner_radius(CornerRadius::same(5))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                    let c_lbl = self.commit_mode.label();
-                                    let commit_clicked = ui
-                                        .add_enabled(
-                                            !self.busy && !self.commit_msg.trim().is_empty(),
-                                            egui::Button::new(
-                                                RichText::new(c_lbl)
-                                                    .size(12.0)
-                                                    .color(palette.fg32()),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked();
-                                    if commit_clicked {
-                                        self.spawn_commit(
-                                            rt,
-                                            r.clone(),
-                                            sid.to_string(),
-                                            tx.clone(),
-                                            ctx.clone(),
-                                        );
+                        let c_lbl = self.commit_mode.label();
+                        let enabled = !self.busy && !self.commit_msg.trim().is_empty();
+                        let (split_rect, main_clicked, caret_clicked) =
+                            draw_split_button(ui, palette, None, c_lbl, enabled);
+                        if main_clicked {
+                            self.commit_menu_open = false;
+                            self.spawn_commit(
+                                rt,
+                                r.clone(),
+                                sid.to_string(),
+                                tx.clone(),
+                                ctx.clone(),
+                            );
+                        }
+                        if caret_clicked {
+                            self.commit_menu_open = !self.commit_menu_open;
+                            self.branch_menu_open = false;
+                            self.fetch_menu_open = false;
+                        }
+                        if self.commit_menu_open {
+                            let mut picked = None;
+                            let menu_w = 248.0_f32;
+                            let dismiss = show_shadow_menu(
+                                ctx,
+                                ui.id().with("commit_shadow_menu"),
+                                ShadowMenuSpec {
+                                    anchor: Pos2::new(
+                                        (split_rect.right() - menu_w).max(8.0),
+                                        split_rect.top() - 4.0,
+                                    ),
+                                    width: menu_w,
+                                    anchor_bottom: true,
+                                },
+                                palette,
+                                |ui| {
+                                    for mode in
+                                        [CommitMode::Tracked, CommitMode::Staged, CommitMode::All]
+                                    {
+                                        if shadow_menu_row(
+                                            ui,
+                                            palette,
+                                            mode.label(),
+                                            mode.hint(),
+                                            self.commit_mode == mode,
+                                        ) {
+                                            picked = Some(mode);
+                                        }
                                     }
-
-                                    ui.menu_button(
-                                        RichText::new("▾").size(11.0).color(palette.mute32()),
-                                        |ui| {
-                                            for mode in [
-                                                CommitMode::Tracked,
-                                                CommitMode::Staged,
-                                                CommitMode::All,
-                                            ] {
-                                                let selected = self.commit_mode == mode;
-                                                let lbl =
-                                                    format!("{}   ({})", mode.label(), mode.hint());
-                                                if ui.selectable_label(selected, lbl).clicked() {
-                                                    self.commit_mode = mode;
-                                                    ui.close_menu();
-                                                }
-                                            }
-                                        },
-                                    );
-                                });
-                            });
+                                },
+                            );
+                            if let Some(m) = picked {
+                                self.commit_mode = m;
+                                self.commit_menu_open = false;
+                            } else if dismiss && !caret_clicked {
+                                self.commit_menu_open = false;
+                            }
+                        }
                     });
                 });
             },
@@ -1360,6 +1456,199 @@ fn split_filename_dir(path: &str) -> (&str, &str) {
             None => (path, ""),
         },
     }
+}
+
+/// Draws a cohesive left-to-right `.split-btn`: `[icon? label | ▾]`.
+fn draw_split_button(
+    ui: &mut egui::Ui,
+    p: &UiPalette,
+    left_icon: Option<IconName>,
+    label: &str,
+    main_enabled: bool,
+) -> (Rect, bool, bool) {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(12.5),
+        p.fg32(),
+    );
+    let icon_pad = if left_icon.is_some() { 18.0 } else { 0.0 };
+    let main_w = galley.size().x + icon_pad + 20.0;
+    let caret_w = 24.0_f32;
+    let total_w = main_w + 1.0 + caret_w;
+    let h = 28.0_f32;
+
+    let (full_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
+    let main_rect = Rect::from_min_size(full_rect.min, Vec2::new(main_w, h));
+    let div_x = main_rect.right();
+    let caret_rect = Rect::from_min_size(
+        Pos2::new(div_x + 1.0, full_rect.top()),
+        Vec2::new(caret_w, h),
+    );
+
+    let main_resp = ui.interact(
+        main_rect,
+        ui.id().with(("split_main", label)),
+        if main_enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let caret_resp = ui.interact(
+        caret_rect,
+        ui.id().with(("split_caret", label)),
+        Sense::click(),
+    );
+
+    let border_col = if main_resp.hovered() || caret_resp.hovered() {
+        p.mute32()
+    } else {
+        p.line32()
+    };
+    ui.painter()
+        .rect_filled(full_rect, CornerRadius::same(5), p.bg2_32());
+    if main_enabled && main_resp.hovered() {
+        ui.painter()
+            .rect_filled(main_rect, CornerRadius::same(4), p.bg3_32());
+    }
+    if caret_resp.hovered() {
+        ui.painter()
+            .rect_filled(caret_rect, CornerRadius::same(4), p.bg3_32());
+    }
+    ui.painter().rect_stroke(
+        full_rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0_f32, border_col),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(div_x, full_rect.top() + 1.0),
+            Pos2::new(div_x, full_rect.bottom() - 1.0),
+        ],
+        Stroke::new(1.0_f32, p.line32()),
+    );
+
+    let text_col = if main_enabled {
+        p.fg32()
+    } else {
+        Color32::from_rgba_unmultiplied(p.mute.r, p.mute.g, p.mute.b, 150)
+    };
+    if let Some(ico) = left_icon {
+        let ir = Rect::from_center_size(
+            Pos2::new(main_rect.left() + 15.0, main_rect.center().y),
+            Vec2::splat(13.0),
+        );
+        icons::draw_icon(ui.painter(), ir, ico, text_col);
+    }
+    let tx = main_rect.left() + if left_icon.is_some() { 26.0 } else { 10.0 };
+    ui.painter().text(
+        Pos2::new(tx, main_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.5),
+        text_col,
+    );
+
+    icons::draw_icon(
+        ui.painter(),
+        Rect::from_center_size(caret_rect.center(), Vec2::splat(11.0)),
+        IconName::ChevronDown,
+        if caret_resp.hovered() {
+            p.fg32()
+        } else {
+            p.mute32()
+        },
+    );
+
+    (full_rect, main_resp.clicked(), caret_resp.clicked())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ShadowMenuSpec {
+    pub anchor: Pos2,
+    pub width: f32,
+    pub anchor_bottom: bool,
+}
+
+/// Anchored popup menu matching `.split-menu` (`bg`, `1px mute`, `6px` radius, `4px 4px 0 acc` shadow).
+pub(crate) fn show_shadow_menu(
+    ctx: &egui::Context,
+    id: egui::Id,
+    spec: ShadowMenuSpec,
+    p: &UiPalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let pivot = if spec.anchor_bottom {
+        egui::Align2::LEFT_BOTTOM
+    } else {
+        egui::Align2::LEFT_TOP
+    };
+    let max_x = (ctx.screen_rect().right() - spec.width - 12.0).max(8.0);
+    let clamped_anchor = Pos2::new(spec.anchor.x.clamp(8.0, max_x), spec.anchor.y.max(8.0));
+    let area_resp = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(clamped_anchor)
+        .pivot(pivot)
+        .show(ctx, |ui| {
+            let shadow_id = id.with("shadow");
+            // Paint crisp 4px solid accent offset shadow behind container when prior rect is cached.
+            if let Some(prev_rect) = ui.data(|d| d.get_temp::<Rect>(shadow_id)) {
+                ui.painter().rect_filled(
+                    prev_rect.translate(Vec2::splat(4.0)),
+                    CornerRadius::same(6),
+                    p.acc32(),
+                );
+            }
+            let frame_resp = Frame::new()
+                .fill(p.bg32())
+                .stroke(Stroke::new(1.0_f32, p.mute32()))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(5))
+                .show(ui, |ui| {
+                    ui.set_min_width(spec.width);
+                    ui.set_max_width(spec.width);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    add_contents(ui);
+                })
+                .response;
+            ui.data_mut(|d| d.insert_temp(shadow_id, frame_resp.rect));
+            frame_resp
+        });
+    area_resp.response.clicked_elsewhere() || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+}
+
+pub(crate) fn shadow_menu_row(
+    ui: &mut egui::Ui,
+    p: &UiPalette,
+    label: &str,
+    hint: &str,
+    selected: bool,
+) -> bool {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.bg3_32());
+    }
+    let lbl_col = if selected { p.acc32() } else { p.fg32() };
+    ui.painter().text(
+        Pos2::new(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.5),
+        lbl_col,
+    );
+    if !hint.is_empty() {
+        ui.painter().text(
+            Pos2::new(rect.right() - 8.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            hint,
+            egui::FontId::monospace(11.0),
+            p.mute32(),
+        );
+    }
+    resp.clicked()
 }
 
 /// Keeps a bounded LRU command history for the bottom command composer.

@@ -33,6 +33,7 @@ pub struct ComposerContext {
 pub struct ComposerOutput {
     pub send: Option<Vec<u8>>,
     pub open_changes: bool,
+    pub has_focus: bool,
 }
 
 #[derive(Default)]
@@ -269,6 +270,7 @@ impl ComposerState {
                         }
 
                         if resp.has_focus() {
+                            out.has_focus = true;
                             let (enter, shift, tab, right_accept, up, down) = ui.input(|i| {
                                 (
                                     i.key_pressed(Key::Enter),

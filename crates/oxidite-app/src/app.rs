@@ -142,6 +142,10 @@ pub struct OxiditeApp {
     settings_tx: std_mpsc::Sender<SettingsBgEvent>,
     ctx: egui::Context,
     logo_tex: TextureHandle,
+    setting_tex: TextureHandle,
+    console_tex: TextureHandle,
+    rib_more_open: bool,
+    text_input_focused: bool,
 
     bootstrap: Option<GatewayBootstrap>,
     rest: Option<RestClient>,
@@ -195,6 +199,18 @@ impl OxiditeApp {
             cc.egui_ctx
                 .load_texture("oxidite-brand-logo", logo_img, TextureOptions::LINEAR);
 
+        let setting_rgba = include_bytes!("../icons/setting-32.rgba");
+        let setting_img = ColorImage::from_rgba_unmultiplied([32, 32], setting_rgba);
+        let setting_tex =
+            cc.egui_ctx
+                .load_texture("oxidite-setting-icon", setting_img, TextureOptions::LINEAR);
+
+        let console_rgba = include_bytes!("../icons/console-32.rgba");
+        let console_img = ColorImage::from_rgba_unmultiplied([32, 32], console_rgba);
+        let console_tex =
+            cc.egui_ctx
+                .load_texture("oxidite-console-icon", console_img, TextureOptions::LINEAR);
+
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("oxidite-rt")
@@ -223,6 +239,10 @@ impl OxiditeApp {
             settings_tx,
             ctx: cc.egui_ctx.clone(),
             logo_tex,
+            setting_tex,
+            console_tex,
+            rib_more_open: false,
+            text_input_focused: false,
             bootstrap: None,
             rest: None,
             gateway_error: None,
@@ -1124,7 +1144,7 @@ impl OxiditeApp {
             self.execute_action(act, ctx);
         }
 
-        if any_modal_open || ctx.wants_keyboard_input() {
+        if any_modal_open || self.text_input_focused {
             return;
         }
         if self.active_pane().is_none_or(|p| p.prompt.is_some()) {
@@ -1185,6 +1205,16 @@ impl OxiditeApp {
 
         ctx.input_mut(|i| {
             i.keys_down.remove(&Key::Tab);
+            i.events.retain(|e| {
+                !matches!(
+                    e,
+                    egui::Event::Key {
+                        key: Key::Tab,
+                        modifiers,
+                        ..
+                    } if !modifiers.ctrl && !modifiers.alt
+                )
+            });
         });
     }
 
@@ -1460,6 +1490,8 @@ impl eframe::App for OxiditeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_messages();
         self.handle_shortcuts_and_input(ctx);
+        // Reset after shortcut/input checks so widgets rendered this frame recompute focus cleanly.
+        self.text_input_focused = false;
 
         if self.last_sessions_poll.elapsed() >= Duration::from_secs(5) {
             self.poll_sessions_now();
@@ -1596,11 +1628,13 @@ impl eframe::App for OxiditeApp {
 
         // 2. Left Sidebar (#side): .side-rail (icons) + Workspaces/Worktree + #act Activity
         if self.show_sidebar && !self.focus_mode {
+            let screen_w = ctx.screen_rect().width().max(640.0);
+            let side_max = (screen_w * 0.32).clamp(220.0, 380.0);
             egui::SidePanel::left("oxidite-side")
                 .resizable(true)
                 .default_width(240.0)
                 .min_width(180.0)
-                .max_width(380.0)
+                .max_width(side_max)
                 .frame(
                     Frame::new()
                         .fill(p.bg32())
@@ -1669,13 +1703,16 @@ impl eframe::App for OxiditeApp {
                                         ctx,
                                     );
                                 }
-                                if icons::icon_button(
+                                if icons::texture_icon_button(
                                     ui,
-                                    IconName::Console,
-                                    Vec2::splat(28.0),
-                                    15.0,
-                                    self.settings.open
-                                        && self.settings.section == SettingsSection::Gateway,
+                                    &self.console_tex,
+                                    icons::TextureIconStyle {
+                                        btn_size: Vec2::splat(28.0),
+                                        icon_px: 16.0,
+                                        pressed: self.settings.open
+                                            && self.settings.section == SettingsSection::Gateway,
+                                        tint_fg: false,
+                                    },
                                     p,
                                     "Gateway & Overview",
                                 )
@@ -1709,13 +1746,17 @@ impl eframe::App for OxiditeApp {
                                             .map(|c| c.display().to_string());
                                         self.new_modal.open_local(cwd.as_deref());
                                     }
-                                    if icons::icon_button(
+                                    if icons::texture_icon_button(
                                         ui,
-                                        IconName::SettingsGear,
-                                        Vec2::splat(28.0),
-                                        15.0,
-                                        self.settings.open
-                                            && self.settings.section == SettingsSection::Appearance,
+                                        &self.setting_tex,
+                                        icons::TextureIconStyle {
+                                            btn_size: Vec2::splat(28.0),
+                                            icon_px: 16.0,
+                                            pressed: self.settings.open
+                                                && self.settings.section
+                                                    == SettingsSection::Appearance,
+                                            tint_fg: true,
+                                        },
                                         p,
                                         "Settings (Ctrl+,)",
                                     )
@@ -1793,11 +1834,13 @@ impl eframe::App for OxiditeApp {
             }
             let g_tx = self.git_tx.clone();
             let mut dock_action = None;
+            let screen_w = ctx.screen_rect().width().max(640.0);
+            let chg_max = (screen_w * 0.36).clamp(240.0, 460.0);
             egui::SidePanel::right("oxidite-chg")
                 .resizable(true)
                 .default_width(275.0)
                 .min_width(220.0)
-                .max_width(460.0)
+                .max_width(chg_max)
                 .frame(
                     Frame::new()
                         .fill(p.bg32())
@@ -1816,6 +1859,7 @@ impl eframe::App for OxiditeApp {
                         ctx,
                     );
                 });
+            self.text_input_focused |= self.git_dock.commit_msg_focused;
             if let Some(GitDockAction::EnsureDiffVisible) = dock_action {
                 self.show_diff_pane = true;
             }
@@ -1823,14 +1867,19 @@ impl eframe::App for OxiditeApp {
 
         // 4. Center-Right Diff & File Viewer (#diffpane / #filepane)
         if (self.show_diff_pane || self.git_dock.file_viewer.open) && !self.focus_mode {
-            let screen_w = ctx.screen_rect().width().max(800.0);
-            let def_w = (screen_w * 0.34).clamp(300.0, 620.0);
+            let screen_w = ctx.screen_rect().width().max(640.0);
+            let reserved = 240.0
+                + if self.show_sidebar { 200.0 } else { 0.0 }
+                + if self.show_git_dock { 240.0 } else { 0.0 };
+            let diff_max = (screen_w - reserved).max(260.0);
+            let diff_min = 240.0_f32.min(diff_max);
+            let def_w = (screen_w * 0.34).clamp(diff_min, diff_max.min(640.0));
             let mut center_action = None;
             egui::SidePanel::right("oxidite-diffpane")
                 .resizable(true)
                 .default_width(def_w)
-                .min_width(240.0)
-                .max_width(900.0)
+                .min_width(diff_min)
+                .max_width(diff_max)
                 .frame(
                     Frame::new()
                         .fill(p.bg32())
@@ -1998,6 +2047,7 @@ impl eframe::App for OxiditeApp {
                         &c_tx,
                         ctx,
                     );
+                    self.text_input_focused |= comp_out.has_focus;
                     if let Some(bytes) = comp_out.send {
                         self.send_to_active(bytes);
                     }
@@ -2463,21 +2513,30 @@ impl OxiditeApp {
     }
 
     fn show_tabbar_contents(&mut self, ui: &mut egui::Ui, rest_rect: Rect, p: &UiPalette) {
+        let rib_more_id = ui.id().with("rib_more_btn");
+        let mut rib_more_rect = Rect::NOTHING;
+        let mut rib_more_clicked = false;
+        let compact_rib = rest_rect.width() < 760.0;
+        let rib_w = if compact_rib { 184.0_f32 } else { 384.0_f32 };
+
         ui.scope_builder(egui::UiBuilder::new().max_rect(rest_rect), |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
 
-                let rib_w = 276.0_f32;
-                let tabs_w = (ui.available_width() - rib_w).max(60.0);
+                let tabs_w = (rest_rect.width() - rib_w).max(60.0);
 
                 ui.allocate_ui_with_layout(
                     Vec2::new(tabs_w, 40.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
+                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                         ui.spacing_mut().item_spacing.x = 0.0;
                         if self.prefs.always_show_tabs || self.tabs.len() > 1 {
                             let mut switch_to = None;
                             let mut close_idx = None;
+                            let n_tabs = self.tabs.len().max(1) as f32;
+                            let tabs_budget = (tabs_w - 36.0).max(48.0);
+                            let tab_w = (tabs_budget / n_tabs).clamp(56.0, 195.0);
                             for (idx, tab) in self.tabs.iter().enumerate() {
                                 let is_active = idx == self.active_tab;
                                 let fp = self.panes.get(&tab.focused_pane);
@@ -2494,8 +2553,6 @@ impl OxiditeApp {
                                     }
                                     LinkState::AuthRequired | LinkState::Closed => p.delbar32(),
                                 };
-                                let tab_w = ((tabs_w - 34.0) / self.tabs.len().max(1) as f32)
-                                    .clamp(112.0, 195.0);
                                 let (t_rect, _) =
                                     ui.allocate_exact_size(Vec2::new(tab_w, 40.0), Sense::hover());
 
@@ -2566,13 +2623,16 @@ impl OxiditeApp {
 
                                 let txt_r = Rect::from_min_max(
                                     Pos2::new(badge_r.right() + 6.0, t_rect.top()),
-                                    Pos2::new(close_r.left() - 2.0, t_rect.bottom()),
+                                    Pos2::new(close_r.left() - 4.0, t_rect.bottom()),
                                 );
+                                let tab_font = egui::FontId::proportional(13.0);
+                                let shown_title =
+                                    fit_text_width(ui, title, &tab_font, txt_r.width());
                                 ui.painter().with_clip_rect(txt_r).text(
                                     Pos2::new(txt_r.left(), t_rect.center().y),
                                     egui::Align2::LEFT_CENTER,
-                                    title,
-                                    egui::FontId::proportional(13.0),
+                                    shown_title,
+                                    tab_font,
                                     if is_active { p.fg32() } else { p.mute32() },
                                 );
 
@@ -2626,7 +2686,9 @@ impl OxiditeApp {
                     },
                 );
 
-                // Right .rib cluster: Find Attach Share | Split Diff Changes | Cmd ? Expand
+                // Right .rib cluster:
+                // Full (>= 760px): Find Attach Share | Split Diff Changes | Cmd ? Expand
+                // Compact (< 760px): Split Diff Changes | ••• Expand
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     ui.add_space(4.0);
@@ -2645,19 +2707,35 @@ impl OxiditeApp {
                         self.execute_action(AppAction::ToggleZoomPane, ui.ctx());
                     }
 
-                    if rib_text_btn(ui, p, "?", self.help_open, "Keyboard shortcuts").clicked() {
-                        self.help_open = !self.help_open;
-                    }
-                    if rib_text_btn(
-                        ui,
-                        p,
-                        "Cmd",
-                        self.composer.visible,
-                        "Toggle Command Composer (Ctrl+Space)",
-                    )
-                    .clicked()
-                    {
-                        self.composer.visible = !self.composer.visible;
+                    if compact_rib {
+                        let more_resp = rib_text_btn(
+                            ui,
+                            p,
+                            "•••",
+                            self.rib_more_open,
+                            "More actions (Find, Attach, Share, Composer, Shortcuts)",
+                        );
+                        rib_more_rect = more_resp.rect;
+                        if more_resp.clicked() {
+                            rib_more_clicked = true;
+                            self.rib_more_open = !self.rib_more_open;
+                        }
+                    } else {
+                        if rib_text_btn(ui, p, "?", self.help_open, "Keyboard shortcuts").clicked()
+                        {
+                            self.help_open = !self.help_open;
+                        }
+                        if rib_text_btn(
+                            ui,
+                            p,
+                            "Cmd",
+                            self.composer.visible,
+                            "Toggle Command Composer (Ctrl+Space)",
+                        )
+                        .clicked()
+                        {
+                            self.composer.visible = !self.composer.visible;
+                        }
                     }
 
                     draw_rib_sep(ui, p);
@@ -2718,48 +2796,140 @@ impl OxiditeApp {
                         self.split_active_pane(SplitAxis::Horizontal);
                     }
 
-                    draw_rib_sep(ui, p);
+                    if !compact_rib {
+                        draw_rib_sep(ui, p);
 
-                    if rib_text_btn(
-                        ui,
-                        p,
-                        "Share",
-                        self.share_modal.open,
-                        "Share live session link",
-                    )
-                    .clicked()
-                    {
-                        self.share_modal.open = true;
-                        self.share_modal.error = None;
-                    }
-                    if rib_text_btn(
-                        ui,
-                        p,
-                        "Attach",
-                        false,
-                        "Attach file or screenshot into terminal",
-                    )
-                    .clicked()
-                    {
-                        self.spawn_native_attach_picker();
-                    }
-                    if rib_text_btn(
-                        ui,
-                        p,
-                        "Find",
-                        self.find_bar.open,
-                        "Search scrollback (Ctrl+Shift+F)",
-                    )
-                    .clicked()
-                    {
-                        self.find_bar.open = !self.find_bar.open;
-                        if self.find_bar.open {
-                            self.find_bar.focus_input = true;
+                        if rib_text_btn(
+                            ui,
+                            p,
+                            "Share",
+                            self.share_modal.open,
+                            "Share live session link",
+                        )
+                        .clicked()
+                        {
+                            self.share_modal.open = true;
+                            self.share_modal.error = None;
+                        }
+                        if rib_text_btn(
+                            ui,
+                            p,
+                            "Attach",
+                            false,
+                            "Attach file or screenshot into terminal",
+                        )
+                        .clicked()
+                        {
+                            self.spawn_native_attach_picker();
+                        }
+                        if rib_text_btn(
+                            ui,
+                            p,
+                            "Find",
+                            self.find_bar.open,
+                            "Search scrollback (Ctrl+Shift+F)",
+                        )
+                        .clicked()
+                        {
+                            self.find_bar.open = !self.find_bar.open;
+                            if self.find_bar.open {
+                                self.find_bar.focus_input = true;
+                            }
                         }
                     }
                 });
             });
         });
+
+        if compact_rib && self.rib_more_open && rib_more_rect != Rect::NOTHING {
+            let mut menu_act = None;
+            let menu_w = 244.0_f32;
+            let close_menu = crate::git_dock::show_shadow_menu(
+                ui.ctx(),
+                rib_more_id,
+                crate::git_dock::ShadowMenuSpec {
+                    anchor: Pos2::new(
+                        (rib_more_rect.right() - menu_w).max(8.0),
+                        rib_more_rect.bottom() + 4.0,
+                    ),
+                    width: menu_w,
+                    anchor_bottom: false,
+                },
+                p,
+                |ui| {
+                    if crate::git_dock::shadow_menu_row(
+                        ui,
+                        p,
+                        "Find in scrollback",
+                        "Ctrl+Shift+F",
+                        self.find_bar.open,
+                    ) {
+                        menu_act = Some(1_u8);
+                    }
+                    if crate::git_dock::shadow_menu_row(
+                        ui,
+                        p,
+                        "Attach file or screenshot",
+                        "Paste",
+                        false,
+                    ) {
+                        menu_act = Some(2);
+                    }
+                    if crate::git_dock::shadow_menu_row(
+                        ui,
+                        p,
+                        "Share live session",
+                        "Link",
+                        self.share_modal.open,
+                    ) {
+                        menu_act = Some(3);
+                    }
+                    if crate::git_dock::shadow_menu_row(
+                        ui,
+                        p,
+                        "Command composer",
+                        "Ctrl+Space",
+                        self.composer.visible,
+                    ) {
+                        menu_act = Some(4);
+                    }
+                    if crate::git_dock::shadow_menu_row(
+                        ui,
+                        p,
+                        "Keyboard shortcuts",
+                        "?",
+                        self.help_open,
+                    ) {
+                        menu_act = Some(5);
+                    }
+                },
+            );
+            if menu_act.is_some() || (close_menu && !rib_more_clicked) {
+                self.rib_more_open = false;
+            }
+            match menu_act {
+                Some(1) => {
+                    self.find_bar.open = !self.find_bar.open;
+                    if self.find_bar.open {
+                        self.find_bar.focus_input = true;
+                    }
+                }
+                Some(2) => self.spawn_native_attach_picker(),
+                Some(3) => {
+                    self.share_modal.open = true;
+                    self.share_modal.error = None;
+                }
+                Some(4) => {
+                    self.composer.visible = !self.composer.visible;
+                }
+                Some(5) => {
+                    self.help_open = !self.help_open;
+                }
+                _ => {}
+            }
+        } else if !compact_rib {
+            self.rib_more_open = false;
+        }
     }
 
     fn show_find_bar(&mut self, ui: &mut egui::Ui, p: &UiPalette) {
@@ -2778,6 +2948,7 @@ impl OxiditeApp {
                         edit.request_focus();
                         self.find_bar.focus_input = false;
                     }
+                    self.text_input_focused |= edit.has_focus();
                     if edit.changed() {
                         self.find_bar.match_idx = 0;
                         let q = self.find_bar.query.clone();
@@ -3369,6 +3540,37 @@ fn draw_rib_sep(ui: &mut egui::Ui, p: &UiPalette) {
         ],
         Stroke::new(1.0_f32, p.line32()),
     );
+}
+
+fn fit_text_width(ui: &egui::Ui, text: &str, font: &egui::FontId, max_w: f32) -> String {
+    if max_w <= 8.0 {
+        return String::new();
+    }
+    let full = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
+    if full.size().x <= max_w {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        let probe = format!("{out}…");
+        let w = ui
+            .painter()
+            .layout_no_wrap(probe, font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        if w > max_w {
+            out.pop();
+            break;
+        }
+    }
+    if out.is_empty() {
+        "…".to_owned()
+    } else {
+        format!("{out}…")
+    }
 }
 
 fn draw_chain_status(
