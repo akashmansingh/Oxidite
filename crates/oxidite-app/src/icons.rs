@@ -417,6 +417,59 @@ pub fn texture_icon_button(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct BoxedPlusStyle {
+    pub size: Vec2,
+    pub fill: Color32,
+    pub border: Color32,
+    pub pressed: bool,
+}
+
+/// Square rounded-border `+` button matching `#new` and `.addtab` in `web/src/style.css`.
+pub fn bordered_plus_button(
+    ui: &mut egui::Ui,
+    style: BoxedPlusStyle,
+    palette: &UiPalette,
+    tooltip: &str,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(style.size, Sense::click());
+    let active = style.pressed || resp.hovered();
+    let fill = if style.pressed {
+        Color32::from_rgba_unmultiplied(palette.acc.r, palette.acc.g, palette.acc.b, 32)
+    } else if resp.hovered() {
+        palette.bg3_32()
+    } else {
+        style.fill
+    };
+    let border = if active {
+        palette.acc32()
+    } else {
+        style.border
+    };
+    let fg = if active {
+        palette.acc32()
+    } else {
+        palette.fg32()
+    };
+
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    }
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(13.0));
+    draw_icon(ui.painter(), icon_rect, IconName::Plus, fg);
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
+}
+
 /// Paints a crisp 16x16 agent or shell badge icon in tab headers and session cards.
 pub fn draw_agent_badge(
     painter: &Painter,

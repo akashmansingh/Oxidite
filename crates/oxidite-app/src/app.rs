@@ -143,9 +143,10 @@ pub struct OxiditeApp {
     ctx: egui::Context,
     logo_tex: TextureHandle,
     setting_tex: TextureHandle,
-    console_tex: TextureHandle,
     rib_more_open: bool,
     text_input_focused: bool,
+    side_w_last: f32,
+    chg_w_last: f32,
 
     bootstrap: Option<GatewayBootstrap>,
     rest: Option<RestClient>,
@@ -205,12 +206,6 @@ impl OxiditeApp {
             cc.egui_ctx
                 .load_texture("oxidite-setting-icon", setting_img, TextureOptions::LINEAR);
 
-        let console_rgba = include_bytes!("../icons/console-32.rgba");
-        let console_img = ColorImage::from_rgba_unmultiplied([32, 32], console_rgba);
-        let console_tex =
-            cc.egui_ctx
-                .load_texture("oxidite-console-icon", console_img, TextureOptions::LINEAR);
-
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("oxidite-rt")
@@ -240,9 +235,10 @@ impl OxiditeApp {
             ctx: cc.egui_ctx.clone(),
             logo_tex,
             setting_tex,
-            console_tex,
             rib_more_open: false,
             text_input_focused: false,
+            side_w_last: 240.0,
+            chg_w_last: 275.0,
             bootstrap: None,
             rest: None,
             gateway_error: None,
@@ -1627,13 +1623,21 @@ impl eframe::App for OxiditeApp {
             });
 
         // 2. Left Sidebar (#side): .side-rail (icons) + Workspaces/Worktree + #act Activity
+        let screen_w = ctx.screen_rect().width().max(640.0);
+        let min_term_w = (screen_w * 0.24).clamp(180.0, 260.0);
         if self.show_sidebar && !self.focus_mode {
-            let screen_w = ctx.screen_rect().width().max(640.0);
-            let side_max = (screen_w * 0.32).clamp(220.0, 380.0);
-            egui::SidePanel::left("oxidite-side")
+            let chg_reserve = if self.show_git_dock {
+                self.chg_w_last.min(screen_w * 0.34).max(170.0)
+            } else {
+                0.0
+            };
+            let side_min = (screen_w * 0.14).clamp(150.0, 180.0);
+            let side_max = (screen_w - min_term_w - chg_reserve)
+                .clamp(side_min, (screen_w * 0.32).clamp(210.0, 380.0));
+            let side_resp = egui::SidePanel::left("oxidite-side")
                 .resizable(true)
                 .default_width(240.0)
-                .min_width(180.0)
+                .min_width(side_min)
                 .max_width(side_max)
                 .frame(
                     Frame::new()
@@ -1642,7 +1646,7 @@ impl eframe::App for OxiditeApp {
                         .stroke(Stroke::new(1.0_f32, p.line32())),
                 )
                 .show(ctx, |ui| {
-                    // .side-rail (40px height)
+                    // .side-rail (40px height): 3 left tabs + Settings + bordered Plus
                     let (rail_r, _) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
                     ui.painter().line_segment(
@@ -1703,38 +1707,17 @@ impl eframe::App for OxiditeApp {
                                         ctx,
                                     );
                                 }
-                                if icons::texture_icon_button(
-                                    ui,
-                                    &self.console_tex,
-                                    icons::TextureIconStyle {
-                                        btn_size: Vec2::splat(28.0),
-                                        icon_px: 16.0,
-                                        pressed: self.settings.open
-                                            && self.settings.section == SettingsSection::Gateway,
-                                        tint_fg: false,
-                                    },
-                                    p,
-                                    "Gateway & Overview",
-                                )
-                                .clicked()
-                                {
-                                    self.settings.open_section(
-                                        SettingsSection::Gateway,
-                                        &self.rt,
-                                        self.rest.as_ref(),
-                                        &self.settings_tx,
-                                        ctx,
-                                    );
-                                }
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    if icons::icon_button(
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if icons::bordered_plus_button(
                                         ui,
-                                        IconName::Plus,
-                                        Vec2::splat(28.0),
-                                        15.0,
-                                        self.new_modal.open,
+                                        icons::BoxedPlusStyle {
+                                            size: Vec2::splat(28.0),
+                                            fill: Color32::TRANSPARENT,
+                                            border: p.mute32(),
+                                            pressed: self.new_modal.open,
+                                        },
                                         p,
                                         "New session (Alt+Shift+N)",
                                     )
@@ -1775,9 +1758,10 @@ impl eframe::App for OxiditeApp {
                         },
                     );
 
-                    // Top body above #act (max ~170px reserved for #act)
-                    let act_reserve = 175.0_f32;
-                    let body_h = (ui.available_height() - act_reserve).max(120.0);
+                    // Top body above #act scales dynamically on short windows
+                    let avail_h = ui.available_height();
+                    let act_reserve = (avail_h * 0.36).clamp(108.0, 175.0);
+                    let body_h = (avail_h - act_reserve).max(96.0);
                     let active_sid = self
                         .active_pane()
                         .and_then(|pane| pane.session_id.map(|id| id.to_string()));
@@ -1814,6 +1798,7 @@ impl eframe::App for OxiditeApp {
                     // Bottom #act section
                     self.show_activity_sidebar(ui, p);
                 });
+            self.side_w_last = side_resp.response.rect.width().max(side_min);
         }
 
         // 3. Right Changes & History Dock (#chg)
@@ -1834,12 +1819,18 @@ impl eframe::App for OxiditeApp {
             }
             let g_tx = self.git_tx.clone();
             let mut dock_action = None;
-            let screen_w = ctx.screen_rect().width().max(640.0);
-            let chg_max = (screen_w * 0.36).clamp(240.0, 460.0);
-            egui::SidePanel::right("oxidite-chg")
+            let side_used = if self.show_sidebar {
+                self.side_w_last
+            } else {
+                0.0
+            };
+            let chg_min = (screen_w * 0.17).clamp(180.0, 220.0);
+            let chg_max = (screen_w - side_used - min_term_w)
+                .clamp(chg_min, (screen_w * 0.36).clamp(230.0, 460.0));
+            let chg_resp = egui::SidePanel::right("oxidite-chg")
                 .resizable(true)
                 .default_width(275.0)
-                .min_width(220.0)
+                .min_width(chg_min)
                 .max_width(chg_max)
                 .frame(
                     Frame::new()
@@ -1859,6 +1850,7 @@ impl eframe::App for OxiditeApp {
                         ctx,
                     );
                 });
+            self.chg_w_last = chg_resp.response.rect.width().max(chg_min);
             self.text_input_focused |= self.git_dock.commit_msg_focused;
             if let Some(GitDockAction::EnsureDiffVisible) = dock_action {
                 self.show_diff_pane = true;
@@ -1867,11 +1859,17 @@ impl eframe::App for OxiditeApp {
 
         // 4. Center-Right Diff & File Viewer (#diffpane / #filepane)
         if (self.show_diff_pane || self.git_dock.file_viewer.open) && !self.focus_mode {
-            let screen_w = ctx.screen_rect().width().max(640.0);
-            let reserved = 240.0
-                + if self.show_sidebar { 200.0 } else { 0.0 }
-                + if self.show_git_dock { 240.0 } else { 0.0 };
-            let diff_max = (screen_w - reserved).max(260.0);
+            let side_used = if self.show_sidebar {
+                self.side_w_last
+            } else {
+                0.0
+            };
+            let chg_used = if self.show_git_dock {
+                self.chg_w_last
+            } else {
+                0.0
+            };
+            let diff_max = (screen_w - side_used - chg_used - min_term_w).max(180.0);
             let diff_min = 240.0_f32.min(diff_max);
             let def_w = (screen_w * 0.34).clamp(diff_min, diff_max.min(640.0));
             let mut center_action = None;
@@ -2191,8 +2189,7 @@ impl OxiditeApp {
                 ui.horizontal_centered(|ui| {
                     ui.label(
                         RichText::new("Workspaces")
-                            .strong()
-                            .size(15.0)
+                            .font(crate::theme_sync::font_bold(15.0))
                             .color(p.fg32()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2255,8 +2252,7 @@ impl OxiditeApp {
                     Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                         ui.label(
                             RichText::new(&group_name)
-                                .strong()
-                                .size(15.0)
+                                .font(crate::theme_sync::font_bold(15.0))
                                 .color(p.fg32()),
                         );
                     });
@@ -2432,8 +2428,7 @@ impl OxiditeApp {
                 ui.horizontal_centered(|ui| {
                     ui.label(
                         RichText::new("Activity")
-                            .strong()
-                            .size(14.0)
+                            .font(crate::theme_sync::font_bold(14.0))
                             .color(p.fg32()),
                     );
                     if !self.activity_log.is_empty() {
@@ -2524,6 +2519,8 @@ impl OxiditeApp {
                 ui.spacing_mut().item_spacing.x = 0.0;
 
                 let tabs_w = (rest_rect.width() - rib_w).max(60.0);
+                let addtab_reserve = 36.0_f32;
+                let tabs_scroll_max = (tabs_w - addtab_reserve).max(20.0);
 
                 ui.allocate_ui_with_layout(
                     Vec2::new(tabs_w, 40.0),
@@ -2535,132 +2532,204 @@ impl OxiditeApp {
                             let mut switch_to = None;
                             let mut close_idx = None;
                             let n_tabs = self.tabs.len().max(1) as f32;
-                            let tabs_budget = (tabs_w - 36.0).max(48.0);
-                            let tab_w = (tabs_budget / n_tabs).clamp(56.0, 195.0);
-                            for (idx, tab) in self.tabs.iter().enumerate() {
-                                let is_active = idx == self.active_tab;
-                                let fp = self.panes.get(&tab.focused_pane);
-                                let title = if self.prefs.use_active_title {
-                                    fp.map_or("shell", |pane| pane.title.as_str())
-                                } else {
-                                    "shell"
-                                };
-                                let link = fp.map_or(LinkState::Closed, |pane| pane.link);
-                                let top_col = match link {
-                                    LinkState::Connected => p.acc32(),
-                                    LinkState::Retrying { .. } | LinkState::Connecting => {
-                                        p.warn32()
-                                    }
-                                    LinkState::AuthRequired | LinkState::Closed => p.delbar32(),
-                                };
-                                let (t_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(tab_w, 40.0), Sense::hover());
+                            let tab_w = (tabs_scroll_max / n_tabs).clamp(92.0, 195.0);
+                            let total_tabs_w = (tab_w * n_tabs).min(tabs_scroll_max);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(total_tabs_w, 40.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                                    ScrollArea::horizontal()
+                                        .id_salt("oxidite-tabs-scroll")
+                                        .scroll_bar_visibility(
+                                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                        )
+                                        .show(ui, |ui| {
+                                            ui.horizontal_centered(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                for (idx, tab) in self.tabs.iter().enumerate() {
+                                                    let is_active = idx == self.active_tab;
+                                                    let fp = self.panes.get(&tab.focused_pane);
+                                                    let title = if self.prefs.use_active_title {
+                                                        fp.map_or("shell", |pane| {
+                                                            pane.title.as_str()
+                                                        })
+                                                    } else {
+                                                        "shell"
+                                                    };
+                                                    let link =
+                                                        fp.map_or(LinkState::Closed, |p| p.link);
+                                                    let top_col = match link {
+                                                        LinkState::Connected => p.acc32(),
+                                                        LinkState::Retrying { .. }
+                                                        | LinkState::Connecting => p.warn32(),
+                                                        LinkState::AuthRequired
+                                                        | LinkState::Closed => p.delbar32(),
+                                                    };
+                                                    let (t_rect, _) = ui.allocate_exact_size(
+                                                        Vec2::new(tab_w, 40.0),
+                                                        Sense::hover(),
+                                                    );
 
-                                let body_r = Rect::from_min_max(
-                                    t_rect.min,
-                                    Pos2::new(t_rect.right() - 26.0, t_rect.bottom()),
-                                );
-                                let body_resp = ui.interact(
-                                    body_r,
-                                    ui.id().with(("tab_btn", idx)),
-                                    Sense::click(),
-                                );
-                                let close_r = Rect::from_center_size(
-                                    Pos2::new(t_rect.right() - 14.0, t_rect.center().y),
-                                    Vec2::splat(20.0),
-                                );
-                                let close_resp = ui.interact(
-                                    close_r,
-                                    ui.id().with(("tab_close", idx)),
-                                    Sense::click(),
-                                );
+                                                    let body_r = Rect::from_min_max(
+                                                        t_rect.min,
+                                                        Pos2::new(
+                                                            t_rect.right() - 26.0,
+                                                            t_rect.bottom(),
+                                                        ),
+                                                    );
+                                                    let body_resp = ui.interact(
+                                                        body_r,
+                                                        ui.id().with(("tab_btn", idx)),
+                                                        Sense::click(),
+                                                    );
+                                                    let close_r = Rect::from_center_size(
+                                                        Pos2::new(
+                                                            t_rect.right() - 14.0,
+                                                            t_rect.center().y,
+                                                        ),
+                                                        Vec2::splat(20.0),
+                                                    );
+                                                    let close_resp = ui.interact(
+                                                        close_r,
+                                                        ui.id().with(("tab_close", idx)),
+                                                        Sense::click(),
+                                                    );
 
-                                if is_active {
-                                    ui.painter().rect_filled(t_rect, 0, p.bg32());
-                                    ui.painter().rect_filled(
-                                        Rect::from_min_size(
-                                            t_rect.min,
-                                            Vec2::new(t_rect.width(), 2.0),
-                                        ),
-                                        0,
-                                        top_col,
-                                    );
-                                } else if body_resp.hovered() || close_resp.hovered() {
-                                    ui.painter().rect_filled(t_rect, 0, p.bg3_32());
-                                }
-                                // Split pair dashed bottom indicator
-                                if tab.tree.leaf_count() > 1 {
-                                    ui.painter().rect_filled(
-                                        Rect::from_min_size(
-                                            Pos2::new(t_rect.left(), t_rect.bottom() - 2.0),
-                                            Vec2::new(t_rect.width(), 2.0),
-                                        ),
-                                        0,
-                                        p.acc2_32(),
-                                    );
-                                }
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(t_rect.right(), t_rect.top()),
-                                        Pos2::new(t_rect.right(), t_rect.bottom()),
-                                    ],
-                                    Stroke::new(1.0_f32, p.line32()),
-                                );
+                                                    if is_active {
+                                                        ui.painter().rect_filled(
+                                                            t_rect,
+                                                            0,
+                                                            p.bg32(),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            Rect::from_min_size(
+                                                                t_rect.min,
+                                                                Vec2::new(t_rect.width(), 2.0),
+                                                            ),
+                                                            0,
+                                                            top_col,
+                                                        );
+                                                    } else if body_resp.hovered()
+                                                        || close_resp.hovered()
+                                                    {
+                                                        ui.painter().rect_filled(
+                                                            t_rect,
+                                                            0,
+                                                            p.bg3_32(),
+                                                        );
+                                                    }
+                                                    // Split pair indicator
+                                                    if tab.tree.leaf_count() > 1 {
+                                                        ui.painter().rect_filled(
+                                                            Rect::from_min_size(
+                                                                Pos2::new(
+                                                                    t_rect.left(),
+                                                                    t_rect.bottom() - 2.0,
+                                                                ),
+                                                                Vec2::new(t_rect.width(), 2.0),
+                                                            ),
+                                                            0,
+                                                            p.acc2_32(),
+                                                        );
+                                                    }
+                                                    ui.painter().line_segment(
+                                                        [
+                                                            Pos2::new(t_rect.right(), t_rect.top()),
+                                                            Pos2::new(
+                                                                t_rect.right(),
+                                                                t_rect.bottom(),
+                                                            ),
+                                                        ],
+                                                        Stroke::new(1.0_f32, p.line32()),
+                                                    );
 
-                                // Agent / Shell logo + label
-                                let badge_r = Rect::from_center_size(
-                                    Pos2::new(t_rect.left() + 18.0, t_rect.center().y),
-                                    Vec2::splat(16.0),
-                                );
-                                icons::draw_agent_badge(
-                                    ui.painter(),
-                                    badge_r,
-                                    fp.and_then(|pane| pane.active_agent.as_deref()),
-                                    fp.and_then(|pane| pane.shell_kind.as_deref()),
-                                    fp.is_some_and(|pane| pane.is_ssh),
-                                    p,
-                                );
+                                                    // Agent / Shell logo + label
+                                                    let badge_r = Rect::from_center_size(
+                                                        Pos2::new(
+                                                            t_rect.left() + 18.0,
+                                                            t_rect.center().y,
+                                                        ),
+                                                        Vec2::splat(16.0),
+                                                    );
+                                                    icons::draw_agent_badge(
+                                                        ui.painter(),
+                                                        badge_r,
+                                                        fp.and_then(|pane| {
+                                                            pane.active_agent.as_deref()
+                                                        }),
+                                                        fp.and_then(|pane| {
+                                                            pane.shell_kind.as_deref()
+                                                        }),
+                                                        fp.is_some_and(|pane| pane.is_ssh),
+                                                        p,
+                                                    );
 
-                                let txt_r = Rect::from_min_max(
-                                    Pos2::new(badge_r.right() + 6.0, t_rect.top()),
-                                    Pos2::new(close_r.left() - 4.0, t_rect.bottom()),
-                                );
-                                let tab_font = egui::FontId::proportional(13.0);
-                                let shown_title =
-                                    fit_text_width(ui, title, &tab_font, txt_r.width());
-                                ui.painter().with_clip_rect(txt_r).text(
-                                    Pos2::new(txt_r.left(), t_rect.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    shown_title,
-                                    tab_font,
-                                    if is_active { p.fg32() } else { p.mute32() },
-                                );
+                                                    let txt_r = Rect::from_min_max(
+                                                        Pos2::new(
+                                                            badge_r.right() + 6.0,
+                                                            t_rect.top(),
+                                                        ),
+                                                        Pos2::new(
+                                                            close_r.left() - 4.0,
+                                                            t_rect.bottom(),
+                                                        ),
+                                                    );
+                                                    let tab_font = if is_active {
+                                                        crate::theme_sync::font_bold(13.0)
+                                                    } else {
+                                                        egui::FontId::proportional(13.0)
+                                                    };
+                                                    let shown_title = fit_text_width(
+                                                        ui,
+                                                        title,
+                                                        &tab_font,
+                                                        txt_r.width(),
+                                                    );
+                                                    ui.painter().with_clip_rect(txt_r).text(
+                                                        Pos2::new(txt_r.left(), t_rect.center().y),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        shown_title,
+                                                        tab_font,
+                                                        if is_active {
+                                                            p.fg32()
+                                                        } else {
+                                                            p.mute32()
+                                                        },
+                                                    );
 
-                                // Close button
-                                if close_resp.hovered() {
-                                    ui.painter().rect_filled(
-                                        close_r,
-                                        CornerRadius::same(4),
-                                        p.bg3_32(),
-                                    );
-                                }
-                                icons::draw_icon(
-                                    ui.painter(),
-                                    Rect::from_center_size(close_r.center(), Vec2::splat(10.0)),
-                                    IconName::Close,
-                                    if close_resp.hovered() {
-                                        p.fg32()
-                                    } else {
-                                        p.mute32()
-                                    },
-                                );
+                                                    // Close button
+                                                    if close_resp.hovered() {
+                                                        ui.painter().rect_filled(
+                                                            close_r,
+                                                            CornerRadius::same(4),
+                                                            p.bg3_32(),
+                                                        );
+                                                    }
+                                                    icons::draw_icon(
+                                                        ui.painter(),
+                                                        Rect::from_center_size(
+                                                            close_r.center(),
+                                                            Vec2::splat(10.0),
+                                                        ),
+                                                        IconName::Close,
+                                                        if close_resp.hovered() {
+                                                            p.fg32()
+                                                        } else {
+                                                            p.mute32()
+                                                        },
+                                                    );
 
-                                if close_resp.clicked() {
-                                    close_idx = Some(idx);
-                                } else if body_resp.clicked() {
-                                    switch_to = Some(idx);
-                                }
-                            }
+                                                    if close_resp.clicked() {
+                                                        close_idx = Some(idx);
+                                                    } else if body_resp.clicked() {
+                                                        switch_to = Some(idx);
+                                                    }
+                                                }
+                                            });
+                                        });
+                                },
+                            );
                             if let Some(i) = switch_to {
                                 self.active_tab = i;
                             }
@@ -2669,13 +2738,16 @@ impl OxiditeApp {
                             }
                         }
 
-                        // '+' addtab button
-                        if icons::icon_button(
+                        // '+' addtab button (.addtab): square rounded bordered button
+                        ui.add_space(5.0);
+                        if icons::bordered_plus_button(
                             ui,
-                            IconName::Plus,
-                            Vec2::new(32.0, 32.0),
-                            15.0,
-                            false,
+                            icons::BoxedPlusStyle {
+                                size: Vec2::splat(26.0),
+                                fill: p.bg2_32(),
+                                border: p.line32(),
+                                pressed: false,
+                            },
                             p,
                             "New quick shell tab (Ctrl+Shift+T)",
                         )
@@ -3298,12 +3370,15 @@ impl OxiditeApp {
         let mut create_now = false;
         let mut revoke_tok: Option<String> = None;
 
+        let sr = ctx.screen_rect();
+        let share_w = (sr.width() - 32.0).clamp(320.0, 440.0);
+        let share_h = (sr.height() - 36.0).clamp(260.0, 340.0);
         egui::Window::new("Share session")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([440.0, 340.0])
+            .fixed_size([share_w, share_h])
             .frame(
                 Frame::window(&ctx.style())
                     .fill(p.bg32())
@@ -3435,12 +3510,15 @@ impl OxiditeApp {
             return;
         }
         let mut close = false;
+        let sr = ctx.screen_rect();
+        let help_w = (sr.width() - 32.0).clamp(320.0, 460.0);
+        let help_h = (sr.height() - 36.0).clamp(260.0, 380.0);
         egui::Window::new("Keyboard shortcuts")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([460.0, 380.0])
+            .fixed_size([help_w, help_h])
             .frame(
                 Frame::window(&ctx.style())
                     .fill(p.bg32())

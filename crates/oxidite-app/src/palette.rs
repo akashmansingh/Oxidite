@@ -103,12 +103,15 @@ impl PaletteState {
         }
 
         let mut picked = None;
+        let sr = ctx.screen_rect();
+        let pal_w = (sr.width() - 32.0).clamp(320.0, 560.0);
+        let pal_h = (sr.height() - 96.0).clamp(240.0, 380.0);
         egui::Window::new("Command Palette")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, [0.0, 64.0])
-            .fixed_size([560.0, 380.0])
+            .fixed_size([pal_w, pal_h])
             .frame(
                 Frame::window(&ctx.style())
                     .fill(p.bg32())
@@ -131,7 +134,7 @@ impl PaletteState {
 
                 ScrollArea::vertical()
                     .id_salt("oxidite-palette-list")
-                    .max_height(310.0)
+                    .max_height((pal_h - 68.0).max(160.0))
                     .show(ui, |ui| {
                         if filtered.is_empty() {
                             ui.centered_and_justified(|ui| {

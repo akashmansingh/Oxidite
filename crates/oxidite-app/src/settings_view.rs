@@ -505,12 +505,21 @@ impl SettingsViewState {
         let mut reset_clicked = false;
         let mut done_clicked = false;
 
+        let sr = ctx.screen_rect();
+        let win_w = (sr.width() - 32.0).clamp(480.0, 880.0);
+        let win_h = (sr.height() - 40.0).clamp(360.0, 620.0);
+        let nav_w = if win_w < 680.0 { 164.0 } else { 210.0 };
+
         egui::Window::new("Settings")
             .open(&mut open_flag)
             .collapsible(false)
             .resizable(true)
-            .default_size([880.0, 620.0])
-            .min_size([660.0, 480.0])
+            .default_size([win_w, win_h])
+            .min_size([460.0, 340.0])
+            .max_size([
+                (sr.width() - 20.0).max(460.0),
+                (sr.height() - 24.0).max(340.0),
+            ])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(
                 Frame::window(&ctx.style())
@@ -526,9 +535,9 @@ impl SettingsViewState {
                         .fill(side_bg)
                         .inner_margin(Margin::same(14))
                         .show(ui, |ui| {
-                            ui.set_min_width(210.0);
-                            ui.set_max_width(210.0);
-                            ui.set_min_height(575.0);
+                            ui.set_min_width(nav_w);
+                            ui.set_max_width(nav_w);
+                            ui.set_min_height((win_h - 32.0).clamp(300.0, 588.0));
 
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
@@ -600,11 +609,14 @@ impl SettingsViewState {
 
                                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                                     ui.add_space(4.0);
+                                    let btn_w = (nav_w - 28.0).max(110.0);
                                     let done_btn = egui::Button::new(
-                                        RichText::new("Done").strong().color(palette.bg32()),
+                                        RichText::new("Done")
+                                            .font(crate::theme_sync::font_bold(13.0))
+                                            .color(palette.bg32()),
                                     )
                                     .fill(fg)
-                                    .min_size(Vec2::new(182.0, 32.0));
+                                    .min_size(Vec2::new(btn_w, 32.0));
                                     if ui.add(done_btn).clicked() {
                                         done_clicked = true;
                                     }
@@ -614,7 +626,7 @@ impl SettingsViewState {
                                     )
                                     .fill(Color32::TRANSPARENT)
                                     .stroke(Stroke::new(1.0_f32, palette.mute32()))
-                                    .min_size(Vec2::new(182.0, 30.0));
+                                    .min_size(Vec2::new(btn_w, 30.0));
                                     if ui.add(reset_btn).clicked() {
                                         reset_clicked = true;
                                     }
