@@ -226,6 +226,12 @@ fn fc_match_font(pattern: &str) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
+/// Returns a bold proportional `FontId` backed by `"ui-bold"` (falling back to regular proportional).
+#[must_use]
+pub fn font_bold(size: f32) -> egui::FontId {
+    egui::FontId::new(size, FontFamily::Name(Arc::from("ui-bold")))
+}
+
 #[cfg(target_os = "linux")]
 fn linux_fallback_regular() -> Option<Vec<u8>> {
     fc_match_font("sans-serif:style=Regular")
@@ -233,6 +239,19 @@ fn linux_fallback_regular() -> Option<Vec<u8>> {
 
 #[cfg(not(target_os = "linux"))]
 fn linux_fallback_regular() -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_fallback_bold() -> Option<Vec<u8>> {
+    fc_match_font("sans-serif:style=Bold")
+        .or_else(|| fc_match_font("sans-serif:style=SemiBold"))
+        .or_else(|| fc_match_font("Ubuntu:style=Bold"))
+        .or_else(|| fc_match_font("DejaVu Sans:style=Bold"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_fallback_bold() -> Option<Vec<u8>> {
     None
 }
 
@@ -265,6 +284,18 @@ pub fn install_fonts(ctx: &egui::Context) {
     ])
     .or_else(linux_fallback_regular);
 
+    let bold = first_readable(&[
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\seguisb.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/usr/share/fonts/truetype/inter/Inter-Bold.ttf",
+        "/usr/share/fonts/opentype/inter/Inter-Bold.otf",
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ])
+    .or_else(linux_fallback_bold);
+
     let mono = first_readable(&[
         r"C:\Windows\Fonts\CascadiaMono.ttf",
         r"C:\Windows\Fonts\consola.ttf",
@@ -289,6 +320,22 @@ pub fn install_fonts(ctx: &egui::Context) {
             .or_default()
             .insert(0, "oxidite-ui".into());
     }
+    let mut bold_chain = Vec::new();
+    if let Some(bytes) = bold {
+        fonts.font_data.insert(
+            "oxidite-ui-bold".into(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        bold_chain.push("oxidite-ui-bold".to_owned());
+    }
+    if let Some(prop_list) = fonts.families.get(&FontFamily::Proportional) {
+        for f in prop_list {
+            bold_chain.push(f.clone());
+        }
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name(Arc::from("ui-bold")), bold_chain);
     if let Some(bytes) = mono {
         fonts
             .font_data
@@ -369,6 +416,20 @@ pub fn apply_web_palette_visuals(ctx: &egui::Context, p: &UiPalette) {
         s.spacing.button_padding = Vec2::new(8.0, 4.0);
         s.spacing.scroll.bar_width = 7.0;
         s.spacing.scroll.floating = true;
+        s.text_styles.insert(
+            egui::TextStyle::Body,
+            egui::FontId::new(13.5, FontFamily::Proportional),
+        );
+        s.text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::new(12.5, FontFamily::Proportional),
+        );
+        s.text_styles
+            .insert(egui::TextStyle::Heading, font_bold(16.0));
+        s.text_styles.insert(
+            egui::TextStyle::Monospace,
+            egui::FontId::new(12.5, FontFamily::Monospace),
+        );
     });
 }
 
