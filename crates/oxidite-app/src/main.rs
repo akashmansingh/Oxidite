@@ -1,9 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod composer;
 mod gateway;
+mod git_dock;
+mod host_control;
 mod input;
 mod linux_desktop;
+mod palette;
+mod qr;
+mod settings_view;
+mod split_tree;
+mod ssh_modal;
+mod tailscale_install;
 mod terminal_view;
 mod theme_sync;
 
@@ -26,8 +35,8 @@ fn main() -> eframe::Result {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([640.0, 420.0])
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([720.0, 460.0])
             .with_title("Oxidite")
             .with_app_id(linux_desktop::APP_ID)
             .with_icon(Arc::new(load_app_icon())),
