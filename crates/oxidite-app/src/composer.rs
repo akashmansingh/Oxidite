@@ -179,16 +179,20 @@ impl ComposerState {
                         });
                     }
 
-                    // Flat borderless prompt editor + inline muted ghost hint
+                    // Flat borderless prompt editor + subtle accent bar (no emoji/glyph prefix)
                     ui.horizontal(|ui| {
                         let prompt_col = if session_healthy {
                             palette.acc2_32()
                         } else {
                             palette.warn32()
                         };
-                        let (pr_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                        icons::draw_icon(ui.painter(), pr_rect, IconName::Prompt, prompt_col);
+                        let (bar_r, _) =
+                            ui.allocate_exact_size(Vec2::new(3.0, 18.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(bar_r.center(), Vec2::new(2.0, 14.0)),
+                            CornerRadius::same(1),
+                            prompt_col,
+                        );
 
                         let ed_w = ui.available_width().max(120.0);
                         let resp = ui.add_sized(
