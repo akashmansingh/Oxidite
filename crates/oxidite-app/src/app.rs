@@ -543,10 +543,24 @@ impl OxiditeApp {
             return;
         };
         let target_pane = tab.focused_pane;
-        let cur_size = self
+        let (cur_size, cur_cwd) = self
             .panes
             .get(&target_pane)
-            .map_or(self.measured_term_size, |p| p.canvas.current_size());
+            .map(|p| {
+                (
+                    p.canvas.current_size(),
+                    (!p.is_ssh)
+                        .then(|| {
+                            p.canvas
+                                .terminal
+                                .cwd
+                                .as_ref()
+                                .map(|c| c.display().to_string())
+                        })
+                        .flatten(),
+                )
+            })
+            .unwrap_or((self.measured_term_size, None));
         let half_size = match axis {
             SplitAxis::Horizontal => TermSize {
                 rows: cur_size.rows,
@@ -557,15 +571,20 @@ impl OxiditeApp {
                 cols: cur_size.cols,
             },
         };
+        let label = cur_cwd
+            .as_deref()
+            .and_then(|c| c.rsplit(['/', '\\']).find(|s| !s.is_empty()))
+            .unwrap_or("shell")
+            .to_owned();
         let Some(new_pane_id) = self.spawn_pane(
             SessionTarget::Create {
                 backend: BackendSpec::LocalPty {
                     shell: None,
-                    cwd: None,
+                    cwd: cur_cwd,
                 },
                 size: half_size,
             },
-            "shell",
+            &label,
             half_size,
         ) else {
             return;
@@ -3669,6 +3688,7 @@ impl OxiditeApp {
                 rect
             };
             let mut pane_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+            pane_ui.set_clip_rect(inner_rect);
 
             if let Some(ref err) = pane.error_banner {
                 Frame::new()
@@ -3777,6 +3797,7 @@ impl OxiditeApp {
                     .map(|c| c.display().to_string());
                 let banner_act = pane.blocks.show(
                     &mut pane_ui,
+                    pane_id,
                     p,
                     &self.vt_theme,
                     &self.icon_atlas,

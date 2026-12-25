@@ -333,8 +333,10 @@ fn strip_prefix_home_win(path: &str) -> Option<&str> {
 }
 
 /// Renders the project overview banner inside the terminal area and returns any clicked action.
+#[allow(clippy::too_many_arguments)]
 pub fn show_project_banner(
     ui: &mut egui::Ui,
+    pane_id: u64,
     palette: &UiPalette,
     report: Option<&ProjectReport>,
     loading: bool,
@@ -676,7 +678,7 @@ pub fn show_project_banner(
                 );
                 ui.add_space(4.0);
 
-                egui::Grid::new("oxidite-proj-report-kv")
+                egui::Grid::new(("oxidite-proj-report-kv", pane_id))
                     .num_columns(2)
                     .spacing([22.0, 5.0])
                     .show(ui, |ui| {

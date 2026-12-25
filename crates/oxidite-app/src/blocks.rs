@@ -339,6 +339,7 @@ impl CommandBlockList {
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
+        pane_id: u64,
         p: &UiPalette,
         vt_theme: &Theme,
         atlas: &IconAtlas,
@@ -356,7 +357,7 @@ impl CommandBlockList {
             .rect_filled(rect, CornerRadius::ZERO, to_color32(vt_theme.background));
 
         let mut scroll_area = ScrollArea::vertical()
-            .id_salt("oxidite-blocks-scroll")
+            .id_salt(("oxidite-blocks-scroll", pane_id))
             .auto_shrink([false, false]);
         if self.scroll_to_top_req {
             self.scroll_to_top_req = false;
@@ -370,6 +371,7 @@ impl CommandBlockList {
             if !banner_dismissed {
                 banner_action = project_banner::show_project_banner(
                     ui,
+                    pane_id,
                     p,
                     report,
                     loading_scan,
@@ -550,7 +552,7 @@ impl CommandBlockList {
         );
         let draw_jump =
             |btn_r: Rect, id_salt: &str, tex: &egui::TextureHandle, tip: &str| -> bool {
-                let resp = ui.interact(btn_r, ui.id().with(id_salt), Sense::click());
+                let resp = ui.interact(btn_r, ui.id().with((id_salt, pane_id)), Sense::click());
                 let fill = if resp.hovered() {
                     p.bg3_32()
                 } else {
