@@ -6,7 +6,8 @@ use crate::git_dock::push_history;
 use crate::icons::{self, IconName};
 use crate::web_themes::UiPalette;
 use eframe::egui::{
-    self, CornerRadius, Frame, Key, Margin, Pos2, Rect, RichText, Sense, Stroke, TextEdit, Vec2,
+    self, Color32, CornerRadius, Frame, Key, Margin, Pos2, Rect, RichText, Sense, Stroke, TextEdit,
+    Vec2,
 };
 use oxidite_client::{CompleteResponse, CompletionItem, RestClient};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -45,6 +46,7 @@ pub struct ComposerOutput {
     pub submitted_cmd: Option<String>,
     pub open_changes: bool,
     pub has_focus: bool,
+    pub changed: bool,
 }
 
 pub struct ComposerState {
@@ -62,6 +64,7 @@ pub struct ComposerState {
     pub last_typed_at: Option<Instant>,
     pub pending_live: bool,
     pub last_live_query: String,
+    pub request_focus: bool,
 }
 
 impl Default for ComposerState {
@@ -81,11 +84,16 @@ impl Default for ComposerState {
             last_typed_at: None,
             pending_live: false,
             last_live_query: String::new(),
+            request_focus: true,
         }
     }
 }
 
 impl ComposerState {
+    #[must_use]
+    pub fn editor_id(pane_id: u64) -> egui::Id {
+        egui::Id::new(("oxidite-composer-editor", pane_id))
+    }
     /// Increments frequency counts for submitted command, verb, first two-word pair, and tokens.
     pub fn record_frequency(&mut self, cmd: &str) {
         let trimmed = cmd.trim();
@@ -376,6 +384,7 @@ impl ComposerState {
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
+        pane_id: u64,
         palette: &UiPalette,
         context: &ComposerContext,
         session_id: Option<&str>,
@@ -390,9 +399,9 @@ impl ComposerState {
             return out;
         }
 
-        // Top 1px border + bg2 composer surface matching `.composer`
+        // Top 1px border + pitch-black stage-matched surface (`palette.bg32()`)
         let frame_resp = Frame::new()
-            .fill(palette.bg2_32())
+            .fill(palette.bg32())
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.vertical(|ui| {
@@ -423,22 +432,12 @@ impl ComposerState {
                         });
                     }
 
-                    // Flat borderless prompt editor + subtle accent bar (no emoji/glyph prefix)
+                    // Flat pitch-black prompt editor (no left accent bar)
                     ui.horizontal(|ui| {
-                        let prompt_col = if session_healthy {
-                            palette.acc2_32()
-                        } else {
-                            palette.warn32()
-                        };
-                        let (bar_r, _) =
-                            ui.allocate_exact_size(Vec2::new(3.0, 18.0), Sense::hover());
-                        ui.painter().rect_filled(
-                            Rect::from_center_size(bar_r.center(), Vec2::new(2.0, 14.0)),
-                            CornerRadius::same(1),
-                            prompt_col,
-                        );
-
-                        let ed_id = ui.id().with("composer-text-edit");
+                        let ed_id = Self::editor_id(pane_id);
+                        if std::mem::take(&mut self.request_focus) {
+                            ctx.memory_mut(|m| m.request_focus(ed_id));
+                        }
                         let was_focused = ctx.memory(|m| m.focused() == Some(ed_id));
                         if was_focused {
                             ctx.memory_mut(|m| {
@@ -515,15 +514,22 @@ impl ComposerState {
                         }
 
                         let ed_w = ui.available_width().max(120.0);
+                        let hint = if session_healthy {
+                            "Run a command"
+                        } else {
+                            "Reconnecting session..."
+                        };
                         let resp = ui.add_sized(
                             Vec2::new(ed_w, 22.0),
                             TextEdit::multiline(&mut self.buffer)
                                 .id(ed_id)
                                 .desired_rows(1)
-                                .hint_text("Run a command")
+                                .hint_text(hint)
                                 .frame(false)
+                                .lock_focus(true)
                                 .font(egui::TextStyle::Monospace),
                         );
+                        out.changed = resp.changed();
                         if resp.changed() {
                             self.history_cursor = None;
                             if self.buffer.is_empty() || self.buffer.contains('\n') {
@@ -799,7 +805,7 @@ impl ComposerState {
                 });
             if let Some(i) = pick {
                 let applied = self.apply_completion(i);
-                let ed_id = ui.id().with("composer-text-edit");
+                let ed_id = Self::editor_id(pane_id);
                 sync_cursor_to_end(ctx, ed_id, &self.buffer);
                 ctx.memory_mut(|m| m.request_focus(ed_id));
                 if applied.is_some_and(|v| v.ends_with(['/', '\\'])) {
@@ -848,15 +854,22 @@ fn draw_chip(
     green_branch: bool,
     clickable: bool,
 ) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(
-        text.to_string(),
-        egui::FontId::monospace(11.0),
-        if green_branch {
-            palette.addbar32()
-        } else {
-            palette.fg32()
-        },
-    );
+    let base_rgb = if green_branch {
+        palette.addbar
+    } else {
+        palette.acc
+    };
+    let fg_col = if palette.is_dark {
+        UiPalette::mix(base_rgb, palette.fg, 0.72)
+    } else {
+        UiPalette::c32(base_rgb)
+    };
+    let fill_col = Color32::from_rgba_unmultiplied(base_rgb.r, base_rgb.g, base_rgb.b, 28);
+    let border_col = Color32::from_rgba_unmultiplied(base_rgb.r, base_rgb.g, base_rgb.b, 125);
+
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_string(), egui::FontId::monospace(11.0), fg_col);
     let w = (galley.size().x + 28.0).min(ui.available_width().max(80.0));
     let sense = if clickable {
         Sense::click()
@@ -865,16 +878,16 @@ fn draw_chip(
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), sense);
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(5), palette.bg3_32());
+        .rect_filled(rect, CornerRadius::same(6), fill_col);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(5),
+        CornerRadius::same(6),
         Stroke::new(
             1.0_f32,
             if clickable && resp.hovered() {
-                palette.mute32()
+                fg_col
             } else {
-                palette.line32()
+                border_col
             },
         ),
         egui::StrokeKind::Inside,
@@ -883,22 +896,13 @@ fn draw_chip(
         Pos2::new(rect.left() + 11.0, rect.center().y),
         Vec2::splat(11.0),
     );
-    icons::draw_icon(
-        ui.painter(),
-        ico_rect,
-        icon_name,
-        if green_branch {
-            palette.addbar32()
-        } else {
-            palette.mute32()
-        },
-    );
+    icons::draw_icon(ui.painter(), ico_rect, icon_name, fg_col);
     ui.painter()
         .with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)))
         .galley(
             Pos2::new(rect.left() + 21.0, rect.center().y - galley.size().y * 0.5),
             galley,
-            palette.fg32(),
+            fg_col,
         );
     if clickable {
         resp.on_hover_text("Show changes")
@@ -916,12 +920,23 @@ fn draw_changes_chip(
 ) -> egui::Response {
     let mut job = egui::text::LayoutJob::default();
     let font = egui::FontId::monospace(11.0);
+    let accent_count = UiPalette::mix(palette.warn, palette.fg, 0.65);
+    let add_col = if palette.is_dark {
+        UiPalette::mix(palette.addbar, palette.fg, 0.78)
+    } else {
+        palette.addbar32()
+    };
+    let del_col = if palette.is_dark {
+        UiPalette::mix(palette.delbar, palette.fg, 0.78)
+    } else {
+        palette.delbar32()
+    };
     job.append(
         &format!("{files} "),
         0.0,
         egui::TextFormat {
             font_id: font.clone(),
-            color: palette.fg32(),
+            color: accent_count,
             ..Default::default()
         },
     );
@@ -939,7 +954,7 @@ fn draw_changes_chip(
         0.0,
         egui::TextFormat {
             font_id: font.clone(),
-            color: palette.addbar32(),
+            color: add_col,
             ..Default::default()
         },
     );
@@ -948,24 +963,33 @@ fn draw_changes_chip(
         0.0,
         egui::TextFormat {
             font_id: font,
-            color: palette.delbar32(),
+            color: del_col,
             ..Default::default()
         },
     );
     let galley = ui.painter().layout_job(job);
     let w = (galley.size().x + 28.0).min(ui.available_width().max(80.0));
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+    let glow_rgb = if del > 0 && add == 0 {
+        palette.delbar
+    } else if add > 0 {
+        palette.acc2
+    } else {
+        palette.warn
+    };
+    let fill_col = Color32::from_rgba_unmultiplied(glow_rgb.r, glow_rgb.g, glow_rgb.b, 26);
+    let border_col = Color32::from_rgba_unmultiplied(glow_rgb.r, glow_rgb.g, glow_rgb.b, 120);
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(5), palette.bg3_32());
+        .rect_filled(rect, CornerRadius::same(6), fill_col);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(5),
+        CornerRadius::same(6),
         Stroke::new(
             1.0_f32,
             if resp.hovered() {
-                palette.mute32()
+                accent_count
             } else {
-                palette.line32()
+                border_col
             },
         ),
         egui::StrokeKind::Inside,
@@ -974,7 +998,7 @@ fn draw_changes_chip(
         Pos2::new(rect.left() + 11.0, rect.center().y),
         Vec2::splat(11.0),
     );
-    icons::draw_icon(ui.painter(), ico_rect, IconName::File, palette.mute32());
+    icons::draw_icon(ui.painter(), ico_rect, IconName::File, accent_count);
     ui.painter()
         .with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)))
         .galley(

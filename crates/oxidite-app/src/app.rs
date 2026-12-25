@@ -1177,6 +1177,16 @@ impl OxiditeApp {
                 }
             }
             AppAction::PasteClipboard => {
+                let active_is_raw = self.active_pane().is_some_and(|pane| {
+                    pane.raw_override || pane.canvas.alt_screen() || pane.active_agent.is_some()
+                }) || !self.composer.visible;
+                if !active_is_raw
+                    && !self.find_bar.open
+                    && !self.git_dock.commit_msg_focused
+                    && let Some(pid) = self.active_pane_id()
+                {
+                    ctx.memory_mut(|m| m.request_focus(ComposerState::editor_id(pid)));
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             }
             AppAction::NewTab => self.spawn_local_tab(),
@@ -1236,6 +1246,7 @@ impl OxiditeApp {
                     if currently_raw {
                         pane.raw_override = false;
                         self.composer.visible = true;
+                        self.composer.request_focus = true;
                         pane.blocks.sync_from_terminal(&pane.canvas);
                     } else {
                         pane.raw_override = true;
@@ -1350,6 +1361,30 @@ impl OxiditeApp {
             return;
         }
         if self.active_pane().is_none_or(|p| p.prompt.is_some()) {
+            return;
+        }
+
+        let active_is_raw = self.active_pane().is_some_and(|pane| {
+            pane.raw_override || pane.canvas.alt_screen() || pane.active_agent.is_some()
+        }) || !self.composer.visible;
+        if !active_is_raw {
+            // In Blocks mode only the Composer accepts normal typing; never leak stray keys to the raw PTY.
+            let typed_for_composer = !had_action
+                && !self.find_bar.open
+                && !self.git_dock.commit_msg_focused
+                && events.iter().any(|ev| match ev {
+                    egui::Event::Text(t) => !t.chars().all(char::is_control),
+                    egui::Event::Key {
+                        key: Key::Backspace,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => !modifiers.ctrl && !modifiers.alt,
+                    _ => false,
+                });
+            if typed_for_composer && let Some(pid) = self.active_pane_id() {
+                ctx.memory_mut(|m| m.request_focus(ComposerState::editor_id(pid)));
+            }
             return;
         }
 
@@ -2231,8 +2266,10 @@ impl eframe::App for OxiditeApp {
                     let c_tx = self.composer_tx.clone();
                     let mut comp_ui = ui.new_child(egui::UiBuilder::new().max_rect(comp_rect));
                     comp_ui.set_clip_rect(comp_rect);
+                    let comp_pid = self.active_pane_id().unwrap_or(0);
                     let comp_out = self.composer.show(
                         &mut comp_ui,
+                        comp_pid,
                         p,
                         &c_ctx,
                         active_sid.as_deref(),
