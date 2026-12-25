@@ -95,9 +95,9 @@ pub fn show_top_ribbon(
                 // Left rail controls aligned flush over #side when visible
                 let rail_w = if model.show_sidebar && !model.focus_mode {
                     let reserve = if cfg!(target_os = "macos") { 68.0 } else { 0.0 };
-                    (model.side_w_last - reserve).max(168.0)
+                    (model.side_w_last - reserve).max(176.0)
                 } else {
-                    80.0
+                    94.0
                 };
 
                 let (rail_r, _) = ui.allocate_exact_size(
@@ -111,137 +111,144 @@ pub fn show_top_ribbon(
                     tb_r.bottom(),
                     p,
                 );
-                ui.scope_builder(
-                    egui::UiBuilder::new().max_rect(rail_r.shrink2(Vec2::new(8.0, 0.0))),
-                    |ui| {
-                        ui.horizontal_centered(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if model.show_sidebar && !model.focus_mode {
-                                if icons::icon_button(
-                                    ui,
-                                    IconName::Sessions,
-                                    Vec2::splat(28.0),
-                                    15.0,
-                                    model.left_rail == LeftRailTab::Workspaces,
-                                    p,
-                                    "Workspaces",
-                                )
-                                .clicked()
-                                {
-                                    action =
-                                        Some(TopRibbonAction::SetLeftRail(LeftRailTab::Workspaces));
-                                }
-                                if icons::icon_button(
-                                    ui,
-                                    IconName::Folder,
-                                    Vec2::splat(28.0),
-                                    15.0,
-                                    model.left_rail == LeftRailTab::Worktree,
-                                    p,
-                                    "Files / Worktree",
-                                )
-                                .clicked()
-                                {
-                                    action =
-                                        Some(TopRibbonAction::SetLeftRail(LeftRailTab::Worktree));
-                                }
-                                if icons::icon_button(
-                                    ui,
-                                    IconName::Devices,
-                                    Vec2::splat(28.0),
-                                    15.0,
-                                    model.settings_open
-                                        && model.settings_section == SettingsSection::Devices,
-                                    p,
-                                    "Machines & paired devices",
-                                )
-                                .clicked()
-                                {
-                                    action = Some(TopRibbonAction::OpenSettings(
-                                        SettingsSection::Devices,
-                                    ));
-                                }
-
-                                // Draggable gap inside left rail
-                                let gap_w = (ui.available_width() - 68.0).max(0.0);
-                                if gap_w > 4.0 {
-                                    let (_, drag_r) = ui.allocate_exact_size(
-                                        Vec2::new(gap_w, DesignTokens::TOP_RIBBON_H),
-                                        Sense::click_and_drag(),
-                                    );
-                                    if drag_r.drag_started() {
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                                    }
-                                    if drag_r.double_clicked() {
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
-                                            !is_max,
-                                        ));
-                                    }
-                                }
+                let rail_inner = Rect::from_min_max(
+                    Pos2::new(rail_r.left() + 8.0, rail_r.top()),
+                    Pos2::new(
+                        (rail_r.right() - 12.0).max(rail_r.left() + 16.0),
+                        rail_r.bottom(),
+                    ),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rail_inner), |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if model.show_sidebar && !model.focus_mode {
+                            if icons::icon_button(
+                                ui,
+                                IconName::Sessions,
+                                Vec2::splat(28.0),
+                                15.0,
+                                model.left_rail == LeftRailTab::Workspaces,
+                                p,
+                                "Workspaces",
+                            )
+                            .clicked()
+                            {
+                                action =
+                                    Some(TopRibbonAction::SetLeftRail(LeftRailTab::Workspaces));
+                            }
+                            if icons::icon_button(
+                                ui,
+                                IconName::Folder,
+                                Vec2::splat(28.0),
+                                15.0,
+                                model.left_rail == LeftRailTab::Worktree,
+                                p,
+                                "Files / Worktree",
+                            )
+                            .clicked()
+                            {
+                                action = Some(TopRibbonAction::SetLeftRail(LeftRailTab::Worktree));
+                            }
+                            if icons::icon_button(
+                                ui,
+                                IconName::Devices,
+                                Vec2::splat(28.0),
+                                15.0,
+                                model.settings_open
+                                    && model.settings_section == SettingsSection::Devices,
+                                p,
+                                "Machines & paired devices",
+                            )
+                            .clicked()
+                            {
+                                action =
+                                    Some(TopRibbonAction::OpenSettings(SettingsSection::Devices));
                             }
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if icons::bordered_plus_button(
-                                    ui,
-                                    icons::BoxedPlusStyle {
-                                        size: Vec2::splat(28.0),
-                                        fill: Color32::TRANSPARENT,
-                                        border: p.mute32(),
-                                        pressed: model.new_modal_open,
-                                    },
-                                    p,
-                                    "New session (Alt+Shift+N)",
-                                )
-                                .clicked()
-                                {
-                                    action = Some(TopRibbonAction::OpenNewSessionModal);
+                            // Draggable gap inside left rail
+                            let gap_w = (ui.available_width() - 68.0).max(0.0);
+                            if gap_w > 4.0 {
+                                let (_, drag_r) = ui.allocate_exact_size(
+                                    Vec2::new(gap_w, DesignTokens::TOP_RIBBON_H),
+                                    Sense::click_and_drag(),
+                                );
+                                if drag_r.drag_started() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                                 }
-                                if icons::texture_icon_button(
-                                    ui,
-                                    setting_tex,
-                                    icons::TextureIconStyle {
-                                        btn_size: Vec2::splat(28.0),
-                                        icon_px: 16.0,
-                                        pressed: model.settings_open
-                                            && model.settings_section
-                                                == SettingsSection::Appearance,
-                                        tint_fg: true,
-                                    },
-                                    p,
-                                    "Settings (Ctrl+,)",
-                                )
-                                .clicked()
-                                {
-                                    action = Some(TopRibbonAction::OpenSettings(
-                                        SettingsSection::Appearance,
+                                if drag_r.double_clicked() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                                        !is_max,
                                     ));
                                 }
-                            });
-                        });
-                    },
-                );
+                            }
+                        }
 
-                // #sb sidebar toggle (40x40 compartment directly after left rail seam)
-                let sb_alloc = ui.allocate_exact_size(
-                    Vec2::new(DesignTokens::SB_TOGGLE_W, DesignTokens::TOP_RIBBON_H),
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if icons::bordered_plus_button(
+                                ui,
+                                icons::BoxedPlusStyle {
+                                    size: Vec2::splat(28.0),
+                                    fill: Color32::TRANSPARENT,
+                                    border: p.mute32(),
+                                    pressed: model.new_modal_open,
+                                },
+                                p,
+                                "New session (Alt+Shift+N)",
+                            )
+                            .clicked()
+                            {
+                                action = Some(TopRibbonAction::OpenNewSessionModal);
+                            }
+                            if icons::texture_icon_button(
+                                ui,
+                                setting_tex,
+                                icons::TextureIconStyle {
+                                    btn_size: Vec2::splat(28.0),
+                                    icon_px: 16.0,
+                                    pressed: model.settings_open
+                                        && model.settings_section == SettingsSection::Appearance,
+                                    tint_fg: true,
+                                },
+                                p,
+                                "Settings (Ctrl+,)",
+                            )
+                            .clicked()
+                            {
+                                action = Some(TopRibbonAction::OpenSettings(
+                                    SettingsSection::Appearance,
+                                ));
+                            }
+                        });
+                    });
+                });
+
+                // #sb sidebar toggle compartment right of left-rail seam (shifted right with inset pill so hover never touches `+`)
+                let sb_w = DesignTokens::SB_TOGGLE_W + 8.0;
+                let (sb_cell, _) = ui.allocate_exact_size(
+                    Vec2::new(sb_w, DesignTokens::TOP_RIBBON_H),
+                    Sense::hover(),
+                );
+                let sb_sep_x = sb_cell.right();
+                design_system::hairline_v(ui.painter(), sb_sep_x, tb_r.top(), tb_r.bottom(), p);
+                let sb_btn_r = Rect::from_center_size(
+                    Pos2::new(sb_cell.center().x + 3.0, sb_cell.center().y),
+                    Vec2::splat(28.0),
+                );
+                let sb_resp = ui.interact(
+                    sb_btn_r,
+                    ui.id().with("oxidite_sb_toggle_btn"),
                     Sense::click(),
                 );
-                let sb_resp = sb_alloc.1;
                 if sb_resp.hovered() {
-                    let fill_r = Rect::from_min_max(
-                        Pos2::new(sb_alloc.0.left() + 1.0, tb_r.top()),
-                        Pos2::new(sb_alloc.0.right() - 1.0, tb_r.bottom()),
-                    );
-                    ui.painter().rect_filled(fill_r, 0, p.bg3_32());
+                    ui.painter()
+                        .rect_filled(sb_btn_r, CornerRadius::same(6), p.bg3_32());
                 }
-                let sb_sep_x = sb_alloc.0.right();
-                design_system::hairline_v(ui.painter(), sb_sep_x, tb_r.top(), tb_r.bottom(), p);
                 icons::draw_icon(
                     ui.painter(),
-                    Rect::from_center_size(sb_alloc.0.center(), Vec2::splat(16.0)),
+                    Rect::from_center_size(sb_btn_r.center(), Vec2::splat(16.0)),
                     IconName::SidebarLeft,
-                    if model.show_sidebar && !model.focus_mode {
+                    if sb_resp.hovered() || (model.show_sidebar && !model.focus_mode) {
                         p.fg32()
                     } else {
                         p.mute32()
@@ -293,8 +300,8 @@ fn show_tabbar_contents(
     let rib_more_id = ui.id().with("rib_more_btn");
     let mut rib_more_rect = Rect::NOTHING;
     let mut rib_more_clicked = false;
-    let compact_rib = rest_rect.width() < 760.0;
-    let rib_w = if compact_rib { 184.0_f32 } else { 384.0_f32 };
+    let compact_rib = rest_rect.width() < 680.0;
+    let rib_w = if compact_rib { 184.0_f32 } else { 326.0_f32 };
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(rest_rect), |ui| {
         ui.horizontal_centered(|ui| {
@@ -649,27 +656,48 @@ fn show_tabbar_contents(
                 if !compact_rib {
                     draw_rib_sep(ui, p);
 
-                    if rib_text_btn(ui, p, "Share", model.share_open, "Share live session link")
-                        .clicked()
+                    if icons::texture_icon_button(
+                        ui,
+                        &icon_atlas.share,
+                        icons::TextureIconStyle {
+                            btn_size: Vec2::splat(28.0),
+                            icon_px: 15.0,
+                            pressed: model.share_open,
+                            tint_fg: true,
+                        },
+                        p,
+                        "Share live session link",
+                    )
+                    .clicked()
                     {
                         action = Some(TopRibbonAction::OpenShare);
                     }
-                    if rib_text_btn(
+                    if icons::texture_icon_button(
                         ui,
+                        &icon_atlas.attach,
+                        icons::TextureIconStyle {
+                            btn_size: Vec2::splat(28.0),
+                            icon_px: 15.0,
+                            pressed: false,
+                            tint_fg: true,
+                        },
                         p,
-                        "Attach",
-                        false,
                         "Attach file or screenshot into terminal",
                     )
                     .clicked()
                     {
                         action = Some(TopRibbonAction::NativeAttach);
                     }
-                    if rib_text_btn(
+                    if icons::texture_icon_button(
                         ui,
+                        &icon_atlas.search,
+                        icons::TextureIconStyle {
+                            btn_size: Vec2::splat(28.0),
+                            icon_px: 15.0,
+                            pressed: model.find_open,
+                            tint_fg: true,
+                        },
                         p,
-                        "Find",
-                        model.find_open,
                         "Search scrollback (Ctrl+Shift+F)",
                     )
                     .clicked()

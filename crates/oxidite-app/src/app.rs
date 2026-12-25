@@ -135,7 +135,6 @@ pub struct OxiditeApp {
     bootstrap: Option<GatewayBootstrap>,
     rest: Option<RestClient>,
     gateway_error: Option<String>,
-    pending_initial_spawn: bool,
     measured_term_size: TermSize,
 
     panes: HashMap<PaneId, PaneState>,
@@ -223,7 +222,6 @@ impl OxiditeApp {
             bootstrap: None,
             rest: None,
             gateway_error: None,
-            pending_initial_spawn: false,
             measured_term_size: TermSize { rows: 28, cols: 90 },
             panes: HashMap::new(),
             core: WorkspaceCore::default(),
@@ -756,9 +754,6 @@ impl OxiditeApp {
                     self.bootstrap = Some(boot);
                     self.last_status_msg = "Gateway connected".to_string();
                     self.push_activity(None, "gateway", "Connected", "Running");
-                    if self.core.tabs.is_empty() {
-                        self.pending_initial_spawn = true;
-                    }
                     self.poll_sessions_now();
                 }
                 AppMsg::GatewayReady(Err(err)) => {
@@ -2044,17 +2039,13 @@ impl eframe::App for OxiditeApp {
                 let comp_rect =
                     Rect::from_min_max(Pos2::new(rem_rect.left(), split_y), rem_rect.max);
 
-                // Measure exact terminal dimensions before spawning the very first shell session!
+                // Measure exact terminal dimensions before spawning a shell session
                 self.measured_term_size = TerminalCanvas::measure_grid_for_size(
                     ui,
                     stage_rect.size(),
                     self.prefs.font_size,
                     self.prefs.line_height,
                 );
-                if self.pending_initial_spawn {
-                    self.pending_initial_spawn = false;
-                    self.spawn_local_tab();
-                }
 
                 let mut stage_ui = ui.new_child(egui::UiBuilder::new().max_rect(stage_rect));
                 stage_ui.set_clip_rect(stage_rect);

@@ -19,6 +19,9 @@ pub struct IconAtlas {
     pub pause: TextureHandle,
     pub jump_top: TextureHandle,
     pub jump_bottom: TextureHandle,
+    pub attach: TextureHandle,
+    pub search: TextureHandle,
+    pub share: TextureHandle,
 }
 
 fn load_rgba_tex(ctx: &egui::Context, name: &str, size: usize, bytes: &[u8]) -> TextureHandle {
@@ -89,6 +92,24 @@ impl IconAtlas {
                 "oxidite-ico-jump-bottom",
                 32,
                 include_bytes!("../icons/ico-jump-bottom.rgba"),
+            ),
+            attach: load_rgba_tex(
+                ctx,
+                "oxidite-ico-attach",
+                32,
+                include_bytes!("../icons/ico-attach.rgba"),
+            ),
+            search: load_rgba_tex(
+                ctx,
+                "oxidite-ico-search",
+                32,
+                include_bytes!("../icons/ico-search.rgba"),
+            ),
+            share: load_rgba_tex(
+                ctx,
+                "oxidite-ico-share",
+                32,
+                include_bytes!("../icons/ico-share.rgba"),
             ),
         }
     }
