@@ -45,6 +45,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([720.0, 460.0])
             .with_title("Oxidite")
             .with_app_id(linux_desktop::APP_ID)
+            .with_decorations(false)
             .with_icon(Arc::new(load_app_icon())),
         ..Default::default()
     };

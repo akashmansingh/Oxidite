@@ -388,9 +388,9 @@ pub fn apply_web_palette_visuals(ctx: &egui::Context, p: &UiPalette) {
     v.selection.bg_fill = sel;
     v.selection.stroke = Stroke::new(1.0_f32, acc);
     v.hyperlink_color = p.acc2_32();
-    v.window_corner_radius = CornerRadius::same(0);
+    v.window_corner_radius = CornerRadius::same(6);
     v.menu_corner_radius = CornerRadius::same(6);
-    v.window_stroke = Stroke::new(1.0_f32, mute);
+    v.window_stroke = Stroke::new(1.0_f32, line);
     v.window_shadow = egui::Shadow::NONE;
     v.popup_shadow = egui::Shadow::NONE;
 
