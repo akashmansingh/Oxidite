@@ -1052,12 +1052,7 @@ impl OxiditeApp {
             }
             AppAction::PasteClipboard => {
                 let active_is_raw = self.active_pane().is_none_or(|pane| {
-                    core_state::is_pane_raw(
-                        pane.raw_override,
-                        pane.canvas.alt_screen(),
-                        pane.active_agent.is_some(),
-                        self.composer.visible,
-                    )
+                    core_state::is_pane_raw(pane.raw_override, self.composer.visible)
                 });
                 if !active_is_raw
                     && !self.find_bar.open
@@ -1112,12 +1107,8 @@ impl OxiditeApp {
                 if let Some(pid) = self.active_pane_id()
                     && let Some(pane) = self.panes.get_mut(&pid)
                 {
-                    let currently_raw = core_state::is_pane_raw(
-                        pane.raw_override,
-                        pane.canvas.alt_screen(),
-                        pane.active_agent.is_some(),
-                        self.composer.visible,
-                    );
+                    let currently_raw =
+                        core_state::is_pane_raw(pane.raw_override, self.composer.visible);
                     if currently_raw {
                         pane.raw_override = false;
                         self.composer.visible = true;
@@ -1239,14 +1230,9 @@ impl OxiditeApp {
             return;
         }
 
-        let active_is_raw = self.active_pane().is_none_or(|pane| {
-            core_state::is_pane_raw(
-                pane.raw_override,
-                pane.canvas.alt_screen(),
-                pane.active_agent.is_some(),
-                self.composer.visible,
-            )
-        });
+        let active_is_raw = self
+            .active_pane()
+            .is_none_or(|pane| core_state::is_pane_raw(pane.raw_override, self.composer.visible));
         if !active_is_raw {
             // In Blocks mode only the Composer accepts normal typing; never leak stray keys to the raw PTY.
             let typed_for_composer = !had_action
@@ -1437,9 +1423,9 @@ impl OxiditeApp {
                 command: PaletteCommand::ToggleGitDock,
             },
             PaletteEntry {
-                title: "Toggle Command Composer".into(),
+                title: "Toggle Raw Terminal / Composer".into(),
                 category: "Action",
-                hint: "Ctrl+Space".into(),
+                hint: "Ctrl+Shift+L".into(),
                 command: PaletteCommand::ToggleComposer,
             },
             PaletteEntry {
@@ -2014,14 +2000,9 @@ impl eframe::App for OxiditeApp {
                 }
 
                 // Split remaining vertical space STRICTLY into non-overlapping top stage_rect + bottom comp_rect.
-                let is_raw = self.active_pane().is_some_and(|pane| {
-                    core_state::is_pane_raw(
-                        pane.raw_override,
-                        pane.canvas.alt_screen(),
-                        pane.active_agent.is_some(),
-                        true,
-                    )
-                });
+                let is_raw = self
+                    .active_pane()
+                    .is_some_and(|pane| core_state::is_pane_raw(pane.raw_override, true));
                 let show_comp = self.composer.visible && !is_raw && self.active_pane().is_some();
                 let rem_rect = ui.available_rect_before_wrap();
                 ui.allocate_rect(rem_rect, Sense::hover());
@@ -2873,12 +2854,7 @@ impl OxiditeApp {
                     });
             }
 
-            let pane_raw = core_state::is_pane_raw(
-                pane.raw_override,
-                pane.canvas.alt_screen(),
-                pane.active_agent.is_some(),
-                self.composer.visible,
-            );
+            let pane_raw = core_state::is_pane_raw(pane.raw_override, self.composer.visible);
 
             if pane_raw {
                 let out = pane.canvas.show(

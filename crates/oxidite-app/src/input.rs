@@ -58,7 +58,6 @@ pub fn match_shortcut(key: Key, modifiers: Modifiers) -> Option<AppAction> {
             Key::D => Some(AppAction::SplitHorizontal),
             Key::S => Some(AppAction::SplitVertical),
             Key::Z => Some(AppAction::ToggleZoomPane),
-            Key::L => Some(AppAction::ToggleComposer),
             Key::Slash => Some(AppAction::OpenHelp),
             _ => None,
         };
@@ -67,7 +66,6 @@ pub fn match_shortcut(key: Key, modifiers: Modifiers) -> Option<AppAction> {
         match key {
             Key::K => return Some(AppAction::ToggleCommandPalette),
             Key::Comma => return Some(AppAction::OpenSettings),
-            Key::Space => return Some(AppAction::ToggleComposer),
             Key::Equals | Key::Plus => return Some(AppAction::ZoomIn),
             Key::Minus => return Some(AppAction::ZoomOut),
             Key::Num0 => return Some(AppAction::ZoomReset),
@@ -360,6 +358,16 @@ mod tests {
         assert_eq!(
             match_shortcut(Key::Comma, Modifiers::CTRL),
             Some(AppAction::OpenSettings)
+        );
+        // Terminal/Blocks toggle is strictly bound to Ctrl+Shift+L
+        assert_eq!(
+            match_shortcut(Key::L, Modifiers::CTRL | Modifiers::SHIFT),
+            Some(AppAction::ToggleComposer)
+        );
+        assert_eq!(match_shortcut(Key::Space, Modifiers::CTRL), None);
+        assert_eq!(
+            match_shortcut(Key::L, Modifiers::ALT | Modifiers::SHIFT),
+            None
         );
     }
 }

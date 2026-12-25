@@ -189,15 +189,13 @@ impl WorkspaceCore {
     }
 }
 
-/// Determines whether the active pane is operating in raw full-screen PTY mode rather than Blocks + Composer mode.
+/// Determines whether a single pane is operating in raw terminal mode rather than Blocks + Composer mode.
+///
+/// Only explicit `Ctrl+Shift+L` toggling (`raw_override` / `!composer_visible`) switches a pane
+/// into terminal mode; running agents or alternate-screen apps never force it automatically.
 #[must_use]
-pub const fn is_pane_raw(
-    raw_override: bool,
-    alt_screen: bool,
-    has_active_agent: bool,
-    composer_visible: bool,
-) -> bool {
-    raw_override || alt_screen || has_active_agent || !composer_visible
+pub const fn is_pane_raw(raw_override: bool, composer_visible: bool) -> bool {
+    raw_override || !composer_visible
 }
 
 /// Computes split half-size, optional local `cwd` (never inherited from SSH panes), and tab label.
@@ -233,11 +231,10 @@ mod tests {
 
     #[test]
     fn raw_mode_policy_keeps_typing_isolated_in_blocks_mode() {
-        assert!(!is_pane_raw(false, false, false, true));
-        assert!(is_pane_raw(true, false, false, true));
-        assert!(is_pane_raw(false, true, false, true));
-        assert!(is_pane_raw(false, false, true, true));
-        assert!(is_pane_raw(false, false, false, false));
+        assert!(!is_pane_raw(false, true));
+        assert!(is_pane_raw(true, true));
+        assert!(is_pane_raw(false, false));
+        assert!(is_pane_raw(true, false));
     }
 
     #[test]

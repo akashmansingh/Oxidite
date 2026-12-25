@@ -2064,7 +2064,7 @@ fn show_shortcuts_section(ui: &mut egui::Ui, p: &UiPalette) {
         ("Toggle Workspaces Sidebar", "Ctrl+Shift+B"),
         ("Toggle Changes / Git Dock", "Ctrl+Shift+G"),
         ("Toggle Focus Mode", "Ctrl+Shift+Z / Alt+Shift+Z"),
-        ("Toggle Command Composer", "Ctrl+Space / Alt+Shift+L"),
+        ("Toggle Raw Terminal / Composer", "Ctrl+Shift+L"),
         ("Copy / Paste Selection", "Ctrl+Shift+C / Ctrl+Shift+V"),
         (
             "Font Size Zoom In / Out / Reset",
