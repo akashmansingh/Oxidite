@@ -19,7 +19,7 @@ impl DesignTokens {
     pub const HAIRLINE_W: f32 = 1.0;
 
     pub const RADIUS_SM: u8 = 4;
-    pub const RADIUS_MD: u8 = 6;
+    pub const RADIUS_MD: u8 = 5;
     pub const RADIUS_LG: u8 = 8;
 }
 
@@ -42,12 +42,23 @@ pub fn semantic_fg(p: &UiPalette, accent: Rgb, dark_mix: f32) -> Color32 {
 }
 
 /// Computes translucent pill fill + glowing border colors matching `accent`.
+#[cfg(test)]
 #[must_use]
 pub fn accent_pill_colors(p: &UiPalette, accent: Rgb, dark_mix: f32) -> PillColors {
     let fg = semantic_fg(p, accent, dark_mix);
     let fill = Color32::from_rgba_unmultiplied(accent.r, accent.g, accent.b, 28);
     let border = Color32::from_rgba_unmultiplied(accent.r, accent.g, accent.b, 125);
     PillColors { fg, fill, border }
+}
+
+/// Neutral bordered card colors (`bg3` fill + `line` border) for composer metadata chips.
+#[must_use]
+pub const fn composer_chip_colors(p: &UiPalette) -> PillColors {
+    PillColors {
+        fg: p.fg32(),
+        fill: p.bg3_32(),
+        border: p.line32(),
+    }
 }
 
 /// Floating popup/popover surface fill (elevated deep surface on dark themes, `bg2` on light).

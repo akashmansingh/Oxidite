@@ -1041,50 +1041,53 @@ fn draw_chip(
     green_branch: bool,
     clickable: bool,
 ) -> egui::Response {
-    let base_rgb = if green_branch {
-        palette.addbar
+    let branch_col = design_system::semantic_fg(palette, palette.addbar, 0.22);
+    let fg_col = if green_branch {
+        branch_col
     } else {
-        palette.acc
+        palette.fg32()
     };
-    let pill = design_system::accent_pill_colors(palette, base_rgb, 0.72);
-    let fg_col = pill.fg;
-    let fill_col = pill.fill;
-    let border_col = pill.border;
+    let ico_col = if green_branch {
+        branch_col
+    } else {
+        palette.mute32()
+    };
+    let chip_style = design_system::composer_chip_colors(palette);
 
     let galley =
         ui.painter()
-            .layout_no_wrap(text.to_string(), egui::FontId::monospace(11.0), fg_col);
-    let w = (galley.size().x + 28.0).min(ui.available_width().max(80.0));
+            .layout_no_wrap(text.to_string(), egui::FontId::monospace(11.5), fg_col);
+    let w = (galley.size().x + 30.0).min(ui.available_width().max(80.0));
     let sense = if clickable {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), sense);
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(DesignTokens::RADIUS_MD), fill_col);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 23.0), sense);
+    let radius = CornerRadius::same(DesignTokens::RADIUS_MD);
+    ui.painter().rect_filled(rect, radius, chip_style.fill);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(DesignTokens::RADIUS_MD),
+        radius,
         Stroke::new(
             1.0_f32,
             if clickable && resp.hovered() {
-                fg_col
+                palette.mute32()
             } else {
-                border_col
+                chip_style.border
             },
         ),
         egui::StrokeKind::Inside,
     );
     let ico_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + 11.0, rect.center().y),
-        Vec2::splat(11.0),
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        Vec2::splat(12.0),
     );
-    icons::draw_icon(ui.painter(), ico_rect, icon_name, fg_col);
+    icons::draw_icon(ui.painter(), ico_rect, icon_name, ico_col);
     ui.painter()
         .with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)))
         .galley(
-            Pos2::new(rect.left() + 21.0, rect.center().y - galley.size().y * 0.5),
+            Pos2::new(rect.left() + 23.0, rect.center().y - galley.size().y * 0.5),
             galley,
             fg_col,
         );
@@ -1103,25 +1106,16 @@ fn draw_changes_chip(
     del: u32,
 ) -> egui::Response {
     let mut job = egui::text::LayoutJob::default();
-    let font = egui::FontId::monospace(11.0);
-    let accent_count = UiPalette::mix(palette.warn, palette.fg, 0.65);
-    let add_col = design_system::semantic_fg(palette, palette.addbar, 0.78);
-    let del_col = design_system::semantic_fg(palette, palette.delbar, 0.78);
+    let font = egui::FontId::monospace(11.5);
+    let add_col = design_system::semantic_fg(palette, palette.addbar, 0.18);
+    let del_col = design_system::semantic_fg(palette, palette.delbar, 0.18);
+    let chip_style = design_system::composer_chip_colors(palette);
     job.append(
-        &format!("{files} "),
+        &format!("{files}  "),
         0.0,
         egui::TextFormat {
             font_id: font.clone(),
-            color: accent_count,
-            ..Default::default()
-        },
-    );
-    job.append(
-        "· ",
-        0.0,
-        egui::TextFormat {
-            font_id: font.clone(),
-            color: palette.mute32(),
+            color: palette.fg32(),
             ..Default::default()
         },
     );
@@ -1144,41 +1138,32 @@ fn draw_changes_chip(
         },
     );
     let galley = ui.painter().layout_job(job);
-    let w = (galley.size().x + 28.0).min(ui.available_width().max(80.0));
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
-    let glow_rgb = if del > 0 && add == 0 {
-        palette.delbar
-    } else if add > 0 {
-        palette.acc2
-    } else {
-        palette.warn
-    };
-    let fill_col = Color32::from_rgba_unmultiplied(glow_rgb.r, glow_rgb.g, glow_rgb.b, 26);
-    let border_col = Color32::from_rgba_unmultiplied(glow_rgb.r, glow_rgb.g, glow_rgb.b, 120);
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(6), fill_col);
+    let w = (galley.size().x + 30.0).min(ui.available_width().max(80.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 23.0), Sense::click());
+    let radius = CornerRadius::same(DesignTokens::RADIUS_MD);
+    ui.painter().rect_filled(rect, radius, chip_style.fill);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(6),
+        radius,
         Stroke::new(
             1.0_f32,
             if resp.hovered() {
-                accent_count
+                palette.mute32()
             } else {
-                border_col
+                chip_style.border
             },
         ),
         egui::StrokeKind::Inside,
     );
     let ico_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + 11.0, rect.center().y),
-        Vec2::splat(11.0),
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        Vec2::splat(12.0),
     );
-    icons::draw_icon(ui.painter(), ico_rect, IconName::File, accent_count);
+    icons::draw_icon(ui.painter(), ico_rect, IconName::File, palette.mute32());
     ui.painter()
         .with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)))
         .galley(
-            Pos2::new(rect.left() + 21.0, rect.center().y - galley.size().y * 0.5),
+            Pos2::new(rect.left() + 23.0, rect.center().y - galley.size().y * 0.5),
             galley,
             palette.fg32(),
         );
