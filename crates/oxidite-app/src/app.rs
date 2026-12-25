@@ -2260,9 +2260,15 @@ impl eframe::App for OxiditeApp {
                         add: self.git_dock.total_add_del().0,
                         del: self.git_dock.total_add_del().1,
                     };
-                    let healthy = self
+                    let (healthy, bracketed) = self
                         .active_pane()
-                        .is_some_and(|pane| pane.link == LinkState::Connected);
+                        .map(|pane| {
+                            (
+                                pane.link == LinkState::Connected,
+                                pane.canvas.bracketed_paste(),
+                            )
+                        })
+                        .unwrap_or((false, false));
                     let c_tx = self.composer_tx.clone();
                     let mut comp_ui = ui.new_child(egui::UiBuilder::new().max_rect(comp_rect));
                     comp_ui.set_clip_rect(comp_rect);
@@ -2274,6 +2280,7 @@ impl eframe::App for OxiditeApp {
                         &c_ctx,
                         active_sid.as_deref(),
                         healthy,
+                        bracketed,
                         &self.rt,
                         self.rest.as_ref(),
                         &c_tx,

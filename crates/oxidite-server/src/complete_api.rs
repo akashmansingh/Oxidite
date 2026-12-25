@@ -362,6 +362,9 @@ fn list_dir_entries(
 
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        if !typed_prefix.starts_with('.') && name.starts_with('.') {
+            continue;
+        }
         let name_lower = name.to_ascii_lowercase();
         let is_prefix = name_lower.starts_with(&prefix_lower);
         let is_sub = !is_prefix && prefix_lower.len() >= 2 && name_lower.contains(&prefix_lower);
@@ -935,5 +938,22 @@ mod tests {
             assert!(git_pos < gl_pos, "expected git before gl: {values:?}");
         }
         assert!(GIT_SUBCOMMANDS.starts_with(&["status", "diff", "add", "commit", "push"]));
+    }
+
+    #[test]
+    fn list_dir_entries_hides_dotfiles_unless_dot_typed() {
+        let base = std::env::temp_dir().join(format!("oxidite-dot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".docker")).unwrap();
+        std::fs::create_dir_all(base.join("Desktop")).unwrap();
+
+        let no_dot = list_dir_entries(&base, "", "d", '/', None, true);
+        assert!(no_dot.iter().any(|c| c.value == "Desktop/"));
+        assert!(!no_dot.iter().any(|c| c.value == ".docker/"));
+
+        let with_dot = list_dir_entries(&base, "", ".d", '/', None, true);
+        assert!(with_dot.iter().any(|c| c.value == ".docker/"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

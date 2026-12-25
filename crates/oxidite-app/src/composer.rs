@@ -6,8 +6,8 @@ use crate::git_dock::push_history;
 use crate::icons::{self, IconName};
 use crate::web_themes::UiPalette;
 use eframe::egui::{
-    self, Color32, CornerRadius, Frame, Key, Margin, Pos2, Rect, RichText, Sense, Stroke, TextEdit,
-    Vec2,
+    self, Color32, CornerRadius, Frame, Key, Margin, Pos2, Rect, RichText, ScrollArea, Sense,
+    Stroke, TextEdit, Vec2,
 };
 use oxidite_client::{CompleteResponse, CompletionItem, RestClient};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
 const MAX_FREQ_ENTRIES: usize = 1000;
-const LIVE_DEBOUNCE_MS: u64 = 90;
+const LIVE_THROTTLE_MS: u64 = 55;
 
 const COMMON_VERBS: &[&str] = &[
     "cd", "ls", "git", "cat", "grep", "rg", "find", "cargo", "python", "bun", "npm", "npx", "node",
@@ -61,7 +61,7 @@ pub struct ComposerState {
     pub selected_idx: usize,
     pub req_seq: u64,
     pub last_height: f32,
-    pub last_typed_at: Option<Instant>,
+    pub last_dispatched_at: Option<Instant>,
     pub pending_live: bool,
     pub last_live_query: String,
     pub request_focus: bool,
@@ -81,7 +81,7 @@ impl Default for ComposerState {
             selected_idx: 0,
             req_seq: 0,
             last_height: 82.0,
-            last_typed_at: None,
+            last_dispatched_at: None,
             pending_live: false,
             last_live_query: String::new(),
             request_focus: true,
@@ -282,11 +282,70 @@ impl ComposerState {
             return;
         }
         if let Ok(resp) = res {
-            self.replace_start = resp.replace_start;
-            self.replace_end = resp.replace_end;
-            self.completions =
-                self.rank_candidates(resp.candidates, resp.replace_start, resp.replace_end);
+            let cur_len = self.buffer.chars().count();
+            let start = resp.replace_start.min(cur_len);
+            let end = resp.replace_end.clamp(start, cur_len);
+            self.replace_start = start;
+            self.replace_end = end;
+            self.completions = self.rank_candidates(resp.candidates, start, end);
             self.selected_idx = 0;
+        }
+    }
+
+    /// Recomputes `replace_start..replace_end` for the active token up to `cursor_chars` and
+    /// immediately prunes stale completions that cannot match the newly typed text.
+    fn sync_active_token_span(&mut self, cursor_chars: usize) {
+        let chars: Vec<char> = self.buffer.chars().collect();
+        let cur = cursor_chars.min(chars.len());
+        let mut start = 0usize;
+        let mut quote: Option<char> = None;
+        for (i, &ch) in chars[..cur].iter().enumerate() {
+            if let Some(q) = quote {
+                if ch == q {
+                    quote = None;
+                }
+            } else if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+            } else if ch.is_whitespace() {
+                start = i + 1;
+            }
+        }
+        self.replace_start = start;
+        self.replace_end = cur;
+
+        let typed: String = chars[start..cur].iter().collect();
+        let typed_bare = typed
+            .trim_matches(|c| c == '\'' || c == '"')
+            .to_ascii_lowercase();
+        if !typed_bare.is_empty() {
+            let leaf = typed_bare.rsplit(['/', '\\']).next().unwrap_or(&typed_bare);
+            let allow_dot = leaf.starts_with('.');
+            let is_sub = typed_bare.contains(['/', '\\']);
+            self.completions.retain(|item| {
+                if item.kind == "hist" {
+                    let full_lc = item.value.to_ascii_lowercase();
+                    return full_lc.starts_with(&self.buffer.to_ascii_lowercase());
+                }
+                let val_bare = item
+                    .value
+                    .trim_matches(|c| c == '\'' || c == '"')
+                    .to_ascii_lowercase();
+                if !allow_dot {
+                    let cand_leaf = val_bare.rsplit(['/', '\\']).next().unwrap_or(&val_bare);
+                    if cand_leaf.starts_with('.') {
+                        return false;
+                    }
+                }
+                if is_sub {
+                    val_bare.starts_with(&typed_bare)
+                } else {
+                    val_bare.starts_with(&typed_bare)
+                        || (typed_bare.len() >= 2 && val_bare.contains(&typed_bare))
+                }
+            });
+            if self.selected_idx >= self.completions.len() {
+                self.selected_idx = 0;
+            }
         }
     }
 
@@ -307,11 +366,11 @@ impl ComposerState {
         self.replace_end = start + replacement.chars().count();
     }
 
-    fn active_typed_len(&self) -> usize {
-        let total = self.buffer.chars().count();
-        let start = self.replace_start.min(total);
-        let end = self.replace_end.clamp(start, total);
-        end.saturating_sub(start)
+    fn active_typed_text(&self) -> String {
+        let chars: Vec<char> = self.buffer.chars().collect();
+        let start = self.replace_start.min(chars.len());
+        let end = self.replace_end.clamp(start, chars.len());
+        chars[start..end].iter().collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -331,6 +390,7 @@ impl ComposerState {
         let seq = self.req_seq;
         let line = self.buffer.clone();
         self.last_live_query = line.clone();
+        self.last_dispatched_at = Some(Instant::now());
         self.pending_live = false;
         let r_c = r.clone();
         let s_c = sid.to_string();
@@ -359,20 +419,20 @@ impl ComposerState {
             let end = self.replace_end.clamp(start, chars.len());
             if end == chars.len() {
                 let typed: String = chars[start..end].iter().collect();
-                if cand
-                    .value
-                    .to_ascii_lowercase()
-                    .starts_with(&typed.to_ascii_lowercase())
-                    && cand.value.len() > typed.len()
+                let typed_lc = typed.to_ascii_lowercase();
+                let val_lc = cand.value.to_ascii_lowercase();
+                if val_lc.starts_with(&typed_lc)
+                    && cand.value.chars().count() > typed.chars().count()
                 {
-                    let suffix = &cand.value[typed.len()..];
-                    return Some(suffix.to_string());
+                    let suffix: String = cand.value.chars().skip(typed.chars().count()).collect();
+                    return Some(suffix);
                 }
             }
         }
         self.history.iter().rev().find_map(|h| {
-            if h.len() > self.buffer.len() && h.to_ascii_lowercase().starts_with(&lower) {
-                Some(h[self.buffer.len()..].to_string())
+            let buf_chars = self.buffer.chars().count();
+            if h.chars().count() > buf_chars && h.to_ascii_lowercase().starts_with(&lower) {
+                Some(h.chars().skip(buf_chars).collect())
             } else {
                 None
             }
@@ -389,6 +449,7 @@ impl ComposerState {
         context: &ComposerContext,
         session_id: Option<&str>,
         session_healthy: bool,
+        bracketed_paste: bool,
         rt: &Runtime,
         rest: Option<&RestClient>,
         tx: &std_mpsc::Sender<ComposerEvent>,
@@ -463,7 +524,8 @@ impl ComposerState {
                         }
 
                         // Pre-consume control keys BEFORE TextEdit so Enter never flickers '\n',
-                        // Tab never inserts '\t' or drops focus, and Up/Down navigate smoothly.
+                        // Tab never inserts '\t' or drops focus, ArrowRight completes ghost/candidate,
+                        // and Up/Down navigate smoothly.
                         let mut enter_run = false;
                         let mut tab_pressed = false;
                         let mut tab_shift = false;
@@ -472,25 +534,56 @@ impl ComposerState {
                         let mut up_pressed = false;
                         let mut down_pressed = false;
                         if was_focused {
-                            let can_accept_ghost = cursor_at_end
+                            let can_accept_right = cursor_at_end
                                 && !self.buffer.is_empty()
-                                && self.completions.is_empty()
-                                && self.ghost_text().is_some();
+                                && !self.buffer.contains('\n')
+                                && (!self.completions.is_empty() || self.ghost_text().is_some());
                             let single_line = !self.buffer.contains('\n');
                             ui.input_mut(|i| {
-                                let shift = i.modifiers.shift;
-                                if !shift
-                                    && !i.modifiers.ctrl
-                                    && !i.modifiers.alt
-                                    && i.consume_key(egui::Modifiers::NONE, Key::Enter)
-                                {
-                                    enter_run = true;
+                                i.keys_down.remove(&Key::Tab);
+                                let mut tab_idx: Option<usize> = None;
+                                for (idx, ev) in i.events.iter().enumerate() {
+                                    if let egui::Event::Key {
+                                        key: Key::Tab,
+                                        pressed: true,
+                                        modifiers,
+                                        ..
+                                    } = ev
+                                        && !modifiers.ctrl
+                                        && !modifiers.alt
+                                    {
+                                        tab_pressed = true;
+                                        tab_shift = modifiers.shift;
+                                        tab_idx = Some(idx);
+                                        break;
+                                    }
                                 }
-                                if i.consume_key(egui::Modifiers::NONE, Key::Tab) {
-                                    tab_pressed = true;
-                                } else if i.consume_key(egui::Modifiers::SHIFT, Key::Tab) {
-                                    tab_pressed = true;
-                                    tab_shift = true;
+                                if let Some(idx) = tab_idx {
+                                    i.events.remove(idx);
+                                }
+                                if i.events.iter().any(|ev| {
+                                    matches!(
+                                        ev,
+                                        egui::Event::Key {
+                                            key: Key::Enter,
+                                            pressed: true,
+                                            modifiers,
+                                            ..
+                                        } if !modifiers.shift && !modifiers.ctrl && !modifiers.alt
+                                    )
+                                }) {
+                                    i.events.retain(|ev| {
+                                        !matches!(
+                                            ev,
+                                            egui::Event::Key {
+                                                key: Key::Enter,
+                                                pressed: true,
+                                                modifiers,
+                                                ..
+                                            } if !modifiers.shift && !modifiers.ctrl && !modifiers.alt
+                                        )
+                                    });
+                                    enter_run = true;
                                 }
                                 if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
                                     esc_pressed = true;
@@ -505,7 +598,7 @@ impl ComposerState {
                                 {
                                     down_pressed = true;
                                 }
-                                if can_accept_ghost
+                                if can_accept_right
                                     && i.consume_key(egui::Modifiers::NONE, Key::ArrowRight)
                                 {
                                     right_accept_pressed = true;
@@ -514,65 +607,90 @@ impl ComposerState {
                         }
 
                         let ed_w = ui.available_width().max(120.0);
+                        let line_count = self.buffer.split('\n').count().clamp(1, 6);
                         let hint = if session_healthy {
                             "Run a command"
                         } else {
                             "Reconnecting session..."
                         };
-                        let resp = ui.add_sized(
-                            Vec2::new(ed_w, 22.0),
-                            TextEdit::multiline(&mut self.buffer)
-                                .id(ed_id)
-                                .desired_rows(1)
-                                .hint_text(hint)
-                                .frame(false)
-                                .lock_focus(true)
-                                .font(egui::TextStyle::Monospace),
-                        );
+                        let te_out = ScrollArea::vertical()
+                            .id_salt(("composer-ed-scroll", pane_id))
+                            .max_height(114.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                TextEdit::multiline(&mut self.buffer)
+                                    .id(ed_id)
+                                    .desired_width(ed_w)
+                                    .desired_rows(line_count)
+                                    .margin(Margin::ZERO)
+                                    .hint_text(hint)
+                                    .frame(false)
+                                    .lock_focus(true)
+                                    .font(egui::TextStyle::Monospace)
+                                    .show(ui)
+                            })
+                            .inner;
+                        let resp = te_out.response.clone();
+                        let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
+
+                        // Keep Tab/Up/Down locked even after TextEdit finishes rendering
+                        if resp.has_focus() || was_focused || tab_pressed {
+                            ctx.memory_mut(|m| {
+                                m.set_focus_lock_filter(
+                                    ed_id,
+                                    egui::EventFilter {
+                                        tab: true,
+                                        vertical_arrows: true,
+                                        horizontal_arrows: false,
+                                        escape: true,
+                                    },
+                                );
+                            });
+                        }
+
                         out.changed = resp.changed();
                         if resp.changed() {
                             self.history_cursor = None;
-                            if self.buffer.is_empty() || self.buffer.contains('\n') {
-                                self.completions.clear();
-                                self.pending_live = false;
-                                self.last_typed_at = None;
-                            } else {
-                                if self.completions.is_empty() {
-                                    self.seed_local_candidates();
-                                }
-                                self.pending_live = true;
-                                self.last_typed_at = Some(Instant::now());
-                            }
                             cursor_chars = TextEdit::load_state(ctx, ed_id)
                                 .and_then(|s| s.cursor.char_range().map(|r| r.primary.index))
                                 .unwrap_or_else(|| self.buffer.chars().count())
                                 .min(self.buffer.chars().count());
+                            if self.buffer.is_empty() || self.buffer.contains('\n') {
+                                self.completions.clear();
+                                self.pending_live = false;
+                            } else {
+                                self.sync_active_token_span(cursor_chars);
+                                if self.completions.is_empty() {
+                                    self.seed_local_candidates();
+                                }
+                                self.pending_live = true;
+                            }
                         }
-                        if let Some(ghost_suffix) = self.ghost_text() {
-                            let galley = ui.painter().layout_no_wrap(
-                                self.buffer.clone(),
-                                egui::FontId::monospace(13.0),
-                                palette.fg32(),
-                            );
-                            let gx = resp.rect.left() + galley.size().x + 2.0;
-                            if gx + 12.0 < resp.rect.right() {
+
+                        if !self.buffer.contains('\n')
+                            && cursor_at_end
+                            && let Some(ghost_suffix) = self.ghost_text()
+                        {
+                            let end_x = te_out.galley_pos.x + te_out.galley.size().x;
+                            let end_y = te_out.galley_pos.y;
+                            if end_x + 12.0 < resp.rect.right() {
                                 ui.painter().text(
-                                    Pos2::new(gx, resp.rect.top() + 3.0),
+                                    Pos2::new(end_x, end_y),
                                     egui::Align2::LEFT_TOP,
                                     ghost_suffix,
-                                    egui::FontId::monospace(13.0),
+                                    mono_font,
                                     egui::Color32::from_rgba_unmultiplied(
                                         palette.mute.r,
                                         palette.mute.g,
                                         palette.mute.b,
-                                        140,
+                                        128,
                                     ),
                                 );
                             }
                         }
 
                         if resp.has_focus() || was_focused {
-                            out.has_focus = resp.has_focus();
+                            out.has_focus = resp.has_focus() || tab_pressed;
                             if esc_pressed {
                                 if !self.completions.is_empty() {
                                     self.completions.clear();
@@ -596,18 +714,37 @@ impl ComposerState {
                                 self.pending_live = false;
                                 self.last_live_query.clear();
                                 sync_cursor_to_end(ctx, ed_id, &self.buffer);
-                                let mut payload = cmd.replace('\n', "\r").into_bytes();
-                                payload.push(b'\r');
+                                let payload = if cmd.contains('\n') {
+                                    let mut p = crate::input::encode_paste(&cmd, bracketed_paste);
+                                    p.push(b'\r');
+                                    p
+                                } else {
+                                    let mut p = cmd.as_bytes().to_vec();
+                                    p.push(b'\r');
+                                    p
+                                };
                                 out.submitted_cmd = (!cmd.trim().is_empty()).then_some(cmd);
                                 out.send = Some(payload);
                             } else if right_accept_pressed {
-                                if let Some(g) = self.ghost_text() {
+                                self.sync_active_token_span(cursor_chars);
+                                let applied = if !self.completions.is_empty() {
+                                    self.apply_completion(self.selected_idx)
+                                } else if let Some(g) = self.ghost_text() {
                                     self.buffer.push_str(&g);
-                                    sync_cursor_to_end(ctx, ed_id, &self.buffer);
-                                    self.pending_live = true;
-                                    self.last_typed_at = Some(Instant::now());
+                                    self.completions.clear();
+                                    Some(self.buffer.clone())
+                                } else {
+                                    None
+                                };
+                                sync_cursor_to_end(ctx, ed_id, &self.buffer);
+                                ctx.memory_mut(|m| m.request_focus(ed_id));
+                                if applied.is_some_and(|v| v.ends_with(['/', '\\'])) {
+                                    let end_c = self.buffer.chars().count();
+                                    self.dispatch_complete(end_c, session_id, rest, rt, tx, ctx);
                                 }
                             } else if tab_pressed {
+                                self.sync_active_token_span(cursor_chars);
+                                ctx.memory_mut(|m| m.request_focus(ed_id));
                                 if self.completions.is_empty() {
                                     self.dispatch_complete(
                                         cursor_chars,
@@ -617,6 +754,13 @@ impl ComposerState {
                                         tx,
                                         ctx,
                                     );
+                                } else if tab_shift {
+                                    let count = self.completions.len().min(8);
+                                    if self.selected_idx == 0 {
+                                        self.selected_idx = count.saturating_sub(1);
+                                    } else {
+                                        self.selected_idx -= 1;
+                                    }
                                 } else if self.completions.len() == 1 {
                                     let applied = self.apply_completion(0);
                                     sync_cursor_to_end(ctx, ed_id, &self.buffer);
@@ -628,7 +772,10 @@ impl ComposerState {
                                     }
                                 } else {
                                     let lcp = longest_common_prefix(&self.completions);
-                                    if lcp.chars().count() > self.active_typed_len() {
+                                    let typed_now = self.active_typed_text();
+                                    if lcp.chars().count() > typed_now.chars().count()
+                                        && lcp != typed_now
+                                    {
                                         self.replace_active_span(&lcp);
                                         sync_cursor_to_end(ctx, ed_id, &self.buffer);
                                         let end_c = self.buffer.chars().count();
@@ -636,12 +783,7 @@ impl ComposerState {
                                             end_c, session_id, rest, rt, tx, ctx,
                                         );
                                     } else {
-                                        let idx = if tab_shift {
-                                            self.selected_idx.saturating_sub(1)
-                                        } else {
-                                            self.selected_idx
-                                        };
-                                        let applied = self.apply_completion(idx);
+                                        let applied = self.apply_completion(self.selected_idx);
                                         sync_cursor_to_end(ctx, ed_id, &self.buffer);
                                         if applied.is_some_and(|v| v.ends_with(['/', '\\'])) {
                                             let end_c = self.buffer.chars().count();
@@ -687,22 +829,21 @@ impl ComposerState {
                             }
                         }
 
-                        // Live typing completion dispatch (immediate on separator, 90ms debounce otherwise)
+                        // Leading + trailing live typing completion dispatch (never starved!)
                         if self.pending_live
-                            && resp.has_focus()
+                            && (resp.has_focus() || was_focused)
                             && !self.buffer.is_empty()
                             && !self.buffer.contains('\n')
                         {
-                            let immediate = self.buffer.ends_with([' ', '/', '\\']);
-                            let ready = immediate
-                                || self.last_typed_at.is_some_and(|t| {
-                                    t.elapsed() >= Duration::from_millis(LIVE_DEBOUNCE_MS)
+                            let immediate = self.buffer.ends_with([' ', '/', '\\'])
+                                || self.last_dispatched_at.is_none_or(|t| {
+                                    t.elapsed() >= Duration::from_millis(LIVE_THROTTLE_MS)
                                 });
-                            if ready {
+                            if immediate {
                                 self.dispatch_complete(cursor_chars, session_id, rest, rt, tx, ctx);
                             } else {
                                 ctx.request_repaint_after(Duration::from_millis(
-                                    LIVE_DEBOUNCE_MS + 10,
+                                    LIVE_THROTTLE_MS + 8,
                                 ));
                             }
                         }
@@ -733,11 +874,14 @@ impl ComposerState {
             Stroke::new(1.0_f32, palette.line32()),
         );
 
-        // Floating autocomplete popup cleanly anchored right ABOVE `.composer`
+        // Sleek floating autocomplete popup cleanly anchored right ABOVE `.composer`
         if !self.completions.is_empty() {
-            let pop_w = (r.width() - 24.0).clamp(220.0, 560.0);
+            let pop_w = (r.width() * 0.56)
+                .clamp(260.0, 440.0)
+                .min((r.width() - 20.0).max(200.0));
+            let row_h = 24.0_f32;
             let rows_n = self.completions.len().min(8) as f32;
-            let pop_h = rows_n * 24.0 + 14.0;
+            let pop_h = rows_n * row_h + 12.0;
             let pop_pos = Pos2::new(r.left() + 12.0, (r.top() - pop_h - 6.0).max(46.0));
             let mut pick = None;
             egui::Area::new(ui.id().with("composer-completions-popup"))
@@ -745,17 +889,52 @@ impl ComposerState {
                 .fixed_pos(pop_pos)
                 .show(ctx, |ui| {
                     Frame::new()
-                        .fill(palette.bg2_32())
-                        .stroke(Stroke::new(1.0_f32, palette.line32()))
-                        .corner_radius(CornerRadius::same(7))
+                        .fill(if palette.is_dark {
+                            Color32::from_rgb(0x0b, 0x0e, 0x15)
+                        } else {
+                            palette.bg2_32()
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(
+                                palette.acc.r,
+                                palette.acc.g,
+                                palette.acc.b,
+                                90,
+                            ),
+                        ))
+                        .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(6, 5))
                         .show(ui, |ui| {
                             ui.set_width(pop_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
                             for (i, item) in self.completions.iter().take(8).enumerate() {
                                 let active = i == self.selected_idx;
                                 let (ir, iresp) =
-                                    ui.allocate_exact_size(Vec2::new(pop_w, 24.0), Sense::click());
-                                if active || iresp.hovered() {
+                                    ui.allocate_exact_size(Vec2::new(pop_w, row_h), Sense::click());
+                                if iresp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if active {
+                                    ui.painter().rect_filled(
+                                        ir,
+                                        CornerRadius::same(5),
+                                        Color32::from_rgba_unmultiplied(
+                                            palette.acc.r,
+                                            palette.acc.g,
+                                            palette.acc.b,
+                                            38,
+                                        ),
+                                    );
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(
+                                            Pos2::new(ir.left() + 1.0, ir.top() + 4.0),
+                                            Vec2::new(2.0, ir.height() - 8.0),
+                                        ),
+                                        CornerRadius::same(1),
+                                        palette.acc32(),
+                                    );
+                                } else if iresp.hovered() {
                                     ui.painter().rect_filled(
                                         ir,
                                         CornerRadius::same(5),
@@ -765,38 +944,57 @@ impl ComposerState {
                                 let kind_col = match item.kind.as_str() {
                                     "dir" => palette.acc32(),
                                     "branch" => palette.addbar32(),
-                                    "cmd" => palette.acc2_32(),
+                                    "cmd" | "hist" => palette.acc2_32(),
                                     _ => palette.mute32(),
                                 };
                                 let badge_r = Rect::from_min_size(
-                                    Pos2::new(ir.left() + 6.0, ir.top() + 3.0),
-                                    Vec2::new(48.0, 18.0),
+                                    Pos2::new(ir.left() + 7.0, ir.top() + 3.0),
+                                    Vec2::new(42.0, 18.0),
                                 );
                                 ui.painter().rect_filled(
                                     badge_r,
                                     CornerRadius::same(4),
-                                    palette.bg32(),
-                                );
-                                ui.painter().rect_stroke(
-                                    badge_r,
-                                    CornerRadius::same(4),
-                                    Stroke::new(1.0_f32, palette.line32()),
-                                    egui::StrokeKind::Middle,
+                                    Color32::from_rgba_unmultiplied(
+                                        kind_col.r(),
+                                        kind_col.g(),
+                                        kind_col.b(),
+                                        26,
+                                    ),
                                 );
                                 ui.painter().text(
                                     badge_r.center(),
                                     egui::Align2::CENTER_CENTER,
                                     item.kind.to_ascii_uppercase(),
-                                    egui::FontId::monospace(9.5),
+                                    egui::FontId::monospace(9.0),
                                     kind_col,
                                 );
-                                ui.painter().text(
-                                    Pos2::new(badge_r.right() + 8.0, ir.center().y),
+                                let text_clip = Rect::from_min_max(
+                                    Pos2::new(badge_r.right() + 8.0, ir.top()),
+                                    Pos2::new(
+                                        if active {
+                                            ir.right() - 40.0
+                                        } else {
+                                            ir.right() - 8.0
+                                        },
+                                        ir.bottom(),
+                                    ),
+                                );
+                                ui.painter().with_clip_rect(text_clip).text(
+                                    Pos2::new(text_clip.left(), ir.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     &item.display,
                                     egui::FontId::monospace(12.0),
                                     palette.fg32(),
                                 );
+                                if active {
+                                    ui.painter().text(
+                                        Pos2::new(ir.right() - 8.0, ir.center().y),
+                                        egui::Align2::RIGHT_CENTER,
+                                        "Tab",
+                                        egui::FontId::monospace(9.5),
+                                        palette.mute32(),
+                                    );
+                                }
                                 if iresp.clicked() {
                                     pick = Some(i);
                                 }
@@ -1072,5 +1270,25 @@ mod tests {
         assert_eq!(comp.apply_completion(0).as_deref(), Some("checkout"));
         assert_eq!(comp.buffer, "git checkout");
         assert!(comp.completions.is_empty());
+    }
+
+    #[test]
+    fn sync_active_token_span_prunes_stale_entries_and_hides_dotfiles() {
+        let mut comp = ComposerState {
+            buffer: "cd d".into(),
+            completions: vec![
+                item(".docker/", "dir"),
+                item("Desktop/", "dir"),
+                item("Documents/", "dir"),
+                item("Oxidite/", "dir"),
+            ],
+            ..Default::default()
+        };
+        comp.sync_active_token_span(4);
+        assert_eq!(comp.replace_start, 3);
+        assert_eq!(comp.replace_end, 4);
+        let vals: Vec<&str> = comp.completions.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(vals, vec!["Desktop/", "Documents/"]);
+        assert_eq!(comp.ghost_text().as_deref(), Some("esktop/"));
     }
 }
