@@ -7,7 +7,6 @@ use eframe::egui::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconName {
-    Plus,
     Split,
     Diff,
     SidebarLeft,
@@ -66,10 +65,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) 
     let r16 = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_max(p16(x, y), p16(x + w, y + h));
 
     match kind {
-        IconName::Plus => {
-            painter.line_segment([p16(8.0, 3.0), p16(8.0, 13.0)], stroke);
-            painter.line_segment([p16(3.0, 8.0), p16(13.0, 8.0)], stroke);
-        }
         IconName::Split => {
             painter.rect_stroke(
                 r16(2.0, 3.0, 12.0, 10.0),
@@ -461,8 +456,22 @@ pub fn bordered_plus_button(
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
-    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(13.0));
-    draw_icon(ui.painter(), icon_rect, IconName::Plus, fg);
+    // Crisp, bolder pixel-aligned cross bars matching CSS `#new::before` / `.addtab::before`.
+    let c = Pos2::new(rect.center().x.round(), rect.center().y.round());
+    let span = (rect.width().min(rect.height()) * 0.54)
+        .clamp(14.0, 16.0)
+        .round();
+    let thick = 2.0_f32;
+    ui.painter().rect_filled(
+        Rect::from_center_size(c, Vec2::new(span, thick)),
+        CornerRadius::same(1),
+        fg,
+    );
+    ui.painter().rect_filled(
+        Rect::from_center_size(c, Vec2::new(thick, span)),
+        CornerRadius::same(1),
+        fg,
+    );
     if tooltip.is_empty() {
         resp
     } else {

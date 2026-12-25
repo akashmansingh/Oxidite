@@ -1713,7 +1713,7 @@ impl eframe::App for OxiditeApp {
                                     if icons::bordered_plus_button(
                                         ui,
                                         icons::BoxedPlusStyle {
-                                            size: Vec2::splat(28.0),
+                                            size: Vec2::splat(30.0),
                                             fill: Color32::TRANSPARENT,
                                             border: p.mute32(),
                                             pressed: self.new_modal.open,
@@ -2313,7 +2313,7 @@ impl OxiditeApp {
                             Pos2::new(row_r.left() + 26.0, row_r.top() + 8.0),
                             egui::Align2::LEFT_TOP,
                             &name,
-                            egui::FontId::proportional(13.5),
+                            crate::theme_sync::font_bold(13.5),
                             p.fg32(),
                         );
                         ui.painter().with_clip_rect(body_r).text(
@@ -2483,7 +2483,7 @@ impl OxiditeApp {
                         Pos2::new(r.left() + 26.0, r.top() + 5.0),
                         egui::Align2::LEFT_TOP,
                         &item.title,
-                        egui::FontId::proportional(12.5),
+                        crate::theme_sync::font_bold(12.5),
                         p.fg32(),
                     );
                     ui.painter().with_clip_rect(r).text(
@@ -2743,7 +2743,7 @@ impl OxiditeApp {
                         if icons::bordered_plus_button(
                             ui,
                             icons::BoxedPlusStyle {
-                                size: Vec2::splat(26.0),
+                                size: Vec2::splat(28.0),
                                 fill: p.bg2_32(),
                                 border: p.line32(),
                                 pressed: false,
