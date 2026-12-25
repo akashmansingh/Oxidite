@@ -223,30 +223,25 @@ pub fn show_top_ribbon(
                     });
                 });
 
-                // #sb sidebar toggle compartment right of left-rail seam (shifted right with inset pill so hover never touches `+`)
+                // #sb sidebar toggle compartment right of left-rail seam (fills full compartment between hairlines on hover)
                 let sb_w = DesignTokens::SB_TOGGLE_W + 8.0;
-                let (sb_cell, _) = ui.allocate_exact_size(
+                let (sb_cell, sb_resp) = ui.allocate_exact_size(
                     Vec2::new(sb_w, DesignTokens::TOP_RIBBON_H),
-                    Sense::hover(),
-                );
-                let sb_sep_x = sb_cell.right();
-                design_system::hairline_v(ui.painter(), sb_sep_x, tb_r.top(), tb_r.bottom(), p);
-                let sb_btn_r = Rect::from_center_size(
-                    Pos2::new(sb_cell.center().x + 3.0, sb_cell.center().y),
-                    Vec2::splat(28.0),
-                );
-                let sb_resp = ui.interact(
-                    sb_btn_r,
-                    ui.id().with("oxidite_sb_toggle_btn"),
                     Sense::click(),
                 );
-                if sb_resp.hovered() {
+                let sb_sep_x = sb_cell.right();
+                let sb_fill_r = Rect::from_min_max(
+                    Pos2::new(sb_cell.left() + 0.5, tb_r.top()),
+                    Pos2::new(sb_sep_x - 0.5, tb_r.bottom() - 0.5),
+                );
+                if sb_resp.hovered() || sb_resp.has_focus() {
                     ui.painter()
-                        .rect_filled(sb_btn_r, CornerRadius::same(6), p.bg3_32());
+                        .rect_filled(sb_fill_r, CornerRadius::ZERO, p.bg3_32());
                 }
+                design_system::hairline_v(ui.painter(), sb_sep_x, tb_r.top(), tb_r.bottom(), p);
                 icons::draw_icon(
                     ui.painter(),
-                    Rect::from_center_size(sb_btn_r.center(), Vec2::splat(16.0)),
+                    Rect::from_center_size(sb_cell.center(), Vec2::splat(16.0)),
                     IconName::SidebarLeft,
                     if sb_resp.hovered() || (model.show_sidebar && !model.focus_mode) {
                         p.fg32()
