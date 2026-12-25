@@ -1041,7 +1041,7 @@ fn draw_chip(
     green_branch: bool,
     clickable: bool,
 ) -> egui::Response {
-    let branch_col = design_system::semantic_fg(palette, palette.addbar, 0.22);
+    let branch_col = design_system::semantic_fg(palette, palette.addbar, 0.90);
     let fg_col = if green_branch {
         branch_col
     } else {
@@ -1107,8 +1107,8 @@ fn draw_changes_chip(
 ) -> egui::Response {
     let mut job = egui::text::LayoutJob::default();
     let font = egui::FontId::monospace(11.5);
-    let add_col = design_system::semantic_fg(palette, palette.addbar, 0.18);
-    let del_col = design_system::semantic_fg(palette, palette.delbar, 0.18);
+    let add_col = design_system::semantic_fg(palette, palette.addbar, 0.90);
+    let del_col = design_system::semantic_fg(palette, palette.delbar, 0.90);
     let chip_style = design_system::composer_chip_colors(palette);
     job.append(
         &format!("{files}  "),
