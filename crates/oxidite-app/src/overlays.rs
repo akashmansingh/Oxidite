@@ -180,7 +180,7 @@ pub fn show_split_pane_chrome(
         if spec.is_active { p.fg32() } else { p.mute32() },
     );
 
-    // Paint Maximize / Restore glyph
+    // Paint Maximize / Minimize arrow icon
     if spec.is_zoomed {
         ui.painter().rect_filled(
             zoom_r,
@@ -191,7 +191,6 @@ pub fn show_split_pane_chrome(
         ui.painter()
             .rect_filled(zoom_r, CornerRadius::same(4), p.bg3_32());
     }
-    let zc = zoom_r.center();
     let zcol = if spec.is_zoomed {
         p.acc32()
     } else if zoom_resp.hovered() {
@@ -199,24 +198,17 @@ pub fn show_split_pane_chrome(
     } else {
         p.mute32()
     };
-    let zst = Stroke::new(1.3_f32, zcol);
-    if spec.is_zoomed {
-        let front = Rect::from_center_size(Pos2::new(zc.x - 1.2, zc.y + 1.2), Vec2::splat(7.0));
-        let back = Rect::from_center_size(Pos2::new(zc.x + 1.4, zc.y - 1.4), Vec2::splat(7.0));
-        ui.painter()
-            .line_segment([back.left_top(), back.right_top()], zst);
-        ui.painter()
-            .line_segment([back.right_top(), back.right_bottom()], zst);
-        ui.painter()
-            .rect_stroke(front, 1, zst, egui::StrokeKind::Middle);
+    let z_tex = if spec.is_zoomed {
+        &atlas.pane_min
     } else {
-        ui.painter().rect_stroke(
-            Rect::from_center_size(zc, Vec2::splat(8.5)),
-            1,
-            zst,
-            egui::StrokeKind::Middle,
-        );
-    }
+        &atlas.pane_max
+    };
+    icons::draw_tex_icon(
+        ui.painter(),
+        Rect::from_center_size(zoom_r.center(), Vec2::splat(13.0)),
+        z_tex,
+        zcol,
+    );
     if zoom_resp.clicked() {
         out.toggle_zoom = true;
     }
@@ -676,7 +668,7 @@ pub fn show_help_modal(ctx: &egui::Context, p: &UiPalette, help_open: &mut bool)
                 ("Ctrl+Shift+Z / Alt+Shift+Z", "Focus mode"),
                 ("Ctrl+Shift+B", "Toggle Workspaces sidebar"),
                 ("Ctrl+Shift+G", "Toggle Changes dock"),
-                ("Ctrl+Shift+L / Ctrl+Space", "Toggle Raw terminal / Blocks"),
+                ("Ctrl+Shift+L", "Toggle Raw terminal / Composer (per pane)"),
                 ("Ctrl+= / Ctrl+- / Ctrl+0", "Zoom in / out / reset to 70%"),
                 ("Ctrl+,", "Settings & Appearance"),
                 ("Ctrl+Shift+C / V", "Copy selection / Paste"),

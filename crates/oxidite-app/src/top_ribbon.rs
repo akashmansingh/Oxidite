@@ -300,8 +300,8 @@ fn show_tabbar_contents(
     let rib_more_id = ui.id().with("rib_more_btn");
     let mut rib_more_rect = Rect::NOTHING;
     let mut rib_more_clicked = false;
-    let compact_rib = rest_rect.width() < 680.0;
-    let rib_w = if compact_rib { 184.0_f32 } else { 326.0_f32 };
+    let compact_rib = rest_rect.width() < 700.0;
+    let rib_w = if compact_rib { 196.0_f32 } else { 356.0_f32 };
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(rest_rect), |ui| {
         ui.horizontal_centered(|ui| {
@@ -601,7 +601,7 @@ fn show_tabbar_contents(
                         p,
                         "Cmd",
                         model.composer_visible,
-                        "Toggle Command Composer (Ctrl+Space)",
+                        "Toggle Terminal / Composer (Ctrl+Shift+L)",
                     )
                     .clicked()
                     {
@@ -614,8 +614,8 @@ fn show_tabbar_contents(
                 if icons::icon_button(
                     ui,
                     IconName::SidebarRight,
-                    Vec2::splat(28.0),
-                    15.0,
+                    Vec2::splat(30.0),
+                    17.0,
                     model.show_git_dock && !model.focus_mode,
                     p,
                     "Toggle changes pane (Ctrl+Shift+G)",
@@ -628,8 +628,8 @@ fn show_tabbar_contents(
                 if icons::icon_button(
                     ui,
                     IconName::Diff,
-                    Vec2::splat(28.0),
-                    15.0,
+                    Vec2::splat(30.0),
+                    17.0,
                     model.show_diff_pane && !model.focus_mode,
                     p,
                     "Toggle diff pane",
@@ -642,8 +642,8 @@ fn show_tabbar_contents(
                 if icons::icon_button(
                     ui,
                     IconName::Split,
-                    Vec2::splat(28.0),
-                    15.0,
+                    Vec2::splat(30.0),
+                    17.0,
                     model.active_tab_is_split,
                     p,
                     "Split terminal right (Ctrl+Shift+D)",
@@ -660,8 +660,8 @@ fn show_tabbar_contents(
                         ui,
                         &icon_atlas.share,
                         icons::TextureIconStyle {
-                            btn_size: Vec2::splat(28.0),
-                            icon_px: 15.0,
+                            btn_size: Vec2::splat(30.0),
+                            icon_px: 18.0,
                             pressed: model.share_open,
                             tint_fg: true,
                         },
@@ -676,8 +676,8 @@ fn show_tabbar_contents(
                         ui,
                         &icon_atlas.attach,
                         icons::TextureIconStyle {
-                            btn_size: Vec2::splat(28.0),
-                            icon_px: 15.0,
+                            btn_size: Vec2::splat(30.0),
+                            icon_px: 18.0,
                             pressed: false,
                             tint_fg: true,
                         },
@@ -692,8 +692,8 @@ fn show_tabbar_contents(
                         ui,
                         &icon_atlas.search,
                         icons::TextureIconStyle {
-                            btn_size: Vec2::splat(28.0),
-                            icon_px: 15.0,
+                            btn_size: Vec2::splat(30.0),
+                            icon_px: 18.0,
                             pressed: model.find_open,
                             tint_fg: true,
                         },
@@ -755,8 +755,8 @@ fn show_tabbar_contents(
                 if crate::git_dock::shadow_menu_row(
                     ui,
                     p,
-                    "Command composer",
-                    "Ctrl+Space",
+                    "Terminal / Composer",
+                    "Ctrl+Shift+L",
                     model.composer_visible,
                 ) {
                     menu_act = Some(TopRibbonAction::ToggleComposer);
