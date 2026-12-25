@@ -7,13 +7,14 @@ use crate::composer::{ComposerContext, ComposerEvent, ComposerState};
 use crate::core_state::{
     self, FindBarState, LeftRailTab, ShareModalState, TabWorkspace, WorkspaceCore,
 };
-use crate::design_system::{self, DesignTokens};
+use crate::design_system;
 use crate::diff_pane::{self, DiffPaneAction};
 use crate::gateway::{self, GatewayBootstrap};
 use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
 use crate::host_control;
 use crate::icons::{self, IconAtlas, IconName};
 use crate::input::{self, AppAction};
+use crate::overlays::{self, ShareModalAction, StatusBarAction, StatusBarModel};
 use crate::palette::{PaletteCommand, PaletteEntry, PaletteState};
 use crate::project_banner::BannerAction;
 use crate::settings_view::{SettingsBgEvent, SettingsSection, SettingsViewState};
@@ -21,10 +22,11 @@ use crate::split_tree::{DividerRect, PaneId, SplitAxis, SplitNode};
 use crate::ssh_modal::{NewSessionModalState, NewSessionRequest};
 use crate::terminal_view::{TerminalCanvas, TerminalRenderOpts};
 use crate::theme_sync::{self, DesktopPrefs};
+use crate::top_ribbon::{self, TabChipModel, TopRibbonAction, TopRibbonModel};
 use crate::web_themes::{self, ALL_PALETTES, UiPalette};
 use eframe::egui::{
-    self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Order,
-    Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Vec2,
+    self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Pos2,
+    Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Vec2,
 };
 use oxidite_client::{
     AttachmentUploadResponse, CreateShareResponse, LinkState, ProjectReport, RestClient,
@@ -1655,7 +1657,7 @@ impl eframe::App for OxiditeApp {
         if (ctx.zoom_factor() - self.ui_zoom).abs() > 0.001 {
             ctx.set_zoom_factor(self.ui_zoom);
         }
-        handle_borderless_window_resize(ctx);
+        overlays::handle_borderless_window_resize(ctx);
         self.drain_messages();
         self.handle_shortcuts_and_input(ctx);
         // Reset after shortcut/input checks so widgets rendered this frame recompute focus cleanly.
@@ -1722,140 +1724,72 @@ impl eframe::App for OxiditeApp {
         self.show_top_ribbon(ctx, p);
 
         // 2. Bottom Status Bar (#bar): `[you] --- [gateway] --- [host]`, `#msg`, Reclaim button, zoom, `#off`
-        egui::TopBottomPanel::bottom("oxidite-bar")
-            .exact_height(DesignTokens::STATUS_BAR_H)
-            .frame(design_system::panel_frame(p.bg32()).inner_margin(Margin::symmetric(12, 4)))
-            .show(ctx, |ui| {
-                let br = ui.max_rect();
-                design_system::hairline_h(ui.painter(), br, br.top(), p);
-                ui.horizontal_centered(|ui| {
-                    let (a_state, b_state, target_lbl, kib, viewer_mode, viewers_cnt) =
-                        if let Some(pane) = self.active_pane() {
-                            let a = match pane.link {
-                                LinkState::Connected => "ok",
-                                LinkState::Retrying { .. } | LinkState::Connecting => "retry",
-                                LinkState::AuthRequired | LinkState::Closed => "down",
-                            };
-                            let b = match &pane.session_state {
-                                SessionState::Running | SessionState::Starting => "ok",
-                                SessionState::Degraded => "warn",
-                                SessionState::Reconnecting { .. } => "retry",
-                                SessionState::Detached => "warn",
-                                SessionState::Exited { .. } | SessionState::Failed { .. } => "down",
-                            };
-                            (
-                                a,
-                                b,
-                                pane.title.clone(),
-                                pane.bytes_rx / 1024,
-                                pane.attach_mode == AttachMode::Viewer,
-                                pane.viewers_count,
-                            )
-                        } else {
-                            let a = if self.rest.is_some() { "ok" } else { "retry" };
-                            (a, "down", "host".to_string(), 0, false, 0)
-                        };
-
-                    draw_chain_status(ui, p, a_state, b_state, &target_lbl);
-                    ui.add_space(10.0);
-
-                    let msg_txt = if let Some((ref m, _)) = self.toast {
-                        m.clone()
-                    } else if let Some(pane) = self.active_pane() {
-                        match &pane.session_state {
-                            SessionState::Running => "Running".to_string(),
-                            SessionState::Starting => "Starting…".to_string(),
-                            SessionState::Degraded => "Degraded connection".to_string(),
-                            SessionState::Reconnecting { attempt } => {
-                                format!("Reconnecting (#{attempt})…")
-                            }
-                            SessionState::Detached => "Detached".to_string(),
-                            SessionState::Exited { code } => format!("Exited ({code:?})"),
-                            SessionState::Failed { reason } => format!("Failed: {reason}"),
-                        }
-                    } else {
-                        self.last_status_msg.clone()
-                    };
-                    ui.label(
-                        RichText::new(msg_txt)
-                            .monospace()
-                            .size(11.5)
-                            .color(p.fg32()),
-                    );
-
-                    if viewers_cnt > 0 || viewer_mode {
-                        let pill_txt = if viewer_mode {
-                            format!(
-                                "Read-only{}",
-                                if viewers_cnt > 1 {
-                                    format!(" · {viewers_cnt} watching")
-                                } else {
-                                    String::new()
-                                }
-                            )
-                        } else {
-                            format!("{viewers_cnt} viewing")
-                        };
-                        Frame::new()
-                            .fill(p.bg2_32())
-                            .stroke(Stroke::new(1.0_f32, p.line32()))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(6, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(pill_txt)
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(if viewer_mode { p.warn32() } else { p.mute32() }),
-                                );
-                            });
+        let (a_state, b_state, target_lbl, kib, viewer_mode, viewers_cnt, can_reclaim, reclaim_h) =
+            if let Some(pane) = self.active_pane() {
+                let a = match pane.link {
+                    LinkState::Connected => "ok",
+                    LinkState::Retrying { .. } | LinkState::Connecting => "retry",
+                    LinkState::AuthRequired | LinkState::Closed => "down",
+                };
+                let b = match &pane.session_state {
+                    SessionState::Running | SessionState::Starting => "ok",
+                    SessionState::Degraded => "warn",
+                    SessionState::Reconnecting { .. } => "retry",
+                    SessionState::Detached => "warn",
+                    SessionState::Exited { .. } | SessionState::Failed { .. } => "down",
+                };
+                (
+                    a,
+                    b,
+                    pane.title.clone(),
+                    pane.bytes_rx / 1024,
+                    pane.attach_mode == AttachMode::Viewer,
+                    pane.viewers_count,
+                    pane.attach_mode == AttachMode::Viewer && pane.handle.is_some(),
+                    pane.handle.clone(),
+                )
+            } else {
+                let a = if self.rest.is_some() { "ok" } else { "retry" };
+                (a, "down", "host".to_string(), 0, false, 0, false, None)
+            };
+        let msg_txt = if let Some((ref m, _)) = self.toast {
+            m.clone()
+        } else if let Some(pane) = self.active_pane() {
+            match &pane.session_state {
+                SessionState::Running => "Running".to_string(),
+                SessionState::Starting => "Starting…".to_string(),
+                SessionState::Degraded => "Degraded connection".to_string(),
+                SessionState::Reconnecting { attempt } => format!("Reconnecting (#{attempt})…"),
+                SessionState::Detached => "Detached".to_string(),
+                SessionState::Exited { code } => format!("Exited ({code:?})"),
+                SessionState::Failed { reason } => format!("Failed: {reason}"),
+            }
+        } else {
+            self.last_status_msg.clone()
+        };
+        let bar_model = StatusBarModel {
+            a_state,
+            b_state,
+            target_lbl: &target_lbl,
+            msg_txt: &msg_txt,
+            kib,
+            viewer_mode,
+            viewers_cnt,
+            can_reclaim,
+            ui_zoom: self.ui_zoom,
+        };
+        if let Some(act) = overlays::show_status_bar(ctx, p, &bar_model) {
+            match act {
+                StatusBarAction::ReclaimControl => {
+                    if let Some(h) = reclaim_h {
+                        self.rt.spawn(async move {
+                            let _ = h.takeover_writer().await;
+                        });
                     }
-
-                    if viewer_mode
-                        && let Some(pane) = self.active_pane()
-                        && let Some(ref handle) = pane.handle
-                    {
-                        let rbtn = egui::Button::new(
-                            RichText::new("Reclaim control").size(11.5).color(p.fg32()),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0_f32, p.warn32()));
-                        if ui.add(rbtn).clicked() {
-                            let h = handle.clone();
-                            self.rt.spawn(async move {
-                                let _ = h.takeover_writer().await;
-                            });
-                        }
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        ui.label(
-                            RichText::new(format!("{kib} KiB"))
-                                .monospace()
-                                .size(11.5)
-                                .color(p.mute32()),
-                        );
-                        let z_pct = (self.ui_zoom * 100.0).round() as u32;
-                        let z_btn = egui::Button::new(
-                            RichText::new(format!("{z_pct}%"))
-                                .monospace()
-                                .size(11.0)
-                                .color(p.mute32()),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0_f32, p.line32()))
-                        .corner_radius(CornerRadius::same(4));
-                        if ui
-                            .add(z_btn)
-                            .on_hover_text("UI zoom (Ctrl+= / Ctrl+- / click or Ctrl+0 for 70%)")
-                            .clicked()
-                        {
-                            self.execute_action(AppAction::ZoomReset, ctx);
-                        }
-                    });
-                });
-            });
+                }
+                StatusBarAction::ZoomReset => self.execute_action(AppAction::ZoomReset, ctx),
+            }
+        }
 
         // 3. Left Sidebar (#side): Workspaces/Worktree + #act Activity (starts directly below top bar)
         let screen_w = ctx.screen_rect().width().max(640.0);
@@ -2268,7 +2202,7 @@ impl eframe::App for OxiditeApp {
         }
 
         self.show_share_modal(ctx, p);
-        self.show_help_modal(ctx, p);
+        overlays::show_help_modal(ctx, p, &mut self.help_open);
 
         let s_tx = self.settings_tx.clone();
         let base_str = self
@@ -2562,100 +2496,7 @@ impl OxiditeApp {
     }
 
     fn show_activity_sidebar(&mut self, ui: &mut egui::Ui, p: &UiPalette) {
-        let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
-        ui.painter().line_segment(
-            [
-                Pos2::new(hr.left(), hr.top()),
-                Pos2::new(hr.right(), hr.top()),
-            ],
-            Stroke::new(1.0_f32, p.line32()),
-        );
-        ui.painter().line_segment(
-            [
-                Pos2::new(hr.left(), hr.bottom()),
-                Pos2::new(hr.right(), hr.bottom()),
-            ],
-            Stroke::new(1.0_f32, p.line32()),
-        );
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(hr.shrink2(Vec2::new(12.0, 0.0))),
-            |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(
-                        RichText::new("Activity")
-                            .font(crate::theme_sync::font_bold(14.0))
-                            .color(p.fg32()),
-                    );
-                    if !self.core.activity_log.is_empty() {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{} events", self.core.activity_log.len()))
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(p.mute32()),
-                            );
-                        });
-                    }
-                });
-            },
-        );
-
-        let mut focus_sid: Option<String> = None;
-        ScrollArea::vertical()
-            .id_salt("oxidite-act-scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if self.core.activity_log.is_empty() {
-                    Frame::new()
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("Session updates appear here.")
-                                    .size(11.5)
-                                    .color(p.mute32()),
-                            );
-                        });
-                    return;
-                }
-                for item in self.core.activity_log.iter().rev() {
-                    let dot_col = match item.state_kind.as_str() {
-                        "Running" => p.addbar32(),
-                        "Reconnecting" | "Degraded" => p.warn32(),
-                        "Failed" | "Exited" => p.delbar32(),
-                        _ => p.mute32(),
-                    };
-                    let (r, resp) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(r, 0, p.bg2_32());
-                    }
-                    ui.painter().circle_filled(
-                        Pos2::new(r.left() + 14.0, r.center().y),
-                        3.8,
-                        dot_col,
-                    );
-                    ui.painter().with_clip_rect(r).text(
-                        Pos2::new(r.left() + 26.0, r.top() + 5.0),
-                        egui::Align2::LEFT_TOP,
-                        &item.title,
-                        crate::theme_sync::font_bold(12.5),
-                        p.fg32(),
-                    );
-                    ui.painter().with_clip_rect(r).text(
-                        Pos2::new(r.left() + 26.0, r.top() + 20.5),
-                        egui::Align2::LEFT_TOP,
-                        &item.detail,
-                        egui::FontId::monospace(10.5),
-                        p.mute32(),
-                    );
-                    if resp.clicked()
-                        && let Some(ref sid) = item.session_id
-                    {
-                        focus_sid = Some(sid.clone());
-                    }
-                }
-            });
-        if let Some(sid) = focus_sid
+        if let Some(sid) = overlays::show_activity_sidebar(ui, p, &self.core.activity_log)
             && let Some(rec) = self.remote_sessions.iter().find(|s| s.id == sid).cloned()
         {
             self.attach_or_focus_session(&rec);
@@ -2663,769 +2504,113 @@ impl OxiditeApp {
     }
 
     fn show_top_ribbon(&mut self, ctx: &egui::Context, p: &UiPalette) {
-        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        egui::TopBottomPanel::top("oxidite-top-ribbon")
-            .exact_height(40.0)
-            .frame(
-                Frame::new()
-                    .fill(p.bg2_32())
-                    .inner_margin(Margin::ZERO)
-                    .stroke(Stroke::NONE),
-            )
-            .show(ctx, |ui| {
-                let tb_r = ui.max_rect();
-                ui.painter().rect_filled(tb_r, 0, p.bg2_32());
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(tb_r.left(), tb_r.bottom()),
-                        Pos2::new(tb_r.right(), tb_r.bottom()),
-                    ],
-                    Stroke::new(1.0_f32, p.line32()),
+        let tab_chips: Vec<TabChipModel<'_>> = self
+            .core
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| {
+                let fp = self.panes.get(&tab.focused_pane);
+                let title = if self.prefs.use_active_title {
+                    fp.map_or("shell", |pane| pane.title.as_str())
+                } else {
+                    "shell"
+                };
+                TabChipModel {
+                    title,
+                    link: fp.map_or(LinkState::Closed, |pane| pane.link),
+                    is_active: idx == self.core.active_tab,
+                    is_split: tab.tree.leaf_count() > 1,
+                    active_agent: fp.and_then(|pane| pane.active_agent.as_deref()),
+                    shell_kind: fp.and_then(|pane| pane.shell_kind.as_deref()),
+                    is_ssh: fp.is_some_and(|pane| pane.is_ssh),
+                }
+            })
+            .collect();
+        let active_tab_is_split = self
+            .core
+            .tabs
+            .get(self.core.active_tab)
+            .is_some_and(|t| t.tree.leaf_count() > 1);
+        let mut model = TopRibbonModel {
+            show_sidebar: self.core.show_sidebar,
+            focus_mode: self.core.focus_mode,
+            left_rail: self.core.left_rail,
+            side_w_last: self.side_w_last,
+            settings_open: self.settings.open,
+            settings_section: self.settings.section,
+            new_modal_open: self.new_modal.open,
+            always_show_tabs: self.prefs.always_show_tabs,
+            tabs: &tab_chips,
+            show_git_dock: self.core.show_git_dock,
+            show_diff_pane: self.core.show_diff_pane,
+            active_tab_is_split,
+            share_open: self.share_modal.open,
+            find_open: self.find_bar.open,
+            composer_visible: self.composer.visible,
+            help_open: self.help_open,
+            rib_more_open: &mut self.rib_more_open,
+        };
+        let Some(act) =
+            top_ribbon::show_top_ribbon(ctx, p, &self.icon_atlas, &self.setting_tex, &mut model)
+        else {
+            return;
+        };
+        match act {
+            TopRibbonAction::SetLeftRail(tab) => self.core.left_rail = tab,
+            TopRibbonAction::OpenSettings(sec) => {
+                self.settings.open_section(
+                    sec,
+                    &self.rt,
+                    self.rest.as_ref(),
+                    &self.settings_tx,
+                    ctx,
                 );
-
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-
-                    if cfg!(target_os = "macos") {
-                        draw_macos_traffic_lights(ui, ctx, p, is_max);
-                    }
-
-                    // Left rail controls aligned flush over #side when visible
-                    let rail_w = if self.core.show_sidebar && !self.core.focus_mode {
-                        let reserve = if cfg!(target_os = "macos") { 68.0 } else { 0.0 };
-                        (self.side_w_last - reserve).max(168.0)
-                    } else {
-                        80.0
-                    };
-
-                    let (rail_r, _) =
-                        ui.allocate_exact_size(Vec2::new(rail_w, 40.0), Sense::hover());
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(rail_r.right(), tb_r.top()),
-                            Pos2::new(rail_r.right(), tb_r.bottom()),
-                        ],
-                        Stroke::new(1.0_f32, p.line32()),
-                    );
-                    ui.scope_builder(
-                        egui::UiBuilder::new().max_rect(rail_r.shrink2(Vec2::new(8.0, 0.0))),
-                        |ui| {
-                            ui.horizontal_centered(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                if self.core.show_sidebar && !self.core.focus_mode {
-                                    if icons::icon_button(
-                                        ui,
-                                        IconName::Sessions,
-                                        Vec2::splat(28.0),
-                                        15.0,
-                                        self.core.left_rail == LeftRailTab::Workspaces,
-                                        p,
-                                        "Workspaces",
-                                    )
-                                    .clicked()
-                                    {
-                                        self.core.left_rail = LeftRailTab::Workspaces;
-                                    }
-                                    if icons::icon_button(
-                                        ui,
-                                        IconName::Folder,
-                                        Vec2::splat(28.0),
-                                        15.0,
-                                        self.core.left_rail == LeftRailTab::Worktree,
-                                        p,
-                                        "Files / Worktree",
-                                    )
-                                    .clicked()
-                                    {
-                                        self.core.left_rail = LeftRailTab::Worktree;
-                                    }
-                                    if icons::icon_button(
-                                        ui,
-                                        IconName::Devices,
-                                        Vec2::splat(28.0),
-                                        15.0,
-                                        self.settings.open
-                                            && self.settings.section == SettingsSection::Devices,
-                                        p,
-                                        "Machines & paired devices",
-                                    )
-                                    .clicked()
-                                    {
-                                        self.settings.open_section(
-                                            SettingsSection::Devices,
-                                            &self.rt,
-                                            self.rest.as_ref(),
-                                            &self.settings_tx,
-                                            ctx,
-                                        );
-                                    }
-
-                                    // Draggable gap inside left rail
-                                    let gap_w = (ui.available_width() - 68.0).max(0.0);
-                                    if gap_w > 4.0 {
-                                        let (_, drag_r) = ui.allocate_exact_size(
-                                            Vec2::new(gap_w, 40.0),
-                                            Sense::click_and_drag(),
-                                        );
-                                        if drag_r.drag_started() {
-                                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                                        }
-                                        if drag_r.double_clicked() {
-                                            ctx.send_viewport_cmd(
-                                                egui::ViewportCommand::Maximized(!is_max),
-                                            );
-                                        }
-                                    }
-                                }
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    if icons::bordered_plus_button(
-                                        ui,
-                                        icons::BoxedPlusStyle {
-                                            size: Vec2::splat(28.0),
-                                            fill: Color32::TRANSPARENT,
-                                            border: p.mute32(),
-                                            pressed: self.new_modal.open,
-                                        },
-                                        p,
-                                        "New session (Alt+Shift+N)",
-                                    )
-                                    .clicked()
-                                    {
-                                        let cwd = self
-                                            .active_pane()
-                                            .and_then(|pane| pane.canvas.terminal.cwd.as_ref())
-                                            .map(|c| c.display().to_string());
-                                        self.new_modal.open_local(cwd.as_deref());
-                                    }
-                                    if icons::texture_icon_button(
-                                        ui,
-                                        &self.setting_tex,
-                                        icons::TextureIconStyle {
-                                            btn_size: Vec2::splat(28.0),
-                                            icon_px: 16.0,
-                                            pressed: self.settings.open
-                                                && self.settings.section
-                                                    == SettingsSection::Appearance,
-                                            tint_fg: true,
-                                        },
-                                        p,
-                                        "Settings (Ctrl+,)",
-                                    )
-                                    .clicked()
-                                    {
-                                        self.settings.open_section(
-                                            SettingsSection::Appearance,
-                                            &self.rt,
-                                            self.rest.as_ref(),
-                                            &self.settings_tx,
-                                            ctx,
-                                        );
-                                    }
-                                });
-                            });
-                        },
-                    );
-
-                    // #sb sidebar toggle (40x40 compartment directly after left rail seam)
-                    let sb_alloc = ui.allocate_exact_size(
-                        Vec2::new(DesignTokens::SB_TOGGLE_W, DesignTokens::TOP_RIBBON_H),
-                        Sense::click(),
-                    );
-                    let sb_resp = sb_alloc.1;
-                    if sb_resp.hovered() {
-                        let fill_r = Rect::from_min_max(
-                            Pos2::new(sb_alloc.0.left() + 1.0, tb_r.top()),
-                            Pos2::new(sb_alloc.0.right() - 1.0, tb_r.bottom()),
-                        );
-                        ui.painter().rect_filled(fill_r, 0, p.bg3_32());
-                    }
-                    let sb_sep_x = sb_alloc.0.right();
-                    design_system::hairline_v(ui.painter(), sb_sep_x, tb_r.top(), tb_r.bottom(), p);
-                    icons::draw_icon(
-                        ui.painter(),
-                        Rect::from_center_size(sb_alloc.0.center(), Vec2::splat(16.0)),
-                        IconName::SidebarLeft,
-                        if self.core.show_sidebar && !self.core.focus_mode {
-                            p.fg32()
-                        } else {
-                            p.mute32()
-                        },
-                    );
-                    if sb_resp
-                        .on_hover_text("Toggle sidebar (Ctrl+Shift+B)")
-                        .clicked()
-                    {
-                        self.core.toggle_sidebar_preserving_focus();
-                    }
-
-                    // Reserve right-hand OS caption controls (Windows/Linux)
-                    let win_ctrl_w = if cfg!(target_os = "macos") {
-                        0.0
-                    } else if cfg!(target_os = "linux") {
-                        102.0
-                    } else {
-                        120.0
-                    };
-                    let tab_area_left = sb_sep_x + 1.0;
-                    let tab_area_right = (tb_r.right() - win_ctrl_w).max(tab_area_left + 80.0);
-                    let rest_rect = Rect::from_min_max(
-                        Pos2::new(tab_area_left, tb_r.top()),
-                        Pos2::new(tab_area_right, tb_r.bottom()),
-                    );
-                    self.show_tabbar_contents(ui, rest_rect, p);
-
-                    if !cfg!(target_os = "macos") {
-                        let win_rect =
-                            Rect::from_min_max(Pos2::new(tab_area_right, tb_r.top()), tb_r.max);
-                        draw_right_window_controls(ui, ctx, win_rect, p, is_max);
-                    }
-                });
-            });
-    }
-
-    fn show_tabbar_contents(&mut self, ui: &mut egui::Ui, rest_rect: Rect, p: &UiPalette) {
-        let rib_more_id = ui.id().with("rib_more_btn");
-        let mut rib_more_rect = Rect::NOTHING;
-        let mut rib_more_clicked = false;
-        let compact_rib = rest_rect.width() < 760.0;
-        let rib_w = if compact_rib { 184.0_f32 } else { 384.0_f32 };
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rest_rect), |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-
-                let tabs_w = (rest_rect.width() - rib_w).max(60.0);
-                let addtab_reserve = 36.0_f32;
-                let tabs_scroll_max = (tabs_w - addtab_reserve).max(20.0);
-
-                ui.allocate_ui_with_layout(
-                    Vec2::new(tabs_w, 40.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        if self.prefs.always_show_tabs || self.core.tabs.len() > 1 {
-                            let mut switch_to = None;
-                            let mut close_idx = None;
-                            let n_tabs = self.core.tabs.len().max(1) as f32;
-                            let tab_w = (tabs_scroll_max / n_tabs).clamp(92.0, 195.0);
-                            let total_tabs_w = (tab_w * n_tabs).min(tabs_scroll_max);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(total_tabs_w, 40.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                                    ScrollArea::horizontal()
-                                        .id_salt("oxidite-tabs-scroll")
-                                        .scroll_bar_visibility(
-                                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                                        )
-                                        .show(ui, |ui| {
-                                            ui.horizontal_centered(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 0.0;
-                                                for (idx, tab) in self.core.tabs.iter().enumerate()
-                                                {
-                                                    let is_active = idx == self.core.active_tab;
-                                                    let fp = self.panes.get(&tab.focused_pane);
-                                                    let title = if self.prefs.use_active_title {
-                                                        fp.map_or("shell", |pane| {
-                                                            pane.title.as_str()
-                                                        })
-                                                    } else {
-                                                        "shell"
-                                                    };
-                                                    let link =
-                                                        fp.map_or(LinkState::Closed, |p| p.link);
-                                                    let top_col = match link {
-                                                        LinkState::Connected => p.acc32(),
-                                                        LinkState::Retrying { .. }
-                                                        | LinkState::Connecting => p.warn32(),
-                                                        LinkState::AuthRequired
-                                                        | LinkState::Closed => p.delbar32(),
-                                                    };
-                                                    let (t_rect, _) = ui.allocate_exact_size(
-                                                        Vec2::new(tab_w, 40.0),
-                                                        Sense::hover(),
-                                                    );
-
-                                                    let body_r = Rect::from_min_max(
-                                                        t_rect.min,
-                                                        Pos2::new(
-                                                            t_rect.right() - 28.0,
-                                                            t_rect.bottom(),
-                                                        ),
-                                                    );
-                                                    let body_resp = ui.interact(
-                                                        body_r,
-                                                        ui.id().with(("tab_btn", idx)),
-                                                        Sense::click(),
-                                                    );
-                                                    let close_r = Rect::from_center_size(
-                                                        Pos2::new(
-                                                            t_rect.right() - 15.0,
-                                                            t_rect.center().y,
-                                                        ),
-                                                        Vec2::splat(22.0),
-                                                    );
-                                                    let close_resp = ui.interact(
-                                                        close_r,
-                                                        ui.id().with(("tab_close", idx)),
-                                                        Sense::click(),
-                                                    );
-
-                                                    if is_active {
-                                                        ui.painter().rect_filled(
-                                                            t_rect,
-                                                            0,
-                                                            p.bg32(),
-                                                        );
-                                                        ui.painter().rect_filled(
-                                                            Rect::from_min_size(
-                                                                t_rect.min,
-                                                                Vec2::new(t_rect.width(), 2.0),
-                                                            ),
-                                                            0,
-                                                            top_col,
-                                                        );
-                                                    } else if body_resp.hovered()
-                                                        || close_resp.hovered()
-                                                    {
-                                                        ui.painter().rect_filled(
-                                                            t_rect,
-                                                            0,
-                                                            p.bg3_32(),
-                                                        );
-                                                    }
-                                                    // Split pair indicator
-                                                    if tab.tree.leaf_count() > 1 {
-                                                        ui.painter().rect_filled(
-                                                            Rect::from_min_size(
-                                                                Pos2::new(
-                                                                    t_rect.left(),
-                                                                    t_rect.bottom() - 2.0,
-                                                                ),
-                                                                Vec2::new(t_rect.width(), 2.0),
-                                                            ),
-                                                            0,
-                                                            p.acc2_32(),
-                                                        );
-                                                    }
-                                                    ui.painter().line_segment(
-                                                        [
-                                                            Pos2::new(t_rect.right(), t_rect.top()),
-                                                            Pos2::new(
-                                                                t_rect.right(),
-                                                                t_rect.bottom(),
-                                                            ),
-                                                        ],
-                                                        Stroke::new(1.0_f32, p.line32()),
-                                                    );
-
-                                                    // Agent / Shell logo + label
-                                                    let badge_r = Rect::from_center_size(
-                                                        Pos2::new(
-                                                            t_rect.left() + 18.0,
-                                                            t_rect.center().y,
-                                                        ),
-                                                        Vec2::splat(16.0),
-                                                    );
-                                                    icons::draw_agent_badge(
-                                                        ui.painter(),
-                                                        badge_r,
-                                                        &self.icon_atlas,
-                                                        fp.and_then(|pane| {
-                                                            pane.active_agent.as_deref()
-                                                        }),
-                                                        fp.and_then(|pane| {
-                                                            pane.shell_kind.as_deref()
-                                                        }),
-                                                        fp.is_some_and(|pane| pane.is_ssh),
-                                                        p,
-                                                    );
-
-                                                    let txt_r = Rect::from_min_max(
-                                                        Pos2::new(
-                                                            badge_r.right() + 6.0,
-                                                            t_rect.top(),
-                                                        ),
-                                                        Pos2::new(
-                                                            close_r.left() - 4.0,
-                                                            t_rect.bottom(),
-                                                        ),
-                                                    );
-                                                    let tab_font = if is_active {
-                                                        crate::theme_sync::font_bold(13.0)
-                                                    } else {
-                                                        egui::FontId::proportional(13.0)
-                                                    };
-                                                    let shown_title = fit_text_width(
-                                                        ui,
-                                                        title,
-                                                        &tab_font,
-                                                        txt_r.width(),
-                                                    );
-                                                    ui.painter().with_clip_rect(txt_r).text(
-                                                        Pos2::new(txt_r.left(), t_rect.center().y),
-                                                        egui::Align2::LEFT_CENTER,
-                                                        shown_title,
-                                                        tab_font,
-                                                        if is_active {
-                                                            p.fg32()
-                                                        } else {
-                                                            p.mute32()
-                                                        },
-                                                    );
-
-                                                    // Prominent close button (×)
-                                                    if close_resp.hovered() {
-                                                        ui.painter().rect_filled(
-                                                            close_r,
-                                                            CornerRadius::same(5),
-                                                            p.bg3_32(),
-                                                        );
-                                                    }
-                                                    let fg = p.fg32();
-                                                    let close_col = if close_resp.hovered() {
-                                                        fg
-                                                    } else if is_active {
-                                                        Color32::from_rgba_unmultiplied(
-                                                            fg.r(),
-                                                            fg.g(),
-                                                            fg.b(),
-                                                            215,
-                                                        )
-                                                    } else {
-                                                        Color32::from_rgba_unmultiplied(
-                                                            fg.r(),
-                                                            fg.g(),
-                                                            fg.b(),
-                                                            145,
-                                                        )
-                                                    };
-                                                    let cc = close_r.center();
-                                                    let arm = 4.2_f32;
-                                                    let stroke_w = if close_resp.hovered() {
-                                                        1.9_f32
-                                                    } else {
-                                                        1.65_f32
-                                                    };
-                                                    ui.painter().line_segment(
-                                                        [
-                                                            Pos2::new(cc.x - arm, cc.y - arm),
-                                                            Pos2::new(cc.x + arm, cc.y + arm),
-                                                        ],
-                                                        Stroke::new(stroke_w, close_col),
-                                                    );
-                                                    ui.painter().line_segment(
-                                                        [
-                                                            Pos2::new(cc.x + arm, cc.y - arm),
-                                                            Pos2::new(cc.x - arm, cc.y + arm),
-                                                        ],
-                                                        Stroke::new(stroke_w, close_col),
-                                                    );
-
-                                                    if close_resp.clicked() {
-                                                        close_idx = Some(idx);
-                                                    } else if body_resp.clicked() {
-                                                        switch_to = Some(idx);
-                                                    }
-                                                }
-                                            });
-                                        });
-                                },
-                            );
-                            if let Some(i) = switch_to {
-                                self.core.active_tab = i;
-                            }
-                            if let Some(i) = close_idx {
-                                self.close_tab(i);
-                            }
-                        }
-
-                        // '+' addtab button (.addtab): square rounded bordered button
-                        ui.add_space(5.0);
-                        if icons::bordered_plus_button(
-                            ui,
-                            icons::BoxedPlusStyle {
-                                size: Vec2::splat(28.0),
-                                fill: p.bg2_32(),
-                                border: p.line32(),
-                                pressed: false,
-                            },
-                            p,
-                            "New quick shell tab (Ctrl+Shift+T)",
-                        )
-                        .clicked()
-                        {
-                            self.spawn_local_tab();
-                        }
-
-                        // Remaining empty space inside tabs_w is draggable titlebar area
-                        let drag_w = ui.available_width();
-                        if drag_w > 4.0 {
-                            let is_max =
-                                ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
-                            let (_, drag_r) = ui.allocate_exact_size(
-                                Vec2::new(drag_w, 40.0),
-                                Sense::click_and_drag(),
-                            );
-                            if drag_r.drag_started() {
-                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                            }
-                            if drag_r.double_clicked() {
-                                ui.ctx()
-                                    .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
-                            }
-                        }
-                    },
-                );
-
-                // Right .rib cluster:
-                // Full (>= 760px): Find Attach Share | Split Diff Changes | Cmd ? Expand
-                // Compact (< 760px): Split Diff Changes | ••• Expand
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.add_space(4.0);
-
-                    if icons::icon_button(
-                        ui,
-                        IconName::Expand,
-                        Vec2::splat(28.0),
-                        15.0,
-                        self.core.focus_mode,
-                        p,
-                        "Focus mode (Ctrl+Shift+Z)",
-                    )
-                    .clicked()
-                    {
-                        self.execute_action(AppAction::ToggleZoomPane, ui.ctx());
-                    }
-
-                    if compact_rib {
-                        let more_resp = rib_text_btn(
-                            ui,
-                            p,
-                            "•••",
-                            self.rib_more_open,
-                            "More actions (Find, Attach, Share, Composer, Shortcuts)",
-                        );
-                        rib_more_rect = more_resp.rect;
-                        if more_resp.clicked() {
-                            rib_more_clicked = true;
-                            self.rib_more_open = !self.rib_more_open;
-                        }
-                    } else {
-                        if rib_text_btn(ui, p, "?", self.help_open, "Keyboard shortcuts").clicked()
-                        {
-                            self.help_open = !self.help_open;
-                        }
-                        if rib_text_btn(
-                            ui,
-                            p,
-                            "Cmd",
-                            self.composer.visible,
-                            "Toggle Command Composer (Ctrl+Space)",
-                        )
-                        .clicked()
-                        {
-                            self.composer.visible = !self.composer.visible;
-                        }
-                    }
-
-                    draw_rib_sep(ui, p);
-
-                    if icons::icon_button(
-                        ui,
-                        IconName::SidebarRight,
-                        Vec2::splat(28.0),
-                        15.0,
-                        self.core.show_git_dock && !self.core.focus_mode,
-                        p,
-                        "Toggle changes pane (Ctrl+Shift+G)",
-                    )
-                    .clicked()
-                    {
-                        if self.core.focus_mode {
-                            self.core.focus_mode = false;
-                            self.core.show_git_dock = true;
-                        } else {
-                            self.execute_action(AppAction::ToggleGitPanel, ui.ctx());
-                        }
-                    }
-
-                    if icons::icon_button(
-                        ui,
-                        IconName::Diff,
-                        Vec2::splat(28.0),
-                        15.0,
-                        self.core.show_diff_pane && !self.core.focus_mode,
-                        p,
-                        "Toggle diff pane",
-                    )
-                    .clicked()
-                    {
-                        if self.core.focus_mode {
-                            self.core.focus_mode = false;
-                            self.core.show_diff_pane = true;
-                        } else {
-                            self.core.show_diff_pane = !self.core.show_diff_pane;
-                        }
-                    }
-
-                    let is_split = self
-                        .core
-                        .tabs
-                        .get(self.core.active_tab)
-                        .is_some_and(|t| t.tree.leaf_count() > 1);
-                    if icons::icon_button(
-                        ui,
-                        IconName::Split,
-                        Vec2::splat(28.0),
-                        15.0,
-                        is_split,
-                        p,
-                        "Split terminal right (Ctrl+Shift+D)",
-                    )
-                    .clicked()
-                    {
-                        self.split_active_pane(SplitAxis::Horizontal);
-                    }
-
-                    if !compact_rib {
-                        draw_rib_sep(ui, p);
-
-                        if rib_text_btn(
-                            ui,
-                            p,
-                            "Share",
-                            self.share_modal.open,
-                            "Share live session link",
-                        )
-                        .clicked()
-                        {
-                            self.share_modal.open = true;
-                            self.share_modal.error = None;
-                        }
-                        if rib_text_btn(
-                            ui,
-                            p,
-                            "Attach",
-                            false,
-                            "Attach file or screenshot into terminal",
-                        )
-                        .clicked()
-                        {
-                            self.spawn_native_attach_picker();
-                        }
-                        if rib_text_btn(
-                            ui,
-                            p,
-                            "Find",
-                            self.find_bar.open,
-                            "Search scrollback (Ctrl+Shift+F)",
-                        )
-                        .clicked()
-                        {
-                            self.find_bar.open = !self.find_bar.open;
-                            if self.find_bar.open {
-                                self.find_bar.focus_input = true;
-                            }
-                        }
-                    }
-                });
-            });
-        });
-
-        if compact_rib && self.rib_more_open && rib_more_rect != Rect::NOTHING {
-            let mut menu_act = None;
-            let menu_w = 244.0_f32;
-            let close_menu = crate::git_dock::show_shadow_menu(
-                ui.ctx(),
-                rib_more_id,
-                crate::git_dock::ShadowMenuSpec {
-                    anchor: Pos2::new(
-                        (rib_more_rect.right() - menu_w).max(8.0),
-                        rib_more_rect.bottom() + 4.0,
-                    ),
-                    width: menu_w,
-                    anchor_bottom: false,
-                },
-                p,
-                |ui| {
-                    if crate::git_dock::shadow_menu_row(
-                        ui,
-                        p,
-                        "Find in scrollback",
-                        "Ctrl+Shift+F",
-                        self.find_bar.open,
-                    ) {
-                        menu_act = Some(1_u8);
-                    }
-                    if crate::git_dock::shadow_menu_row(
-                        ui,
-                        p,
-                        "Attach file or screenshot",
-                        "Paste",
-                        false,
-                    ) {
-                        menu_act = Some(2);
-                    }
-                    if crate::git_dock::shadow_menu_row(
-                        ui,
-                        p,
-                        "Share live session",
-                        "Link",
-                        self.share_modal.open,
-                    ) {
-                        menu_act = Some(3);
-                    }
-                    if crate::git_dock::shadow_menu_row(
-                        ui,
-                        p,
-                        "Command composer",
-                        "Ctrl+Space",
-                        self.composer.visible,
-                    ) {
-                        menu_act = Some(4);
-                    }
-                    if crate::git_dock::shadow_menu_row(
-                        ui,
-                        p,
-                        "Keyboard shortcuts",
-                        "?",
-                        self.help_open,
-                    ) {
-                        menu_act = Some(5);
-                    }
-                },
-            );
-            if menu_act.is_some() || (close_menu && !rib_more_clicked) {
-                self.rib_more_open = false;
             }
-            match menu_act {
-                Some(1) => {
-                    self.find_bar.open = !self.find_bar.open;
-                    if self.find_bar.open {
-                        self.find_bar.focus_input = true;
-                    }
-                }
-                Some(2) => self.spawn_native_attach_picker(),
-                Some(3) => {
-                    self.share_modal.open = true;
-                    self.share_modal.error = None;
-                }
-                Some(4) => {
-                    self.composer.visible = !self.composer.visible;
-                }
-                Some(5) => {
-                    self.help_open = !self.help_open;
-                }
-                _ => {}
+            TopRibbonAction::OpenNewSessionModal => {
+                let cwd = self
+                    .active_pane()
+                    .and_then(|pane| pane.canvas.terminal.cwd.as_ref())
+                    .map(|c| c.display().to_string());
+                self.new_modal.open_local(cwd.as_deref());
             }
-        } else if !compact_rib {
-            self.rib_more_open = false;
+            TopRibbonAction::ToggleSidebar => self.core.toggle_sidebar_preserving_focus(),
+            TopRibbonAction::SelectTab(i) => self.core.active_tab = i,
+            TopRibbonAction::CloseTab(i) => self.close_tab(i),
+            TopRibbonAction::SpawnLocalTab => self.spawn_local_tab(),
+            TopRibbonAction::ToggleFocusMode => {
+                self.execute_action(AppAction::ToggleZoomPane, ctx);
+            }
+            TopRibbonAction::ToggleHelp => self.help_open = !self.help_open,
+            TopRibbonAction::ToggleComposer => self.composer.visible = !self.composer.visible,
+            TopRibbonAction::ToggleGitDock => {
+                if self.core.focus_mode {
+                    self.core.focus_mode = false;
+                    self.core.show_git_dock = true;
+                } else {
+                    self.execute_action(AppAction::ToggleGitPanel, ctx);
+                }
+            }
+            TopRibbonAction::ToggleDiffPane => {
+                if self.core.focus_mode {
+                    self.core.focus_mode = false;
+                    self.core.show_diff_pane = true;
+                } else {
+                    self.core.show_diff_pane = !self.core.show_diff_pane;
+                }
+            }
+            TopRibbonAction::SplitHorizontal => self.split_active_pane(SplitAxis::Horizontal),
+            TopRibbonAction::OpenShare => {
+                self.share_modal.open = true;
+                self.share_modal.error = None;
+            }
+            TopRibbonAction::NativeAttach => self.spawn_native_attach_picker(),
+            TopRibbonAction::ToggleFind => {
+                self.find_bar.open = !self.find_bar.open;
+                if self.find_bar.open {
+                    self.find_bar.focus_input = true;
+                }
+            }
         }
     }
 
@@ -3541,26 +2726,7 @@ impl OxiditeApp {
 
         let tab_idx = self.core.active_tab;
         let Some(tab) = self.core.tabs.get(tab_idx) else {
-            let empty_rect = ui.available_rect_before_wrap();
-            ui.allocate_rect(empty_rect, Sense::hover());
-            design_system::paint_dotted_stage(ui.painter(), empty_rect, &self.dot_grid_tex, p);
-            let painter = ui.painter().with_clip_rect(empty_rect);
-            let tx = empty_rect.left() + 32.0;
-            let mid_y = empty_rect.center().y;
-            painter.text(
-                Pos2::new(tx, mid_y - 4.0),
-                egui::Align2::LEFT_BOTTOM,
-                "Nothing attached",
-                theme_sync::font_bold(24.0),
-                p.fg32(),
-            );
-            painter.text(
-                Pos2::new(tx, mid_y + 4.0),
-                egui::Align2::LEFT_TOP,
-                "Pick a session on the left, or press + to start one.",
-                egui::FontId::proportional(13.5),
-                p.mute32(),
-            );
+            overlays::show_empty_stage(ui, p, &self.dot_grid_tex);
             return;
         };
 
@@ -3897,669 +3063,46 @@ impl OxiditeApp {
     }
 
     fn show_share_modal(&mut self, ctx: &egui::Context, p: &UiPalette) {
-        if !self.share_modal.open {
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.share_modal.open = false;
-            return;
-        }
         let sid = self
             .active_pane()
             .and_then(|pane| pane.session_id.map(|id| id.to_string()));
-        let mut close = false;
-        let mut create_now = false;
-        let mut revoke_tok: Option<String> = None;
-
-        let sr = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("oxidite-share-backdrop"))
-            .order(Order::Middle)
-            .fixed_pos(sr.min)
-            .show(ctx, |ui| {
-                let (bg_r, resp) = ui.allocate_exact_size(sr.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(bg_r, 0, Color32::from_rgba_unmultiplied(0, 0, 0, 150));
-                if resp.clicked() {
-                    self.share_modal.open = false;
-                }
-            });
-        if !self.share_modal.open {
+        let Some(act) = overlays::show_share_modal(ctx, p, &mut self.share_modal, sid.is_some())
+        else {
             return;
-        }
-        let share_w = (sr.width() - 32.0).clamp(340.0, 460.0);
-        let share_h = (sr.height() - 36.0).clamp(280.0, 360.0);
-        egui::Window::new("Share session")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .order(Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([share_w, share_h])
-            .frame(
-                Frame::window(&ctx.style())
-                    .fill(p.bg32())
-                    .stroke(Stroke::new(1.0_f32, p.line32()))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(22)),
-            )
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("Share session")
-                        .strong()
-                        .size(19.0)
-                        .color(p.fg32()),
-                );
-                ui.label(
-                    RichText::new("Generate a scoped, expiring share link. Viewers cannot type or run commands.")
-                        .size(12.5)
-                        .color(p.mute32()),
-                );
-                ui.add_space(10.0);
-
-                ui.horizontal(|ui| {
-                    ui.label("Permission:");
-                    ui.selectable_value(&mut self.share_modal.mode, "viewer".into(), "Viewer (read-only)");
-                    ui.selectable_value(&mut self.share_modal.mode, "writer".into(), "Writer (interactive)");
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("Expires:");
-                    ui.selectable_value(&mut self.share_modal.ttl_secs, 600, "10 min");
-                    ui.selectable_value(&mut self.share_modal.ttl_secs, 3600, "1 hour");
-                    ui.selectable_value(&mut self.share_modal.ttl_secs, 86400, "24 hours");
-                });
-                ui.add_space(10.0);
-
-                if let Some(ref err) = self.share_modal.error {
-                    ui.label(RichText::new(err).color(p.delbar32()));
-                    ui.add_space(6.0);
-                }
-
-                ScrollArea::vertical()
-                    .id_salt("share-links-list")
-                    .max_height(130.0)
-                    .show(ui, |ui| {
-                        for (tok, summary, ttl) in &self.share_modal.shares {
-                            Frame::new()
-                                .fill(p.bg2_32())
-                                .stroke(Stroke::new(1.0_f32, p.line32()))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(8, 6))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("{summary} ({ttl}s)"))
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(p.fg32()),
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui.small_button("Revoke").clicked() {
-                                                revoke_tok = Some(tok.clone());
-                                            }
-                                        });
-                                    });
-                                });
-                            ui.add_space(4.0);
-                        }
-                    });
-
-                ui.add_space(10.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let gen_btn = egui::Button::new(
-                        RichText::new("Generate link").strong().color(p.bg32()),
-                    )
-                    .fill(p.fg32());
-                    if ui
-                        .add_enabled(sid.is_some() && !self.share_modal.busy, gen_btn)
-                        .clicked()
-                    {
-                        create_now = true;
-                    }
-                    if ui.button("Close").clicked() {
-                        close = true;
-                    }
-                });
-            });
-
-        if create_now && let (Some(sid_s), Some(r)) = (sid, self.rest.clone()) {
-            self.share_modal.busy = true;
-            let mode = self.share_modal.mode.clone();
-            let ttl = self.share_modal.ttl_secs;
-            let tx = self.tx.clone();
-            let ctx_c = ctx.clone();
-            self.rt.spawn(async move {
-                let res = r
-                    .create_share(&sid_s, &mode, ttl)
-                    .await
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(AppMsg::ShareCreated(res));
-                ctx_c.request_repaint();
-            });
-        }
-        if let Some(tok) = revoke_tok
-            && let Some(r) = self.rest.clone()
-        {
-            let tx = self.tx.clone();
-            let ctx_c = ctx.clone();
-            self.rt.spawn(async move {
-                let res = r
-                    .revoke_share(&tok)
-                    .await
-                    .map(|()| tok)
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(AppMsg::ShareRevoked(res));
-                ctx_c.request_repaint();
-            });
-        }
-        if close {
-            self.share_modal.open = false;
-        }
-    }
-
-    fn show_help_modal(&mut self, ctx: &egui::Context, p: &UiPalette) {
-        if !self.help_open {
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.help_open = false;
-            return;
-        }
-        let mut close = false;
-        let sr = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("oxidite-help-backdrop"))
-            .order(Order::Middle)
-            .fixed_pos(sr.min)
-            .show(ctx, |ui| {
-                let (bg_r, resp) = ui.allocate_exact_size(sr.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(bg_r, 0, Color32::from_rgba_unmultiplied(0, 0, 0, 150));
-                if resp.clicked() {
-                    self.help_open = false;
-                }
-            });
-        if !self.help_open {
-            return;
-        }
-        let help_w = (sr.width() - 32.0).clamp(320.0, 460.0);
-        let help_h = (sr.height() - 36.0).clamp(260.0, 380.0);
-        egui::Window::new("Keyboard shortcuts")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .order(Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([help_w, help_h])
-            .frame(design_system::modal_frame(p).inner_margin(Margin::same(22)))
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("Keyboard shortcuts")
-                        .strong()
-                        .size(19.0)
-                        .color(p.fg32()),
-                );
-                ui.add_space(10.0);
-                for (keys, desc) in [
-                    ("Ctrl+K / Ctrl+Shift+P", "Command palette"),
-                    ("Alt+Shift+N / Ctrl+Shift+T", "New session / Quick shell"),
-                    ("Ctrl+Shift+D / Alt+Shift+D", "Split terminal right"),
-                    ("Ctrl+Shift+E / Alt+Shift+S", "Split terminal down"),
-                    ("Ctrl+Shift+F", "Search scrollback"),
-                    ("Ctrl+Shift+Z / Alt+Shift+Z", "Focus mode"),
-                    ("Ctrl+Shift+B", "Toggle Workspaces sidebar"),
-                    ("Ctrl+Shift+G", "Toggle Changes dock"),
-                    ("Ctrl+Shift+L / Ctrl+Space", "Toggle Raw terminal / Blocks"),
-                    ("Ctrl+= / Ctrl+- / Ctrl+0", "Zoom in / out / reset to 70%"),
-                    ("Ctrl+,", "Settings & Appearance"),
-                    ("Ctrl+Shift+C / V", "Copy selection / Paste"),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(keys).monospace().size(12.0).color(p.acc32()));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(desc).size(12.5).color(p.fg32()));
-                        });
-                    });
-                    ui.add_space(4.0);
-                }
-                ui.add_space(12.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Done").clicked() {
-                        close = true;
-                    }
-                });
-            });
-        if close {
-            self.help_open = false;
-        }
-    }
-}
-
-fn rib_text_btn(
-    ui: &mut egui::Ui,
-    p: &UiPalette,
-    label: &str,
-    active: bool,
-    tooltip: &str,
-) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        egui::FontId::proportional(12.5),
-        p.fg32(),
-    );
-    let w = galley.size().x + 12.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
-    if active {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(p.acc.r, p.acc.g, p.acc.b, 36),
-        );
-    } else if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), p.bg3_32());
-    }
-    let col = if active {
-        p.acc32()
-    } else if resp.hovered() {
-        p.fg32()
-    } else {
-        p.mute32()
-    };
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::proportional(12.5),
-        col,
-    );
-    resp.on_hover_text(tooltip)
-}
-
-fn draw_rib_sep(ui: &mut egui::Ui, p: &UiPalette) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
-    ui.painter().line_segment(
-        [
-            Pos2::new(r.center().x, r.top() + 1.0),
-            Pos2::new(r.center().x, r.bottom() - 1.0),
-        ],
-        Stroke::new(1.0_f32, p.line32()),
-    );
-}
-
-fn fit_text_width(ui: &egui::Ui, text: &str, font: &egui::FontId, max_w: f32) -> String {
-    if max_w <= 8.0 {
-        return String::new();
-    }
-    let full = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
-    if full.size().x <= max_w {
-        return text.to_owned();
-    }
-    let mut out = String::new();
-    for ch in text.chars() {
-        out.push(ch);
-        let probe = format!("{out}…");
-        let w = ui
-            .painter()
-            .layout_no_wrap(probe, font.clone(), Color32::WHITE)
-            .size()
-            .x;
-        if w > max_w {
-            out.pop();
-            break;
-        }
-    }
-    if out.is_empty() {
-        "…".to_owned()
-    } else {
-        format!("{out}…")
-    }
-}
-
-fn draw_chain_status(
-    ui: &mut egui::Ui,
-    p: &UiPalette,
-    a_state: &str,
-    b_state: &str,
-    target_label: &str,
-) {
-    let draw_node = |ui: &mut egui::Ui, txt: &str, max_w: f32| {
-        let clipped: String = if txt.chars().count() > 14 {
-            format!("{}…", txt.chars().take(12).collect::<String>())
-        } else {
-            txt.to_string()
         };
-        let galley =
-            ui.painter()
-                .layout_no_wrap(clipped, egui::FontId::monospace(11.0), p.mute32());
-        let w = (galley.size().x + 12.0).min(max_w);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
-        ui.painter().rect_stroke(
-            rect,
-            0,
-            Stroke::new(1.0_f32, p.line32()),
-            egui::StrokeKind::Inside,
-        );
-        ui.painter().with_clip_rect(rect).galley(
-            Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5),
-            galley,
-            p.mute32(),
-        );
-    };
-
-    let t = ui.input(|i| i.time) as f32;
-    let draw_link = |ui: &mut egui::Ui, st: &str, col_ok: Color32| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(34.0, 12.0), Sense::hover());
-        let y = rect.center().y;
-        let col = match st {
-            "ok" => col_ok,
-            "retry" | "warn" => p.warn32(),
-            _ => p.delbar32(),
-        };
-        if st == "down" {
-            let gap = 6.0;
-            let seg = (rect.width() - gap) * 0.5;
-            ui.painter().line_segment(
-                [Pos2::new(rect.left(), y), Pos2::new(rect.left() + seg, y)],
-                Stroke::new(2.5_f32, col),
-            );
-            ui.painter().line_segment(
-                [Pos2::new(rect.right() - seg, y), Pos2::new(rect.right(), y)],
-                Stroke::new(2.5_f32, col),
-            );
-        } else {
-            ui.ctx().request_repaint_after(Duration::from_millis(90));
-            let phase = ((t * 16.0) % 12.0) - 12.0;
-            let mut x = rect.left() + phase;
-            let clipped = ui.painter().with_clip_rect(rect);
-            while x < rect.right() {
-                let x0 = x.max(rect.left());
-                let x1 = (x + 7.0).min(rect.right());
-                if x1 > x0 {
-                    clipped.line_segment(
-                        [Pos2::new(x0, y), Pos2::new(x1, y)],
-                        Stroke::new(2.2_f32, col),
-                    );
-                }
-                x += 12.0;
-            }
-        }
-    };
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        draw_node(ui, "you", 72.0);
-        draw_link(ui, a_state, p.acc32());
-        draw_node(ui, "gateway", 84.0);
-        draw_link(ui, b_state, p.acc2_32());
-        draw_node(ui, target_label, 118.0);
-    });
-}
-
-fn handle_borderless_window_resize(ctx: &egui::Context) {
-    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    if is_max {
-        return;
-    }
-    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
-        return;
-    };
-    let sr = ctx.screen_rect();
-    const EDGE: f32 = 4.5;
-    let left = pos.x <= sr.left() + EDGE;
-    let right = pos.x >= sr.right() - EDGE;
-    let top = pos.y <= sr.top() + EDGE;
-    let bottom = pos.y >= sr.bottom() - EDGE;
-
-    let hit = match (left, right, top, bottom) {
-        (true, _, true, _) => Some((
-            egui::ResizeDirection::NorthWest,
-            CursorIcon::ResizeNorthWest,
-        )),
-        (_, true, true, _) => Some((
-            egui::ResizeDirection::NorthEast,
-            CursorIcon::ResizeNorthEast,
-        )),
-        (true, _, _, true) => Some((
-            egui::ResizeDirection::SouthWest,
-            CursorIcon::ResizeSouthWest,
-        )),
-        (_, true, _, true) => Some((
-            egui::ResizeDirection::SouthEast,
-            CursorIcon::ResizeSouthEast,
-        )),
-        (true, _, _, _) => Some((egui::ResizeDirection::West, CursorIcon::ResizeWest)),
-        (_, true, _, _) => Some((egui::ResizeDirection::East, CursorIcon::ResizeEast)),
-        (_, _, true, _) => Some((egui::ResizeDirection::North, CursorIcon::ResizeNorth)),
-        (_, _, _, true) => Some((egui::ResizeDirection::South, CursorIcon::ResizeSouth)),
-        _ => None,
-    };
-
-    if let Some((dir, icon)) = hit {
-        ctx.set_cursor_icon(icon);
-        if ctx.input(|i| i.pointer.primary_pressed()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
-        }
-    }
-}
-
-fn draw_macos_traffic_lights(ui: &mut egui::Ui, ctx: &egui::Context, p: &UiPalette, is_max: bool) {
-    let (group_r, _) = ui.allocate_exact_size(Vec2::new(68.0, 40.0), Sense::hover());
-    ui.painter().line_segment(
-        [
-            Pos2::new(group_r.right(), group_r.top()),
-            Pos2::new(group_r.right(), group_r.bottom()),
-        ],
-        Stroke::new(1.0_f32, p.line32()),
-    );
-    let specs = [
-        (0usize, Color32::from_rgb(0xff, 0x5f, 0x57), "Close"),
-        (1usize, Color32::from_rgb(0xfe, 0xbc, 0x2e), "Minimize"),
-        (2usize, Color32::from_rgb(0x28, 0xc8, 0x40), "Maximize"),
-    ];
-    let mut rects = [Rect::NOTHING; 3];
-    let mut resps = Vec::with_capacity(3);
-    for (i, _, tip) in specs {
-        let center = Pos2::new(
-            group_r.left() + 16.0 + (i as f32) * 18.0,
-            group_r.center().y,
-        );
-        let r = Rect::from_center_size(center, Vec2::splat(14.0));
-        rects[i] = r;
-        let resp = ui
-            .interact(r, ui.id().with(("mac_win_btn", i)), Sense::click())
-            .on_hover_text(tip);
-        resps.push(resp);
-    }
-    let any_hovered = resps.iter().any(|r| r.hovered());
-    let sym_col = Color32::from_rgb(0x3a, 0x10, 0x0c);
-    for (i, col, _) in specs {
-        let c = rects[i].center();
-        ui.painter().circle_filled(c, 5.8, col);
-        if any_hovered {
-            let st = Stroke::new(1.25_f32, sym_col);
-            match i {
-                0 => {
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(c.x - 2.6, c.y - 2.6),
-                            Pos2::new(c.x + 2.6, c.y + 2.6),
-                        ],
-                        st,
-                    );
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(c.x + 2.6, c.y - 2.6),
-                            Pos2::new(c.x - 2.6, c.y + 2.6),
-                        ],
-                        st,
-                    );
-                }
-                1 => {
-                    ui.painter()
-                        .line_segment([Pos2::new(c.x - 3.0, c.y), Pos2::new(c.x + 3.0, c.y)], st);
-                }
-                _ => {
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(c.x - 2.4, c.y + 2.4),
-                            Pos2::new(c.x + 2.4, c.y - 2.4),
-                        ],
-                        st,
-                    );
+        match act {
+            ShareModalAction::Create => {
+                if let (Some(sid_s), Some(r)) = (sid, self.rest.clone()) {
+                    self.share_modal.busy = true;
+                    let mode = self.share_modal.mode.clone();
+                    let ttl = self.share_modal.ttl_secs;
+                    let tx = self.tx.clone();
+                    let ctx_c = ctx.clone();
+                    self.rt.spawn(async move {
+                        let res = r
+                            .create_share(&sid_s, &mode, ttl)
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(AppMsg::ShareCreated(res));
+                        ctx_c.request_repaint();
+                    });
                 }
             }
-        }
-    }
-    if resps[0].clicked() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    } else if resps[1].clicked() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-    } else if resps[2].clicked() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
-    }
-}
-
-fn draw_right_window_controls(
-    ui: &mut egui::Ui,
-    ctx: &egui::Context,
-    win_rect: Rect,
-    p: &UiPalette,
-    is_max: bool,
-) {
-    ui.painter().line_segment(
-        [
-            Pos2::new(win_rect.left(), win_rect.top() + 8.0),
-            Pos2::new(win_rect.left(), win_rect.bottom() - 8.0),
-        ],
-        Stroke::new(1.0_f32, p.line32()),
-    );
-
-    ui.scope_builder(egui::UiBuilder::new().max_rect(win_rect), |ui| {
-        if cfg!(target_os = "linux") {
-            // Circular GNOME / Adwaita caption buttons (`-`, `□`/`❐`, `×`)
-            let btn_centers = [
-                win_rect.left() + 20.0,
-                win_rect.left() + 50.0,
-                win_rect.left() + 80.0,
-            ];
-            let labels = [
-                "Minimize",
-                if is_max { "Restore" } else { "Maximize" },
-                "Close",
-            ];
-            for (idx, cx) in btn_centers.into_iter().enumerate() {
-                let r =
-                    Rect::from_center_size(Pos2::new(cx, win_rect.center().y), Vec2::splat(24.0));
-                let resp = ui
-                    .interact(r, ui.id().with(("lin_win_btn", idx)), Sense::click())
-                    .on_hover_text(labels[idx]);
-                let bg = if idx == 2 && resp.hovered() {
-                    Color32::from_rgb(0xc4, 0x2b, 0x1c)
-                } else if resp.hovered() {
-                    p.bg3_32()
-                } else {
-                    Color32::from_rgba_unmultiplied(p.bg3.r, p.bg3.g, p.bg3.b, 180)
-                };
-                ui.painter().circle_filled(r.center(), 11.0, bg);
-                let fg = if idx == 2 && resp.hovered() {
-                    Color32::WHITE
-                } else if resp.hovered() {
-                    p.fg32()
-                } else {
-                    p.mute32()
-                };
-                paint_window_glyph(ui.painter(), r.center(), idx, is_max, fg);
-                if resp.clicked() {
-                    trigger_window_cmd(ctx, idx, is_max);
+            ShareModalAction::Revoke(tok) => {
+                if let Some(r) = self.rest.clone() {
+                    let tx = self.tx.clone();
+                    let ctx_c = ctx.clone();
+                    self.rt.spawn(async move {
+                        let res = r
+                            .revoke_share(&tok)
+                            .await
+                            .map(|()| tok)
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(AppMsg::ShareRevoked(res));
+                        ctx_c.request_repaint();
+                    });
                 }
             }
-        } else {
-            // Windows 10 / 11 crisp flush-edge caption buttons (`—`, `□`/`❐`, `×`)
-            let bw = (win_rect.width() / 3.0).max(32.0);
-            let labels = [
-                "Minimize",
-                if is_max { "Restore" } else { "Maximize" },
-                "Close",
-            ];
-            for (idx, label) in labels.iter().enumerate() {
-                let r = Rect::from_min_size(
-                    Pos2::new(win_rect.left() + (idx as f32) * bw, win_rect.top()),
-                    Vec2::new(bw, win_rect.height()),
-                );
-                let resp = ui
-                    .interact(r, ui.id().with(("win_cap_btn", idx)), Sense::click())
-                    .on_hover_text(*label);
-                if idx == 2 && resp.hovered() {
-                    ui.painter()
-                        .rect_filled(r, 0, Color32::from_rgb(0xc4, 0x2b, 0x1c));
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(r, 0, p.bg3_32());
-                }
-                let fg = if idx == 2 && resp.hovered() {
-                    Color32::WHITE
-                } else if resp.hovered() {
-                    p.fg32()
-                } else {
-                    p.mute32()
-                };
-                paint_window_glyph(ui.painter(), r.center(), idx, is_max, fg);
-                if resp.clicked() {
-                    trigger_window_cmd(ctx, idx, is_max);
-                }
-            }
-        }
-    });
-}
-
-fn trigger_window_cmd(ctx: &egui::Context, idx: usize, is_max: bool) {
-    match idx {
-        0 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
-        1 => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max)),
-        _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-    }
-}
-
-fn paint_window_glyph(painter: &egui::Painter, c: Pos2, idx: usize, is_max: bool, fg: Color32) {
-    let st = Stroke::new(1.3_f32, fg);
-    match idx {
-        0 => {
-            painter.line_segment([Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 4.5, c.y)], st);
-        }
-        1 => {
-            if is_max {
-                let front =
-                    Rect::from_center_size(Pos2::new(c.x - 1.0, c.y + 1.0), Vec2::splat(7.5));
-                let back =
-                    Rect::from_center_size(Pos2::new(c.x + 1.5, c.y - 1.5), Vec2::splat(7.5));
-                painter.line_segment([back.left_top(), back.right_top()], st);
-                painter.line_segment([back.right_top(), back.right_bottom()], st);
-                painter.rect_stroke(front, 0, st, egui::StrokeKind::Middle);
-            } else {
-                painter.rect_stroke(
-                    Rect::from_center_size(c, Vec2::splat(8.5)),
-                    0,
-                    st,
-                    egui::StrokeKind::Middle,
-                );
-            }
-        }
-        _ => {
-            painter.line_segment(
-                [
-                    Pos2::new(c.x - 4.2, c.y - 4.2),
-                    Pos2::new(c.x + 4.2, c.y + 4.2),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(c.x + 4.2, c.y - 4.2),
-                    Pos2::new(c.x - 4.2, c.y + 4.2),
-                ],
-                st,
-            );
         }
     }
 }

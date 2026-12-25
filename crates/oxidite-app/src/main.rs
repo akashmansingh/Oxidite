@@ -13,6 +13,7 @@ mod icons;
 mod input;
 mod linux_desktop;
 mod markdown;
+mod overlays;
 mod palette;
 mod project_banner;
 mod qr;
@@ -22,6 +23,7 @@ mod ssh_modal;
 mod tailscale_install;
 mod terminal_view;
 mod theme_sync;
+mod top_ribbon;
 mod web_themes;
 
 use eframe::egui;
