@@ -14,7 +14,7 @@ use crate::icons::IconAtlas;
 use crate::overlays::{self, StatusBarModel};
 use crate::settings_view::SettingsSection;
 use crate::split_tree::{PaneId, SplitAxis, SplitNode};
-use crate::terminal_view::{TerminalCanvas, TerminalRenderOpts};
+use crate::terminal_view::TerminalCanvas;
 use crate::theme_sync;
 use crate::top_ribbon::{self, TabChipModel, TopRibbonModel};
 use crate::web_themes::{self, UiPalette};
@@ -997,8 +997,45 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                 \x1b[32mOK\x1b[0m attached session s1\r\n\
                 \x1b[33mkeepalive:\x1b[0m healthy (rtt 2ms)\r\n\
                 \x1b[34mtmux:\x1b[0m session oxidite-s1 synchronized\r\n\
-                akash@host:~/Projects/Oxidite$ ",
+                akash@host:~/deploy/gateway$ ",
             );
+            let mut blocks_right = CommandBlockList::default();
+            blocks_right.start_command(
+                "tail -n 4 /var/log/oxidite.log".into(),
+                BlockMeta {
+                    folder: Some("~/deploy/gateway".into()),
+                    branch: Some("main".into()),
+                    files: 0,
+                    add: 0,
+                    del: 0,
+                },
+                &right_canvas,
+            );
+            blocks_right.sync_from_terminal(&right_canvas);
+            let mut comp_left = ComposerState {
+                buffer: "cargo test -p oxidite-app".into(),
+                request_focus: false,
+                ..ComposerState::default()
+            };
+            let comp_ctx_left = ComposerContext {
+                folder: Some("~/Projects/Oxidite".into()),
+                branch: Some("feat/native-desktop-app".into()),
+                files: 2,
+                add: 18,
+                del: 4,
+            };
+            let mut comp_right = ComposerState {
+                buffer: "systemctl status oxidited".into(),
+                request_focus: false,
+                ..ComposerState::default()
+            };
+            let comp_ctx_right = ComposerContext {
+                folder: Some("~/deploy/gateway".into()),
+                branch: Some("main".into()),
+                files: 0,
+                add: 0,
+                del: 0,
+            };
             let split = SplitNode::Branch {
                 axis: SplitAxis::Horizontal,
                 ratio: 0.5,
@@ -1087,9 +1124,28 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                                     is_ssh: pid == 2,
                                 },
                             );
+                            let comp_reserve = if pid == 1 {
+                                comp_left
+                                    .last_height
+                                    .clamp(74.0, (chrome.inner_rect.height() * 0.44).max(88.0))
+                            } else {
+                                comp_right
+                                    .last_height
+                                    .clamp(74.0, (chrome.inner_rect.height() * 0.44).max(88.0))
+                            };
+                            let split_y = (chrome.inner_rect.bottom() - comp_reserve)
+                                .max(chrome.inner_rect.top() + 80.0);
+                            let pane_stage_rect = Rect::from_min_max(
+                                chrome.inner_rect.min,
+                                Pos2::new(chrome.inner_rect.right(), split_y),
+                            );
+                            let pane_comp_rect = Rect::from_min_max(
+                                Pos2::new(chrome.inner_rect.left(), split_y),
+                                chrome.inner_rect.max,
+                            );
                             let mut p_ui =
-                                ui.new_child(egui::UiBuilder::new().max_rect(chrome.inner_rect));
-                            p_ui.set_clip_rect(chrome.inner_rect);
+                                ui.new_child(egui::UiBuilder::new().max_rect(pane_stage_rect));
+                            p_ui.set_clip_rect(pane_stage_rect);
                             if pid == 1 {
                                 let _ = blocks_left.show(
                                     &mut p_ui,
@@ -1105,26 +1161,52 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                                     "",
                                     true,
                                 );
+                                let mut c_ui =
+                                    ui.new_child(egui::UiBuilder::new().max_rect(pane_comp_rect));
+                                c_ui.set_clip_rect(pane_comp_rect);
+                                let _ = comp_left.show(
+                                    &mut c_ui,
+                                    1,
+                                    p,
+                                    &comp_ctx_left,
+                                    Some("s1"),
+                                    true,
+                                    false,
+                                    rt,
+                                    None,
+                                    &comp_tx,
+                                    ctx,
+                                );
                             } else {
-                                let _ = right_canvas.show(
+                                let _ = blocks_right.show(
                                     &mut p_ui,
+                                    2,
+                                    p,
                                     &vt_theme,
-                                    TerminalRenderOpts {
-                                        pane_id_salt: 2,
-                                        font_size: 14.0,
-                                        line_height: 1.2,
-                                        focused: false,
-                                        is_active_pane: false,
-                                        dim_inactive_panes: false,
-                                        auto_copy_selection: false,
-                                        ctrl_scroll_zoom: true,
-                                        cursor_style: "block",
-                                        cursor_blink: false,
-                                        detect_urls: true,
-                                        search_query: "",
-                                        palette: p,
-                                        atlas: &assets.icon_atlas,
-                                    },
+                                    &assets.icon_atlas,
+                                    14.0,
+                                    None,
+                                    false,
+                                    Some("/home/akash/deploy/gateway"),
+                                    true,
+                                    "gateway-server",
+                                    true,
+                                );
+                                let mut c_ui =
+                                    ui.new_child(egui::UiBuilder::new().max_rect(pane_comp_rect));
+                                c_ui.set_clip_rect(pane_comp_rect);
+                                let _ = comp_right.show(
+                                    &mut c_ui,
+                                    2,
+                                    p,
+                                    &comp_ctx_right,
+                                    Some("s2"),
+                                    true,
+                                    false,
+                                    rt,
+                                    None,
+                                    &comp_tx,
+                                    ctx,
                                 );
                             }
                         }
@@ -1366,6 +1448,25 @@ mod tests {
         assert!(
             active_border_px > 200,
             "expected rounded accent border on active split pane, got {active_border_px}"
+        );
+        // Verify BOTH split panes render their own bottom per-pane Composer prompts
+        let mut left_comp_px = 0usize;
+        let mut right_comp_px = 0usize;
+        for y in 660..760 {
+            for x in 20..610 {
+                if luma(split_img.get_pixel(x, y)) > 75 {
+                    left_comp_px += 1;
+                }
+            }
+            for x in 670..1250 {
+                if luma(split_img.get_pixel(x, y)) > 75 {
+                    right_comp_px += 1;
+                }
+            }
+        }
+        assert!(
+            left_comp_px > 120 && right_comp_px > 120,
+            "expected independent per-pane composers in both split panes: ({left_comp_px}, {right_comp_px})"
         );
 
         let light_img = render_scene("06_light_theme_solarized.png", &rt).unwrap();
