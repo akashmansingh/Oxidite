@@ -2,6 +2,7 @@
 //! context chips (folder, branch, changes), flat prompt with inline ghost, Tab completion menu,
 //! and monospace keyboard hint.
 
+use crate::design_system::{self, DesignTokens};
 use crate::git_dock::push_history;
 use crate::icons::{self, IconName};
 use crate::web_themes::UiPalette;
@@ -889,21 +890,9 @@ impl ComposerState {
                 .fixed_pos(pop_pos)
                 .show(ctx, |ui| {
                     Frame::new()
-                        .fill(if palette.is_dark {
-                            Color32::from_rgb(0x0b, 0x0e, 0x15)
-                        } else {
-                            palette.bg2_32()
-                        })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            Color32::from_rgba_unmultiplied(
-                                palette.acc.r,
-                                palette.acc.g,
-                                palette.acc.b,
-                                90,
-                            ),
-                        ))
-                        .corner_radius(CornerRadius::same(8))
+                        .fill(design_system::elevated_popup_bg(palette))
+                        .stroke(design_system::elevated_popup_stroke(palette))
+                        .corner_radius(CornerRadius::same(DesignTokens::RADIUS_LG))
                         .inner_margin(Margin::symmetric(6, 5))
                         .show(ui, |ui| {
                             ui.set_width(pop_w);
@@ -953,7 +942,7 @@ impl ComposerState {
                                 );
                                 ui.painter().rect_filled(
                                     badge_r,
-                                    CornerRadius::same(4),
+                                    CornerRadius::same(DesignTokens::RADIUS_SM),
                                     Color32::from_rgba_unmultiplied(
                                         kind_col.r(),
                                         kind_col.g(),
@@ -1057,13 +1046,10 @@ fn draw_chip(
     } else {
         palette.acc
     };
-    let fg_col = if palette.is_dark {
-        UiPalette::mix(base_rgb, palette.fg, 0.72)
-    } else {
-        UiPalette::c32(base_rgb)
-    };
-    let fill_col = Color32::from_rgba_unmultiplied(base_rgb.r, base_rgb.g, base_rgb.b, 28);
-    let border_col = Color32::from_rgba_unmultiplied(base_rgb.r, base_rgb.g, base_rgb.b, 125);
+    let pill = design_system::accent_pill_colors(palette, base_rgb, 0.72);
+    let fg_col = pill.fg;
+    let fill_col = pill.fill;
+    let border_col = pill.border;
 
     let galley =
         ui.painter()
@@ -1076,10 +1062,10 @@ fn draw_chip(
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), sense);
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(6), fill_col);
+        .rect_filled(rect, CornerRadius::same(DesignTokens::RADIUS_MD), fill_col);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(6),
+        CornerRadius::same(DesignTokens::RADIUS_MD),
         Stroke::new(
             1.0_f32,
             if clickable && resp.hovered() {
@@ -1119,16 +1105,8 @@ fn draw_changes_chip(
     let mut job = egui::text::LayoutJob::default();
     let font = egui::FontId::monospace(11.0);
     let accent_count = UiPalette::mix(palette.warn, palette.fg, 0.65);
-    let add_col = if palette.is_dark {
-        UiPalette::mix(palette.addbar, palette.fg, 0.78)
-    } else {
-        palette.addbar32()
-    };
-    let del_col = if palette.is_dark {
-        UiPalette::mix(palette.delbar, palette.fg, 0.78)
-    } else {
-        palette.delbar32()
-    };
+    let add_col = design_system::semantic_fg(palette, palette.addbar, 0.78);
+    let del_col = design_system::semantic_fg(palette, palette.delbar, 0.78);
     job.append(
         &format!("{files} "),
         0.0,

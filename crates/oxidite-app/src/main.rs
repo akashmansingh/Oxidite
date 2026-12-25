@@ -3,6 +3,7 @@
 mod app;
 mod blocks;
 mod composer;
+mod design_system;
 mod diff_pane;
 mod gateway;
 mod git_dock;

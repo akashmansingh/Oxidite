@@ -4,6 +4,7 @@
 
 use crate::blocks::{BlockMeta, CommandBlockList};
 use crate::composer::{ComposerContext, ComposerEvent, ComposerState};
+use crate::design_system::{self, DesignTokens};
 use crate::diff_pane::{self, DiffPaneAction};
 use crate::gateway::{self, GatewayBootstrap};
 use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
@@ -224,26 +225,7 @@ impl OxiditeApp {
         let setting_tex =
             cc.egui_ctx
                 .load_texture("oxidite-setting-icon", setting_img, TextureOptions::LINEAR);
-        let mut dot_pixels = vec![Color32::TRANSPARENT; 18 * 18];
-        for y in 8..=9 {
-            for x in 8..=9 {
-                dot_pixels[y * 18 + x] = Color32::WHITE;
-            }
-        }
-        let dot_img = ColorImage {
-            size: [18, 18],
-            pixels: dot_pixels,
-        };
-        let dot_grid_tex = cc.egui_ctx.load_texture(
-            "oxidite-empty-dots",
-            dot_img,
-            TextureOptions {
-                magnification: egui::TextureFilter::Nearest,
-                minification: egui::TextureFilter::Nearest,
-                wrap_mode: egui::TextureWrapMode::Repeat,
-                mipmap_mode: None,
-            },
-        );
+        let dot_grid_tex = design_system::create_dot_grid_texture(&cc.egui_ctx);
         let icon_atlas = IconAtlas::load(&cc.egui_ctx);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1862,22 +1844,11 @@ impl eframe::App for OxiditeApp {
 
         // 2. Bottom Status Bar (#bar): `[you] --- [gateway] --- [host]`, `#msg`, Reclaim button, zoom, `#off`
         egui::TopBottomPanel::bottom("oxidite-bar")
-            .exact_height(28.0)
-            .frame(
-                Frame::new()
-                    .fill(p.bg32())
-                    .inner_margin(Margin::symmetric(12, 4))
-                    .stroke(Stroke::NONE),
-            )
+            .exact_height(DesignTokens::STATUS_BAR_H)
+            .frame(design_system::panel_frame(p.bg32()).inner_margin(Margin::symmetric(12, 4)))
             .show(ctx, |ui| {
                 let br = ui.max_rect();
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(br.left(), br.top()),
-                        Pos2::new(br.right(), br.top()),
-                    ],
-                    Stroke::new(1.0_f32, p.line32()),
-                );
+                design_system::hairline_h(ui.painter(), br, br.top(), p);
                 ui.horizontal_centered(|ui| {
                     let (a_state, b_state, target_lbl, kib, viewer_mode, viewers_cnt) =
                         if let Some(pane) = self.active_pane() {
@@ -2974,7 +2945,10 @@ impl OxiditeApp {
                     );
 
                     // #sb sidebar toggle (40x40 compartment directly after left rail seam)
-                    let sb_alloc = ui.allocate_exact_size(Vec2::new(40.0, 40.0), Sense::click());
+                    let sb_alloc = ui.allocate_exact_size(
+                        Vec2::new(DesignTokens::SB_TOGGLE_W, DesignTokens::TOP_RIBBON_H),
+                        Sense::click(),
+                    );
                     let sb_resp = sb_alloc.1;
                     if sb_resp.hovered() {
                         let fill_r = Rect::from_min_max(
@@ -2984,13 +2958,7 @@ impl OxiditeApp {
                         ui.painter().rect_filled(fill_r, 0, p.bg3_32());
                     }
                     let sb_sep_x = sb_alloc.0.right();
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(sb_sep_x, tb_r.top()),
-                            Pos2::new(sb_sep_x, tb_r.bottom()),
-                        ],
-                        Stroke::new(1.0_f32, p.line32()),
-                    );
+                    design_system::hairline_v(ui.painter(), sb_sep_x, tb_r.top(), tb_r.bottom(), p);
                     icons::draw_icon(
                         ui.painter(),
                         Rect::from_center_size(sb_alloc.0.center(), Vec2::splat(16.0)),
@@ -3694,16 +3662,8 @@ impl OxiditeApp {
         let Some(tab) = self.tabs.get(tab_idx) else {
             let empty_rect = ui.available_rect_before_wrap();
             ui.allocate_rect(empty_rect, Sense::hover());
+            design_system::paint_dotted_stage(ui.painter(), empty_rect, &self.dot_grid_tex, p);
             let painter = ui.painter().with_clip_rect(empty_rect);
-            painter.rect_filled(empty_rect, CornerRadius::ZERO, p.bg32());
-            let uv_rect = Rect::from_min_max(
-                Pos2::ZERO,
-                Pos2::new(
-                    (empty_rect.width() / 18.0).max(1.0),
-                    (empty_rect.height() / 18.0).max(1.0),
-                ),
-            );
-            painter.image(self.dot_grid_tex.id(), empty_rect, uv_rect, p.line32());
             let tx = empty_rect.left() + 32.0;
             let mid_y = empty_rect.center().y;
             painter.text(
@@ -4247,13 +4207,7 @@ impl OxiditeApp {
             .order(Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .fixed_size([help_w, help_h])
-            .frame(
-                Frame::window(&ctx.style())
-                    .fill(p.bg32())
-                    .stroke(Stroke::new(1.0_f32, p.line32()))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(22)),
-            )
+            .frame(design_system::modal_frame(p).inner_margin(Margin::same(22)))
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new("Keyboard shortcuts")

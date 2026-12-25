@@ -1,0 +1,167 @@
+//! Centralized Oxidite visual design system: spacing, radii, typography roles, semantic
+//! surfaces, hairline strokes, glowing accent pill tokens, and the CSS-matched dotted stage tile.
+
+use crate::web_themes::UiPalette;
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, TextureHandle,
+    TextureOptions,
+};
+use oxidite_theme::Rgb;
+
+/// Layout geometry, spacing, and corner-radius tokens shared across desktop modules.
+pub struct DesignTokens;
+
+impl DesignTokens {
+    pub const TOP_RIBBON_H: f32 = 40.0;
+    pub const SB_TOGGLE_W: f32 = 40.0;
+    pub const STATUS_BAR_H: f32 = 28.0;
+    pub const EMPTY_DOT_STEP: f32 = 18.0;
+    pub const HAIRLINE_W: f32 = 1.0;
+
+    pub const RADIUS_SM: u8 = 4;
+    pub const RADIUS_MD: u8 = 6;
+    pub const RADIUS_LG: u8 = 8;
+}
+
+/// Resolved foreground, translucent fill, and hairline border colors for glowing accent chips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PillColors {
+    pub fg: Color32,
+    pub fill: Color32,
+    pub border: Color32,
+}
+
+/// Computes crisp readable foreground text for an accent color on dark or light surfaces.
+#[must_use]
+pub fn semantic_fg(p: &UiPalette, accent: Rgb, dark_mix: f32) -> Color32 {
+    if p.is_dark {
+        UiPalette::mix(accent, p.fg, dark_mix)
+    } else {
+        UiPalette::c32(accent)
+    }
+}
+
+/// Computes translucent pill fill + glowing border colors matching `accent`.
+#[must_use]
+pub fn accent_pill_colors(p: &UiPalette, accent: Rgb, dark_mix: f32) -> PillColors {
+    let fg = semantic_fg(p, accent, dark_mix);
+    let fill = Color32::from_rgba_unmultiplied(accent.r, accent.g, accent.b, 28);
+    let border = Color32::from_rgba_unmultiplied(accent.r, accent.g, accent.b, 125);
+    PillColors { fg, fill, border }
+}
+
+/// Floating popup/popover surface fill (elevated deep surface on dark themes, `bg2` on light).
+#[must_use]
+pub fn elevated_popup_bg(p: &UiPalette) -> Color32 {
+    if p.is_dark {
+        Color32::from_rgb(0x0b, 0x0e, 0x15)
+    } else {
+        p.bg2_32()
+    }
+}
+
+/// Crisp accent-tinted hairline border for floating popups & completion menus.
+#[must_use]
+pub fn elevated_popup_stroke(p: &UiPalette) -> Stroke {
+    Stroke::new(
+        DesignTokens::HAIRLINE_W,
+        Color32::from_rgba_unmultiplied(p.acc.r, p.acc.g, p.acc.b, 90),
+    )
+}
+
+/// Standard flat side-panel / top-bar surface frame with zero outer stroke.
+pub fn panel_frame(fill: Color32) -> Frame {
+    Frame::new()
+        .fill(fill)
+        .inner_margin(Margin::ZERO)
+        .stroke(Stroke::NONE)
+}
+
+/// Centered modal / dialog surface frame matching `web/#dlg` and `.palette`.
+pub fn modal_frame(p: &UiPalette) -> Frame {
+    Frame::new()
+        .fill(p.bg32())
+        .stroke(Stroke::new(DesignTokens::HAIRLINE_W, p.line32()))
+        .corner_radius(CornerRadius::same(DesignTokens::RADIUS_LG))
+        .inner_margin(Margin::same(14))
+}
+
+/// Paints a 1px hairline horizontal divider across `rect.left()..=rect.right()` at `y`.
+pub fn hairline_h(painter: &egui::Painter, rect: Rect, y: f32, p: &UiPalette) {
+    painter.line_segment(
+        [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+        Stroke::new(DesignTokens::HAIRLINE_W, p.line32()),
+    );
+}
+
+/// Paints a 1px hairline vertical divider across `top..=bottom` at `x`.
+pub fn hairline_v(painter: &egui::Painter, x: f32, top: f32, bottom: f32, p: &UiPalette) {
+    painter.line_segment(
+        [Pos2::new(x, top), Pos2::new(x, bottom)],
+        Stroke::new(DesignTokens::HAIRLINE_W, p.line32()),
+    );
+}
+
+/// Builds the repeatable `18x18` RGBA radial-dot tile texture matching `web/src/style.css`'s `.empty`.
+pub fn create_dot_grid_texture(ctx: &egui::Context) -> TextureHandle {
+    const STEP: usize = 18;
+    let mut dot_pixels = vec![Color32::TRANSPARENT; STEP * STEP];
+    for y in 8..=9 {
+        for x in 8..=9 {
+            dot_pixels[y * STEP + x] = Color32::WHITE;
+        }
+    }
+    let dot_img = ColorImage {
+        size: [STEP, STEP],
+        pixels: dot_pixels,
+    };
+    ctx.load_texture(
+        "oxidite-empty-dots",
+        dot_img,
+        TextureOptions {
+            magnification: egui::TextureFilter::Nearest,
+            minification: egui::TextureFilter::Nearest,
+            wrap_mode: egui::TextureWrapMode::Repeat,
+            mipmap_mode: None,
+        },
+    )
+}
+
+/// Fills `rect` with `p.bg32()` and overlays the `18x18` dot matrix tinted with `p.line32()`.
+pub fn paint_dotted_stage(
+    painter: &egui::Painter,
+    rect: Rect,
+    dot_tex: &TextureHandle,
+    p: &UiPalette,
+) {
+    let clipped = painter.with_clip_rect(rect);
+    clipped.rect_filled(rect, CornerRadius::ZERO, p.bg32());
+    let uv_rect = Rect::from_min_max(
+        Pos2::ZERO,
+        Pos2::new(
+            (rect.width() / DesignTokens::EMPTY_DOT_STEP).max(1.0),
+            (rect.height() / DesignTokens::EMPTY_DOT_STEP).max(1.0),
+        ),
+    );
+    clipped.image(dot_tex.id(), rect, uv_rect, p.line32());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web_themes::palette_by_id;
+
+    #[test]
+    fn pill_colors_preserve_visibility_on_dark_and_light_palettes() {
+        let dark = palette_by_id("onyx");
+        let light = palette_by_id("solarized-light");
+
+        let dark_pill = accent_pill_colors(dark, dark.acc, 0.72);
+        let light_pill = accent_pill_colors(light, light.acc, 0.72);
+
+        assert_ne!(dark_pill.fg, dark.bg32());
+        assert_ne!(light_pill.fg, light.bg32());
+        assert_eq!(elevated_popup_bg(dark), Color32::from_rgb(0x0b, 0x0e, 0x15));
+        assert_eq!(elevated_popup_bg(light), light.bg2_32());
+    }
+}
