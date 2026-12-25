@@ -840,70 +840,6 @@ fn longest_common_prefix(items: &[CompletionItem]) -> String {
     prefix.into_iter().collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn item(value: &str, kind: &str) -> CompletionItem {
-        CompletionItem {
-            value: value.into(),
-            display: value.into(),
-            kind: kind.into(),
-        }
-    }
-
-    #[test]
-    fn longest_common_prefix_handles_utf8_and_single_item() {
-        let items = vec![
-            item("crates/oxidite-app/", "dir"),
-            item("crates/oxidite-client/", "dir"),
-            item("crates/oxidite-server/", "dir"),
-        ];
-        assert_eq!(longest_common_prefix(&items), "crates/oxidite-");
-        assert_eq!(longest_common_prefix(&items[..1]), "crates/oxidite-app/");
-    }
-
-    #[test]
-    fn rank_candidates_prioritizes_frequently_used_commands_and_files() {
-        let mut comp = ComposerState::default();
-        comp.buffer = "git ".into();
-        comp.record_frequency("git commit -m fix");
-        comp.record_frequency("git commit -m tests");
-        comp.record_frequency("git push");
-
-        let ranked = comp.rank_candidates(
-            vec![
-                item("status", "cmd"),
-                item("diff", "cmd"),
-                item("add", "cmd"),
-                item("commit", "cmd"),
-                item("push", "cmd"),
-            ],
-            4,
-            4,
-        );
-        let vals: Vec<&str> = ranked.iter().map(|i| i.value.as_str()).collect();
-        assert_eq!(vals[0], "commit");
-        assert_eq!(vals[1], "push");
-        // Zero-frequency items retain server priority order
-        assert_eq!(vals[2], "status");
-    }
-
-    #[test]
-    fn apply_completion_replaces_active_token_only() {
-        let mut comp = ComposerState {
-            buffer: "git ch".into(),
-            replace_start: 4,
-            replace_end: 6,
-            completions: vec![item("checkout", "cmd")],
-            ..Default::default()
-        };
-        assert_eq!(comp.apply_completion(0).as_deref(), Some("checkout"));
-        assert_eq!(comp.buffer, "git checkout");
-        assert!(comp.completions.is_empty());
-    }
-}
-
 fn draw_chip(
     ui: &mut egui::Ui,
     palette: &UiPalette,
@@ -1047,4 +983,70 @@ fn draw_changes_chip(
             palette.fg32(),
         );
     resp.on_hover_text("Show changes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(value: &str, kind: &str) -> CompletionItem {
+        CompletionItem {
+            value: value.into(),
+            display: value.into(),
+            kind: kind.into(),
+        }
+    }
+
+    #[test]
+    fn longest_common_prefix_handles_utf8_and_single_item() {
+        let items = vec![
+            item("crates/oxidite-app/", "dir"),
+            item("crates/oxidite-client/", "dir"),
+            item("crates/oxidite-server/", "dir"),
+        ];
+        assert_eq!(longest_common_prefix(&items), "crates/oxidite-");
+        assert_eq!(longest_common_prefix(&items[..1]), "crates/oxidite-app/");
+    }
+
+    #[test]
+    fn rank_candidates_prioritizes_frequently_used_commands_and_files() {
+        let mut comp = ComposerState {
+            buffer: "git ".into(),
+            ..Default::default()
+        };
+        comp.record_frequency("git commit -m fix");
+        comp.record_frequency("git commit -m tests");
+        comp.record_frequency("git push");
+
+        let ranked = comp.rank_candidates(
+            vec![
+                item("status", "cmd"),
+                item("diff", "cmd"),
+                item("add", "cmd"),
+                item("commit", "cmd"),
+                item("push", "cmd"),
+            ],
+            4,
+            4,
+        );
+        let vals: Vec<&str> = ranked.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(vals[0], "commit");
+        assert_eq!(vals[1], "push");
+        // Zero-frequency items retain server priority order
+        assert_eq!(vals[2], "status");
+    }
+
+    #[test]
+    fn apply_completion_replaces_active_token_only() {
+        let mut comp = ComposerState {
+            buffer: "git ch".into(),
+            replace_start: 4,
+            replace_end: 6,
+            completions: vec![item("checkout", "cmd")],
+            ..Default::default()
+        };
+        assert_eq!(comp.apply_completion(0).as_deref(), Some("checkout"));
+        assert_eq!(comp.buffer, "git checkout");
+        assert!(comp.completions.is_empty());
+    }
 }
