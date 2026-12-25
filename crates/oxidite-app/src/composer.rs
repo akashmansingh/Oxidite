@@ -32,6 +32,7 @@ pub struct ComposerContext {
 #[derive(Debug, Default)]
 pub struct ComposerOutput {
     pub send: Option<Vec<u8>>,
+    pub submitted_cmd: Option<String>,
     pub open_changes: bool,
     pub has_focus: bool,
 }
@@ -46,6 +47,7 @@ pub struct ComposerState {
     pub replace_end: usize,
     pub selected_idx: usize,
     pub req_seq: u64,
+    pub last_height: f32,
 }
 
 impl Default for ComposerState {
@@ -60,6 +62,7 @@ impl Default for ComposerState {
             replace_end: 0,
             selected_idx: 0,
             req_seq: 0,
+            last_height: 82.0,
         }
     }
 }
@@ -141,67 +144,6 @@ impl ComposerState {
         let mut out = ComposerOutput::default();
         if !self.visible {
             return out;
-        }
-
-        // Autocomplete popup just above composer bar
-        if !self.completions.is_empty() {
-            Frame::new()
-                .fill(palette.bg2_32())
-                .stroke(Stroke::new(1.0_f32, palette.line32()))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::symmetric(6, 5))
-                .show(ui, |ui| {
-                    let mut pick = None;
-                    for (i, item) in self.completions.iter().take(8).enumerate() {
-                        let active = i == self.selected_idx;
-                        let (r, resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 24.0),
-                            Sense::click(),
-                        );
-                        if active || resp.hovered() {
-                            ui.painter()
-                                .rect_filled(r, CornerRadius::same(5), palette.bg3_32());
-                        }
-                        let kind_col = match item.kind.as_str() {
-                            "dir" => palette.acc32(),
-                            "branch" => palette.addbar32(),
-                            "cmd" => palette.acc2_32(),
-                            _ => palette.mute32(),
-                        };
-                        let badge_r = Rect::from_min_size(
-                            Pos2::new(r.left() + 6.0, r.top() + 3.0),
-                            Vec2::new(48.0, 18.0),
-                        );
-                        ui.painter()
-                            .rect_filled(badge_r, CornerRadius::same(4), palette.bg32());
-                        ui.painter().rect_stroke(
-                            badge_r,
-                            CornerRadius::same(4),
-                            Stroke::new(1.0_f32, palette.line32()),
-                            egui::StrokeKind::Middle,
-                        );
-                        ui.painter().text(
-                            badge_r.center(),
-                            egui::Align2::CENTER_CENTER,
-                            item.kind.to_ascii_uppercase(),
-                            egui::FontId::monospace(9.5),
-                            kind_col,
-                        );
-                        ui.painter().text(
-                            Pos2::new(badge_r.right() + 8.0, r.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            &item.display,
-                            egui::FontId::monospace(12.0),
-                            palette.fg32(),
-                        );
-                        if resp.clicked() {
-                            pick = Some(i);
-                        }
-                    }
-                    if let Some(i) = pick {
-                        self.apply_completion(i);
-                    }
-                });
         }
 
         // Top 1px border + bg2 composer surface matching `.composer`
@@ -311,6 +253,7 @@ impl ComposerState {
                                 self.completions.clear();
                                 let mut payload = cmd.replace('\n', "\r").into_bytes();
                                 payload.push(b'\r');
+                                out.submitted_cmd = (!cmd.trim().is_empty()).then_some(cmd);
                                 out.send = Some(payload);
                             } else if right_accept
                                 && self.buffer.chars().count() > 0
@@ -393,10 +336,88 @@ impl ComposerState {
             .response;
 
         let r = frame_resp.rect;
+        if r.height() >= 48.0 {
+            self.last_height = r.height();
+        }
         ui.painter().line_segment(
             [Pos2::new(r.left(), r.top()), Pos2::new(r.right(), r.top())],
             Stroke::new(1.0_f32, palette.line32()),
         );
+
+        // Floating autocomplete popup cleanly anchored right ABOVE `.composer`
+        if !self.completions.is_empty() {
+            let pop_w = (r.width() - 24.0).clamp(220.0, 560.0);
+            let rows_n = self.completions.len().min(8) as f32;
+            let pop_h = rows_n * 24.0 + 14.0;
+            let pop_pos = Pos2::new(r.left() + 12.0, (r.top() - pop_h - 6.0).max(46.0));
+            let mut pick = None;
+            egui::Area::new(ui.id().with("composer-completions-popup"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pop_pos)
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(palette.bg2_32())
+                        .stroke(Stroke::new(1.0_f32, palette.line32()))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(6, 5))
+                        .show(ui, |ui| {
+                            ui.set_width(pop_w);
+                            for (i, item) in self.completions.iter().take(8).enumerate() {
+                                let active = i == self.selected_idx;
+                                let (ir, iresp) =
+                                    ui.allocate_exact_size(Vec2::new(pop_w, 24.0), Sense::click());
+                                if active || iresp.hovered() {
+                                    ui.painter().rect_filled(
+                                        ir,
+                                        CornerRadius::same(5),
+                                        palette.bg3_32(),
+                                    );
+                                }
+                                let kind_col = match item.kind.as_str() {
+                                    "dir" => palette.acc32(),
+                                    "branch" => palette.addbar32(),
+                                    "cmd" => palette.acc2_32(),
+                                    _ => palette.mute32(),
+                                };
+                                let badge_r = Rect::from_min_size(
+                                    Pos2::new(ir.left() + 6.0, ir.top() + 3.0),
+                                    Vec2::new(48.0, 18.0),
+                                );
+                                ui.painter().rect_filled(
+                                    badge_r,
+                                    CornerRadius::same(4),
+                                    palette.bg32(),
+                                );
+                                ui.painter().rect_stroke(
+                                    badge_r,
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.0_f32, palette.line32()),
+                                    egui::StrokeKind::Middle,
+                                );
+                                ui.painter().text(
+                                    badge_r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    item.kind.to_ascii_uppercase(),
+                                    egui::FontId::monospace(9.5),
+                                    kind_col,
+                                );
+                                ui.painter().text(
+                                    Pos2::new(badge_r.right() + 8.0, ir.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    &item.display,
+                                    egui::FontId::monospace(12.0),
+                                    palette.fg32(),
+                                );
+                                if iresp.clicked() {
+                                    pick = Some(i);
+                                }
+                            }
+                        });
+                });
+            if let Some(i) = pick {
+                self.apply_completion(i);
+            }
+        }
 
         out
     }

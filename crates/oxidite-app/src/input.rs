@@ -45,6 +45,7 @@ pub fn match_shortcut(key: Key, modifiers: Modifiers) -> Option<AppAction> {
             Key::Z => Some(AppAction::ToggleZoomPane),
             Key::B => Some(AppAction::ToggleSidebar),
             Key::G => Some(AppAction::ToggleGitPanel),
+            Key::L => Some(AppAction::ToggleComposer),
             Key::P => Some(AppAction::ToggleCommandPalette),
             Key::F => Some(AppAction::SearchScrollback),
             Key::Enter => Some(AppAction::NextPane),

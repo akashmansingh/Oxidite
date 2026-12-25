@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod blocks;
 mod composer;
 mod diff_pane;
 mod gateway;
@@ -9,6 +10,7 @@ mod host_control;
 mod icons;
 mod input;
 mod linux_desktop;
+mod markdown;
 mod palette;
 mod project_banner;
 mod qr;

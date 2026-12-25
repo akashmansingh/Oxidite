@@ -355,6 +355,7 @@ pub enum DiffPaneAction {
     CloseDiff,
     CloseFile,
     InsertFilePath(String),
+    OpenUrl(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -767,20 +768,38 @@ fn show_file_viewer(
                         Frame::new()
                             .fill(palette.bg2_32())
                             .stroke(Stroke::new(1.0_f32, palette.line32()))
-                            .corner_radius(CornerRadius::same(6))
+                            .corner_radius(CornerRadius::same(7))
                             .inner_margin(Margin::symmetric(3, 2))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.selectable_value(
-                                        &mut state.mode,
-                                        FileViewMode::Raw,
-                                        RichText::new("Raw").size(11.5),
-                                    );
-                                    ui.selectable_value(
-                                        &mut state.mode,
-                                        FileViewMode::Rendered,
-                                        RichText::new("Rendered").size(11.5),
-                                    );
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for (m, lbl) in [
+                                        (FileViewMode::Rendered, "Rendered"),
+                                        (FileViewMode::Raw, "Raw"),
+                                    ] {
+                                        let active = state.mode == m;
+                                        let btn = egui::Button::new(
+                                            RichText::new(lbl).size(11.5).color(if active {
+                                                palette.fg32()
+                                            } else {
+                                                palette.mute32()
+                                            }),
+                                        )
+                                        .fill(if active {
+                                            palette.bg3_32()
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .stroke(if active {
+                                            Stroke::new(1.0_f32, palette.line32())
+                                        } else {
+                                            Stroke::NONE
+                                        })
+                                        .corner_radius(CornerRadius::same(5));
+                                        if ui.add(btn).clicked() {
+                                            state.mode = m;
+                                        }
+                                    }
                                 });
                             });
                     }
@@ -813,9 +832,13 @@ fn show_file_viewer(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 Frame::new()
-                    .inner_margin(Margin::symmetric(18, 14))
+                    .inner_margin(Margin::symmetric(20, 16))
                     .show(ui, |ui| {
-                        render_light_markdown(ui, &preview.content, palette);
+                        if let Some(url) =
+                            crate::markdown::show_markdown(ui, &preview.content, palette)
+                        {
+                            action = Some(DiffPaneAction::OpenUrl(url));
+                        }
                         if preview.truncated {
                             ui.add_space(6.0);
                             Frame::new()
@@ -867,74 +890,6 @@ fn show_file_viewer(
     }
 
     action
-}
-
-fn render_light_markdown(ui: &mut egui::Ui, md: &str, palette: &UiPalette) {
-    let mut in_code = false;
-    let mut code_buf = String::new();
-    for line in md.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            if in_code {
-                Frame::new()
-                    .fill(palette.bg2_32())
-                    .stroke(Stroke::new(1.0_f32, palette.line32()))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(code_buf.trim_end())
-                                .monospace()
-                                .size(12.0)
-                                .color(palette.fg32()),
-                        );
-                    });
-                ui.add_space(4.0);
-                code_buf.clear();
-                in_code = false;
-            } else {
-                in_code = true;
-            }
-            continue;
-        }
-        if in_code {
-            code_buf.push_str(line);
-            code_buf.push('\n');
-            continue;
-        }
-        if let Some(h1) = line.strip_prefix("# ") {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(h1)
-                    .font(crate::theme_sync::font_bold(20.0))
-                    .color(palette.fg32()),
-            );
-            ui.separator();
-        } else if let Some(h2) = line.strip_prefix("## ") {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(h2)
-                    .font(crate::theme_sync::font_bold(16.5))
-                    .color(palette.fg32()),
-            );
-        } else if let Some(h3) = line.strip_prefix("### ") {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(h3)
-                    .font(crate::theme_sync::font_bold(14.5))
-                    .color(palette.fg32()),
-            );
-        } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("•").color(palette.acc32()));
-                ui.label(RichText::new(item).size(13.5).color(palette.fg32()));
-            });
-        } else if line.trim().is_empty() {
-            ui.add_space(5.0);
-        } else {
-            ui.label(RichText::new(line).size(13.5).color(palette.fg32()));
-        }
-    }
 }
 
 #[cfg(test)]

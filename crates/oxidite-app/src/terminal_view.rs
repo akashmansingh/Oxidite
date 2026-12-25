@@ -126,6 +126,18 @@ impl TerminalCanvas {
         self.last_sent_size
     }
 
+    pub fn sync_grid_size(&mut self, size: TermSize) -> bool {
+        if size.cols != self.last_sent_size.cols || size.rows != self.last_sent_size.rows {
+            self.last_sent_size = size;
+            self.terminal
+                .resize(usize::from(size.cols), usize::from(size.rows));
+            self.selection = None;
+            true
+        } else {
+            false
+        }
+    }
+
     #[must_use]
     pub fn app_cursor_keys(&self) -> bool {
         self.terminal.modes.application_cursor_keys

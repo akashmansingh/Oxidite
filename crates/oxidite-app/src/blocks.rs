@@ -1,0 +1,611 @@
+//! Warp-style Command Blocks view transcoded from `web/src/blocks.ts` and `web/src/style.css`
+//! (`.blocks`, `.blk`, `.blk-head`, `.blk-cmd`, `.blk-out`).
+//!
+//! Displays each command run via the Composer together with its folder/git context, duration, and
+//! live ANSI-colored terminal output extracted cleanly from `oxidite-vt`, keeping bounded memory.
+
+use crate::icons::{self, IconAtlas};
+use crate::project_banner::{self, BannerAction};
+use crate::terminal_view::TerminalCanvas;
+use crate::theme_sync::{self, resolve_vt_color, to_color32};
+use crate::web_themes::UiPalette;
+use eframe::egui::{
+    self, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, Vec2,
+    text::{LayoutJob, TextFormat},
+};
+use oxidite_client::ProjectReport;
+use oxidite_theme::Theme;
+use oxidite_vt::grid::{Attrs, Color as VtColor, Row};
+use std::collections::VecDeque;
+use std::time::Instant;
+
+const MAX_BLOCKS: usize = 140;
+const MAX_LINES_PER_BLOCK: usize = 800;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledSpan {
+    pub text: String,
+    pub fg: Option<VtColor>,
+    pub bg: Option<VtColor>,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedLine {
+    pub plain: String,
+    pub spans: Vec<StyledSpan>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockMeta {
+    pub folder: Option<String>,
+    pub branch: Option<String>,
+    pub files: usize,
+    pub add: u32,
+    pub del: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommandBlock {
+    pub cmd: Option<String>,
+    pub started_at: Instant,
+    pub start_abs_row: usize,
+    pub frozen: bool,
+    pub folder: Option<String>,
+    pub branch: Option<String>,
+    pub files: usize,
+    pub add: u32,
+    pub del: u32,
+    pub lines: Vec<RenderedLine>,
+    pub omitted_count: usize,
+    pub duration_label: String,
+}
+
+#[derive(Default)]
+pub struct CommandBlockList {
+    pub entries: VecDeque<CommandBlock>,
+    pub pre_command_start_row: usize,
+    pub scroll_to_top_req: bool,
+    pub scroll_to_bottom_req: bool,
+}
+
+#[must_use]
+pub fn is_prompt_line(plain_line: &str) -> bool {
+    let clean: String = plain_line
+        .chars()
+        .filter(|&c| !matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '█'))
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("PS ") && trimmed.ends_with('>') {
+        return true;
+    }
+    // Unix prompt: `<user>@<host>:<path>($|#|%)`
+    if let (Some(at), Some(colon)) = (trimmed.find('@'), trimmed.find(':'))
+        && at > 0
+        && colon > at
+    {
+        return matches!(trimmed.chars().last(), Some('$' | '#' | '%'));
+    }
+    false
+}
+
+#[must_use]
+pub fn is_echoed_command_line(plain_line: &str, sent_cmd: Option<&str>) -> bool {
+    let Some(cmd) = sent_cmd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let trimmed = plain_line.trim();
+    if trimmed == cmd {
+        return true;
+    }
+    if let Some(after_ps) = trimmed
+        .strip_prefix("PS ")
+        .and_then(|rest| rest.split_once('>'))
+        .map(|(_, after)| after.trim())
+        && after_ps == cmd
+    {
+        return true;
+    }
+    if let (Some(at), Some(colon)) = (trimmed.find('@'), trimmed.find(':'))
+        && at > 0
+        && colon > at
+        && let Some(sigil_pos) = trimmed[colon..].find(['$', '#', '%'])
+    {
+        let after = trimmed[colon + sigil_pos + 1..].trim();
+        if after == cmd {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_row_lines(
+    canvas: &TerminalCanvas,
+    start_abs: usize,
+    end_abs: usize,
+) -> Vec<RenderedLine> {
+    let grid = &canvas.terminal.grid;
+    let sb_len = grid.scrollback_len();
+    let active_rows = grid.rows;
+    let max_abs = end_abs.min((sb_len + active_rows).saturating_sub(1));
+    if start_abs > max_abs {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(max_abs.saturating_sub(start_abs) + 1);
+
+    for abs_r in start_abs..=max_abs {
+        let row_opt: Option<&Row> = if abs_r < sb_len {
+            grid.scrollback_row(abs_r)
+        } else {
+            let r = abs_r - sb_len;
+            grid.row(r)
+        };
+        let Some(row) = row_opt else {
+            continue;
+        };
+
+        let len = row
+            .cells
+            .iter()
+            .rposition(|c| !c.is_wide_continuation() && c.ch != ' ')
+            .map_or(0, |idx| idx + 1);
+
+        let mut plain = String::with_capacity(len);
+        let mut spans: Vec<StyledSpan> = Vec::new();
+
+        for cell in row.cells.iter().take(len) {
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let ch = cell.ch;
+            let inverse = cell.attrs.contains(Attrs::INVERSE);
+            let fg_raw = (cell.fg != VtColor::Default).then_some(cell.fg);
+            let bg_raw = (cell.bg != VtColor::Default).then_some(cell.bg);
+            let (fg, bg) = if inverse {
+                (
+                    Some(bg_raw.unwrap_or(VtColor::Indexed(0))),
+                    Some(fg_raw.unwrap_or(VtColor::Indexed(7))),
+                )
+            } else {
+                (fg_raw, bg_raw)
+            };
+            let bold = cell.attrs.contains(Attrs::BOLD);
+            let dim = cell.attrs.contains(Attrs::DIM);
+            let italic = cell.attrs.contains(Attrs::ITALIC);
+            let underline = cell.attrs.contains(Attrs::UNDERLINE);
+
+            plain.push(ch);
+            if let Some(last) = spans.last_mut()
+                && last.fg == fg
+                && last.bg == bg
+                && last.bold == bold
+                && last.dim == dim
+                && last.italic == italic
+                && last.underline == underline
+            {
+                last.text.push(ch);
+            } else {
+                spans.push(StyledSpan {
+                    text: ch.to_string(),
+                    fg,
+                    bg,
+                    bold,
+                    dim,
+                    italic,
+                    underline,
+                });
+            }
+        }
+
+        out.push(RenderedLine {
+            plain: plain.trim_end().to_string(),
+            spans,
+        });
+    }
+    out
+}
+
+#[must_use]
+pub fn filter_block_lines(lines: Vec<RenderedLine>, sent_cmd: Option<&str>) -> Vec<RenderedLine> {
+    let mut skipped_echo = false;
+    let mut kept: VecDeque<RenderedLine> = VecDeque::new();
+    for line in lines {
+        if is_prompt_line(&line.plain) {
+            continue;
+        }
+        if !skipped_echo && is_echoed_command_line(&line.plain, sent_cmd) {
+            skipped_echo = true;
+            continue;
+        }
+        kept.push_back(line);
+    }
+    while kept.front().is_some_and(|l| l.plain.trim().is_empty()) {
+        kept.pop_front();
+    }
+    while kept.back().is_some_and(|l| l.plain.trim().is_empty()) {
+        kept.pop_back();
+    }
+    kept.into_iter().collect()
+}
+
+impl CommandBlockList {
+    pub fn reset(&mut self) {
+        self.entries.clear();
+        self.pre_command_start_row = 0;
+    }
+
+    pub fn start_command(&mut self, cmd: String, meta: BlockMeta, canvas: &TerminalCanvas) {
+        if let Some(active) = self.entries.back_mut() {
+            active.frozen = true;
+        }
+        let clean_cmd = cmd.trim().to_ascii_lowercase();
+        if matches!(clean_cmd.as_str(), "clear" | "cls" | "clear-host") {
+            while self.entries.len() > 10 {
+                self.entries.pop_front();
+            }
+        }
+
+        let start_abs = canvas.terminal.grid.scrollback_len() + canvas.terminal.grid.cursor.row;
+        self.entries.push_back(CommandBlock {
+            cmd: Some(cmd),
+            started_at: Instant::now(),
+            start_abs_row: start_abs,
+            frozen: false,
+            folder: meta.folder,
+            branch: meta.branch,
+            files: meta.files,
+            add: meta.add,
+            del: meta.del,
+            lines: Vec::new(),
+            omitted_count: 0,
+            duration_label: String::new(),
+        });
+        while self.entries.len() > MAX_BLOCKS {
+            self.entries.pop_front();
+        }
+        self.scroll_to_bottom_req = true;
+    }
+
+    pub fn sync_from_terminal(&mut self, canvas: &TerminalCanvas) {
+        if canvas.alt_screen() {
+            return;
+        }
+        let end_abs = canvas.terminal.grid.scrollback_len() + canvas.terminal.grid.cursor.row;
+
+        if self.entries.is_empty() {
+            let raw = extract_row_lines(canvas, self.pre_command_start_row, end_abs);
+            let filtered = filter_block_lines(raw, None);
+            if filtered.is_empty() {
+                return;
+            }
+            let start = self.pre_command_start_row;
+            self.entries.push_back(CommandBlock {
+                cmd: None,
+                started_at: Instant::now(),
+                start_abs_row: start,
+                frozen: false,
+                folder: None,
+                branch: None,
+                files: 0,
+                add: 0,
+                del: 0,
+                lines: Vec::new(),
+                omitted_count: 0,
+                duration_label: String::new(),
+            });
+        }
+
+        let Some(active) = self.entries.back_mut() else {
+            return;
+        };
+        if active.frozen {
+            return;
+        }
+        if end_abs < active.start_abs_row {
+            active.start_abs_row = canvas.terminal.grid.scrollback_len();
+        }
+
+        let raw = extract_row_lines(canvas, active.start_abs_row, end_abs);
+        let filtered = filter_block_lines(raw, active.cmd.as_deref());
+        let total = filtered.len();
+        let (omitted, visible) = if total > MAX_LINES_PER_BLOCK {
+            (
+                total - MAX_LINES_PER_BLOCK,
+                filtered[total - MAX_LINES_PER_BLOCK..].to_vec(),
+            )
+        } else {
+            (0, filtered)
+        };
+        active.omitted_count = omitted;
+        active.lines = visible;
+        let secs = active.started_at.elapsed().as_secs_f32();
+        active.duration_label = if secs < 60.0 {
+            format!("{secs:.1}s")
+        } else {
+            let mins = (secs / 60.0).floor() as u32;
+            format!("{mins}m {}s", (secs % 60.0).round() as u32)
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &UiPalette,
+        vt_theme: &Theme,
+        atlas: &IconAtlas,
+        font_size: f32,
+        report: Option<&ProjectReport>,
+        loading_scan: bool,
+        cwd_hint: Option<&str>,
+        is_ssh: bool,
+        ssh_label: &str,
+        banner_dismissed: bool,
+    ) -> Option<BannerAction> {
+        let mut banner_action = None;
+        let rect = ui.available_rect_before_wrap();
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, to_color32(vt_theme.background));
+
+        let mut scroll_area = ScrollArea::vertical()
+            .id_salt("oxidite-blocks-scroll")
+            .auto_shrink([false, false]);
+        if self.scroll_to_top_req {
+            self.scroll_to_top_req = false;
+            scroll_area = scroll_area.vertical_scroll_offset(0.0);
+        }
+        let scroll_to_bot = self.scroll_to_bottom_req;
+        self.scroll_to_bottom_req = false;
+
+        let scroll_resp = scroll_area.show(ui, |ui| {
+            ui.set_width(rect.width());
+            if !banner_dismissed {
+                banner_action = project_banner::show_project_banner(
+                    ui,
+                    p,
+                    report,
+                    loading_scan,
+                    cwd_hint,
+                    is_ssh,
+                    ssh_label,
+                );
+            }
+
+            if self.entries.is_empty() {
+                let min_push = (rect.height() - ui.cursor().top() + rect.top() - 48.0).max(16.0);
+                ui.add_space(min_push);
+                Frame::new()
+                    .inner_margin(Margin::symmetric(16, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Run a command below — command history and output appear here.",
+                            )
+                            .monospace()
+                            .size(12.5)
+                            .color(Color32::from_rgba_unmultiplied(p.mute.r, p.mute.g, p.mute.b, 195)),
+                        );
+                    });
+            } else {
+                ui.add_space(8.0);
+                for blk in &self.entries {
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(16, 6))
+                        .show(ui, |ui| {
+                            ui.set_width((rect.width() - 32.0).max(160.0));
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+
+                                if blk.cmd.is_some() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if let Some(ref f) = blk.folder {
+                                            ui.label(
+                                                RichText::new(project_banner::abbreviate_home_path(f))
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgba_unmultiplied(
+                                                        p.fg.r, p.fg.g, p.fg.b, 220,
+                                                    )),
+                                            );
+                                        }
+                                        if let Some(ref br) = blk.branch {
+                                            ui.label(
+                                                RichText::new(format!("git:({br})"))
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(p.addbar32()),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} • +{} -{}",
+                                                    blk.files, blk.add, blk.del
+                                                ))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(p.mute32()),
+                                            );
+                                        }
+                                        if !blk.duration_label.is_empty() {
+                                            ui.label(
+                                                RichText::new(&blk.duration_label)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(p.mute32()),
+                                            );
+                                        }
+                                    });
+                                }
+
+                                if let Some(ref cmd) = blk.cmd {
+                                    ui.label(
+                                        RichText::new(cmd)
+                                            .font(theme_sync::font_bold(
+                                                (font_size * 0.95).clamp(11.5, 16.0),
+                                            ))
+                                            .color(p.fg32()),
+                                    );
+                                }
+
+                                if blk.omitted_count > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "… {} earlier lines omitted (press Ctrl+Shift+L for full raw scrollback)",
+                                            blk.omitted_count
+                                        ))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(p.mute32()),
+                                    );
+                                }
+
+                                if !blk.lines.is_empty() {
+                                    let mono = FontId::new(
+                                        (font_size * 0.92).clamp(11.0, 18.0),
+                                        FontFamily::Monospace,
+                                    );
+                                    for line in &blk.lines {
+                                        if line.spans.is_empty() {
+                                            ui.add_space(4.0);
+                                            continue;
+                                        }
+                                        let mut job = LayoutJob::default();
+                                        for s in &line.spans {
+                                            let mut fg = s
+                                                .fg
+                                                .map(|c| {
+                                                    resolve_vt_color(
+                                                        c,
+                                                        vt_theme.foreground,
+                                                        vt_theme,
+                                                    )
+                                                })
+                                                .unwrap_or_else(|| to_color32(vt_theme.foreground));
+                                            if s.dim {
+                                                fg = Color32::from_rgba_unmultiplied(
+                                                    fg.r(),
+                                                    fg.g(),
+                                                    fg.b(),
+                                                    175,
+                                                );
+                                            }
+                                            let bg = s
+                                                .bg
+                                                .map(|c| {
+                                                    resolve_vt_color(
+                                                        c,
+                                                        vt_theme.background,
+                                                        vt_theme,
+                                                    )
+                                                })
+                                                .unwrap_or(Color32::TRANSPARENT);
+                                            job.append(
+                                                &s.text,
+                                                0.0,
+                                                TextFormat {
+                                                    font_id: mono.clone(),
+                                                    color: fg,
+                                                    background: bg,
+                                                    italics: s.italic,
+                                                    underline: if s.underline {
+                                                        Stroke::new(1.0_f32, fg)
+                                                    } else {
+                                                        Stroke::NONE
+                                                    },
+                                                    ..Default::default()
+                                                },
+                                            );
+                                        }
+                                        ui.add(egui::Label::new(job).wrap());
+                                    }
+                                }
+                            });
+                        });
+                }
+                ui.add_space(10.0);
+            }
+
+            if scroll_to_bot {
+                ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+            }
+        });
+        let _ = scroll_resp;
+
+        // Floating Jump-to-Top / Jump-to-Bottom buttons (matches `.jump-btn`)
+        let top_r = Rect::from_min_size(
+            Pos2::new(rect.right() - 42.0, rect.top() + 10.0),
+            Vec2::splat(30.0),
+        );
+        let bot_r = Rect::from_min_size(
+            Pos2::new(rect.right() - 42.0, rect.bottom() - 40.0),
+            Vec2::splat(30.0),
+        );
+        let draw_jump =
+            |btn_r: Rect, id_salt: &str, tex: &egui::TextureHandle, tip: &str| -> bool {
+                let resp = ui.interact(btn_r, ui.id().with(id_salt), Sense::click());
+                let fill = if resp.hovered() {
+                    p.bg3_32()
+                } else {
+                    Color32::from_rgba_unmultiplied(p.bg2.r, p.bg2.g, p.bg2.b, 220)
+                };
+                let stroke = if resp.hovered() {
+                    p.acc32()
+                } else {
+                    p.line32()
+                };
+                let fg = if resp.hovered() { p.acc32() } else { p.fg32() };
+                ui.painter().circle_filled(btn_r.center(), 15.0, fill);
+                ui.painter()
+                    .circle_stroke(btn_r.center(), 15.0, Stroke::new(1.0_f32, stroke));
+                icons::draw_tex_icon(
+                    ui.painter(),
+                    Rect::from_center_size(btn_r.center(), Vec2::splat(16.0)),
+                    tex,
+                    fg,
+                );
+                resp.on_hover_text(tip).clicked()
+            };
+        if draw_jump(top_r, "blk-jump-top", &atlas.jump_top, "Jump to top") {
+            self.scroll_to_top_req = true;
+        }
+        if draw_jump(
+            bot_r,
+            "blk-jump-bot",
+            &atlas.jump_bottom,
+            "Jump to latest bottom",
+        ) {
+            self.scroll_to_bottom_req = true;
+        }
+
+        banner_action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_prompts_and_command_echo() {
+        let mk = |s: &str| RenderedLine {
+            plain: s.to_string(),
+            spans: vec![],
+        };
+        let lines = vec![
+            mk("akash@host:~/Projects$ ls"),
+            mk("Oxidite  daVinci"),
+            mk("akash@host:~/Projects$ "),
+        ];
+        let out = filter_block_lines(lines, Some("ls"));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].plain, "Oxidite  daVinci");
+    }
+}

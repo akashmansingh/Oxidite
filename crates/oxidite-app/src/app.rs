@@ -2,6 +2,7 @@
 //! (`#side` | `#term-pane` | `#diffpane`/`#filepane` | `#chg` + `#bar`), working seamlessly across
 //! Windows, Linux, and macOS.
 
+use crate::blocks::{BlockMeta, CommandBlockList};
 use crate::composer::{ComposerContext, ComposerEvent, ComposerState};
 use crate::diff_pane::{self, DiffPaneAction};
 use crate::gateway::{self, GatewayBootstrap};
@@ -10,7 +11,7 @@ use crate::host_control;
 use crate::icons::{self, IconAtlas, IconName};
 use crate::input::{self, AppAction};
 use crate::palette::{PaletteCommand, PaletteEntry, PaletteState};
-use crate::project_banner::{self, BannerAction};
+use crate::project_banner::BannerAction;
 use crate::settings_view::{SettingsBgEvent, SettingsSection, SettingsViewState};
 use crate::split_tree::{DividerRect, PaneId, SplitAxis, SplitNode};
 use crate::ssh_modal::{NewSessionModalState, NewSessionRequest};
@@ -52,10 +53,16 @@ enum PromptKind {
     Auth { prompts: Vec<String> },
 }
 
+const DEFAULT_UI_ZOOM: f32 = 0.70;
+
 struct PaneState {
     title: String,
     session_id: Option<SessionId>,
     canvas: TerminalCanvas,
+    blocks: CommandBlockList,
+    raw_override: bool,
+    deferred_resize: Option<TermSize>,
+    last_resize_ev: Option<Instant>,
     handle: Option<SessionClientHandle>,
     link: LinkState,
     session_state: SessionState,
@@ -169,6 +176,7 @@ pub struct OxiditeApp {
     next_id: u64,
 
     prefs: DesktopPrefs,
+    ui_zoom: f32,
     palette_theme: &'static UiPalette,
     vt_theme: Theme,
 
@@ -198,6 +206,7 @@ impl OxiditeApp {
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme_sync::install_fonts(&cc.egui_ctx);
+        cc.egui_ctx.set_zoom_factor(DEFAULT_UI_ZOOM);
         let prefs = DesktopPrefs::load_from_disk();
         let pal = prefs.palette();
         let vt_theme = pal.to_oxidite_theme();
@@ -260,6 +269,7 @@ impl OxiditeApp {
             active_tab: 0,
             next_id: 1,
             prefs,
+            ui_zoom: DEFAULT_UI_ZOOM,
             palette_theme: pal,
             vt_theme,
             left_rail: LeftRailTab::Workspaces,
@@ -404,6 +414,10 @@ impl OxiditeApp {
                 title: label.to_string(),
                 session_id: initial_sid,
                 canvas: TerminalCanvas::new(size.cols, size.rows),
+                blocks: CommandBlockList::default(),
+                raw_override: false,
+                deferred_resize: None,
+                last_resize_ev: None,
                 handle: Some(handle),
                 link: LinkState::Connecting,
                 session_state: SessionState::Starting,
@@ -1193,7 +1207,24 @@ impl OxiditeApp {
                 }
             }
             AppAction::ToggleComposer => {
-                self.composer.visible = !self.composer.visible;
+                if let Some(pid) = self.active_pane_id()
+                    && let Some(pane) = self.panes.get_mut(&pid)
+                {
+                    let currently_raw = pane.raw_override
+                        || pane.canvas.alt_screen()
+                        || pane.active_agent.is_some()
+                        || !self.composer.visible;
+                    if currently_raw {
+                        pane.raw_override = false;
+                        self.composer.visible = true;
+                        pane.blocks.sync_from_terminal(&pane.canvas);
+                    } else {
+                        pane.raw_override = true;
+                        self.composer.visible = false;
+                    }
+                } else {
+                    self.composer.visible = !self.composer.visible;
+                }
             }
             AppAction::SearchScrollback => {
                 self.find_bar.open = !self.find_bar.open;
@@ -1214,16 +1245,19 @@ impl OxiditeApp {
                 );
             }
             AppAction::ZoomIn => {
-                self.prefs.font_size = (self.prefs.font_size + 1.0).min(28.0);
-                self.prefs.save_to_disk();
+                self.ui_zoom = (self.ui_zoom + 0.05).clamp(0.50, 1.50);
+                ctx.set_zoom_factor(self.ui_zoom);
+                self.set_toast(format!("Zoom {}%", (self.ui_zoom * 100.0).round() as u32));
             }
             AppAction::ZoomOut => {
-                self.prefs.font_size = (self.prefs.font_size - 1.0).max(10.0);
-                self.prefs.save_to_disk();
+                self.ui_zoom = (self.ui_zoom - 0.05).clamp(0.50, 1.50);
+                ctx.set_zoom_factor(self.ui_zoom);
+                self.set_toast(format!("Zoom {}%", (self.ui_zoom * 100.0).round() as u32));
             }
             AppAction::ZoomReset => {
-                self.prefs.font_size = 14.0;
-                self.prefs.save_to_disk();
+                self.ui_zoom = DEFAULT_UI_ZOOM;
+                ctx.set_zoom_factor(self.ui_zoom);
+                self.set_toast(format!("Zoom {}%", (self.ui_zoom * 100.0).round() as u32));
             }
             AppAction::ScrollPageUp => {
                 if let Some(pane) = self.active_pane_mut() {
@@ -1564,14 +1598,19 @@ fn apply_session_event(pane: &mut PaneState, event: SessionEvent) {
             pane.session_state = SessionState::Running;
             pane.error_banner = None;
         }
-        SessionEvent::Reset => pane.canvas.reset(),
+        SessionEvent::Reset => {
+            pane.canvas.reset();
+            pane.blocks.reset();
+        }
         SessionEvent::Snapshot { bytes, .. } => {
             pane.bytes_rx = pane.bytes_rx.saturating_add(bytes.len() as u64);
             pane.canvas.feed_bytes(&bytes);
+            pane.blocks.sync_from_terminal(&pane.canvas);
         }
         SessionEvent::Output { bytes, .. } => {
             pane.bytes_rx = pane.bytes_rx.saturating_add(bytes.len() as u64);
             pane.canvas.feed_bytes(&bytes);
+            pane.blocks.sync_from_terminal(&pane.canvas);
             if pane.active_agent.is_none() && !pane.canvas.terminal.title.trim().is_empty() {
                 pane.title = pane.canvas.terminal.title.clone();
             }
@@ -1676,10 +1715,32 @@ fn pick_files_native() -> Vec<PathBuf> {
 
 impl eframe::App for OxiditeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if (ctx.zoom_factor() - self.ui_zoom).abs() > 0.001 {
+            ctx.set_zoom_factor(self.ui_zoom);
+        }
         self.drain_messages();
         self.handle_shortcuts_and_input(ctx);
         // Reset after shortcut/input checks so widgets rendered this frame recompute focus cleanly.
         self.text_input_focused = false;
+
+        // Flush any debounced terminal resize (~45ms after last divider/window drag frame)
+        let mut due_resizes: Vec<(SessionClientHandle, TermSize)> = Vec::new();
+        for pane in self.panes.values_mut() {
+            if let (Some(sz), Some(at)) = (pane.deferred_resize, pane.last_resize_ev)
+                && at.elapsed() >= Duration::from_millis(45)
+            {
+                pane.deferred_resize = None;
+                pane.last_resize_ev = None;
+                if let Some(ref h) = pane.handle {
+                    due_resizes.push((h.clone(), sz));
+                }
+            }
+        }
+        for (handle, sz) in due_resizes {
+            self.rt.spawn(async move {
+                let _ = handle.resize(sz).await;
+            });
+        }
 
         if self.last_sessions_poll.elapsed() >= Duration::from_secs(2) {
             self.poll_sessions_now();
@@ -1830,12 +1891,30 @@ impl eframe::App for OxiditeApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
                         ui.label(
                             RichText::new(format!("{kib} KiB"))
                                 .monospace()
                                 .size(11.5)
                                 .color(p.mute32()),
                         );
+                        let z_pct = (self.ui_zoom * 100.0).round() as u32;
+                        let z_btn = egui::Button::new(
+                            RichText::new(format!("{z_pct}%"))
+                                .monospace()
+                                .size(11.0)
+                                .color(p.mute32()),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0_f32, p.line32()))
+                        .corner_radius(CornerRadius::same(4));
+                        if ui
+                            .add(z_btn)
+                            .on_hover_text("UI zoom (Ctrl+= / Ctrl+- / click or Ctrl+0 for 70%)")
+                            .clicked()
+                        {
+                            self.execute_action(AppAction::ZoomReset, ctx);
+                        }
                     });
                 });
             });
@@ -2106,6 +2185,9 @@ impl eframe::App for OxiditeApp {
                     DiffPaneAction::CloseDiff | DiffPaneAction::CloseFile => {
                         self.show_diff_pane = false;
                     }
+                    DiffPaneAction::OpenUrl(url) => {
+                        let _ = host_control::open_url_in_default_browser(&url);
+                    }
                     DiffPaneAction::InsertFilePath(path_str) => {
                         let quoted = quote_shell_path(&path_str);
                         if self.composer.visible {
@@ -2187,27 +2269,31 @@ impl eframe::App for OxiditeApp {
                     self.show_find_bar(ui, p);
                 }
 
-                // Reserve bottom Composer bar if open and not in alt_screen
-                let is_alt = self
-                    .active_pane()
-                    .is_some_and(|pane| pane.canvas.alt_screen());
-                let show_comp = self.composer.visible && !is_alt;
-                let comp_est_h = if show_comp {
-                    if !self.composer.completions.is_empty() {
-                        220.0
-                    } else {
-                        88.0
-                    }
+                // Split remaining vertical space STRICTLY into non-overlapping top stage_rect + bottom comp_rect.
+                let is_raw = self.active_pane().is_some_and(|pane| {
+                    pane.raw_override || pane.canvas.alt_screen() || pane.active_agent.is_some()
+                });
+                let show_comp = self.composer.visible && !is_raw;
+                let rem_rect = ui.available_rect_before_wrap();
+                ui.allocate_rect(rem_rect, Sense::hover());
+
+                let comp_reserve = if show_comp {
+                    self.composer
+                        .last_height
+                        .clamp(74.0, (rem_rect.height() * 0.36).max(86.0))
                 } else {
                     0.0
                 };
-                let term_h = (ui.available_height() - comp_est_h).max(100.0);
-                let term_avail = Vec2::new(ui.available_width(), term_h);
+                let split_y = (rem_rect.bottom() - comp_reserve).max(rem_rect.top() + 90.0);
+                let stage_rect =
+                    Rect::from_min_max(rem_rect.min, Pos2::new(rem_rect.right(), split_y));
+                let comp_rect =
+                    Rect::from_min_max(Pos2::new(rem_rect.left(), split_y), rem_rect.max);
 
                 // Measure exact terminal dimensions before spawning the very first shell session!
                 self.measured_term_size = TerminalCanvas::measure_grid_for_size(
                     ui,
-                    term_avail,
+                    stage_rect.size(),
                     self.prefs.font_size,
                     self.prefs.line_height,
                 );
@@ -2216,9 +2302,9 @@ impl eframe::App for OxiditeApp {
                     self.spawn_local_tab();
                 }
 
-                ui.allocate_ui_with_layout(term_avail, Layout::top_down(Align::LEFT), |ui| {
-                    self.show_terminal_area(ui, ctx, p);
-                });
+                let mut stage_ui = ui.new_child(egui::UiBuilder::new().max_rect(stage_rect));
+                stage_ui.set_clip_rect(stage_rect);
+                self.show_terminal_area(&mut stage_ui, ctx, p);
 
                 if show_comp {
                     let c_ctx = ComposerContext {
@@ -2240,8 +2326,10 @@ impl eframe::App for OxiditeApp {
                         .active_pane()
                         .is_some_and(|pane| pane.link == LinkState::Connected);
                     let c_tx = self.composer_tx.clone();
+                    let mut comp_ui = ui.new_child(egui::UiBuilder::new().max_rect(comp_rect));
+                    comp_ui.set_clip_rect(comp_rect);
                     let comp_out = self.composer.show(
-                        ui,
+                        &mut comp_ui,
                         p,
                         &c_ctx,
                         active_sid.as_deref(),
@@ -2252,6 +2340,22 @@ impl eframe::App for OxiditeApp {
                         ctx,
                     );
                     self.text_input_focused |= comp_out.has_focus;
+                    if let Some(cmd) = comp_out.submitted_cmd
+                        && let Some(pid) = self.active_pane_id()
+                        && let Some(pane) = self.panes.get_mut(&pid)
+                    {
+                        pane.blocks.start_command(
+                            cmd,
+                            BlockMeta {
+                                folder: c_ctx.folder.clone(),
+                                branch: c_ctx.branch.clone(),
+                                files: c_ctx.files,
+                                add: c_ctx.add,
+                                del: c_ctx.del,
+                            },
+                            &pane.canvas,
+                        );
+                    }
                     if let Some(bytes) = comp_out.send {
                         self.send_to_active(bytes);
                     }
@@ -3409,7 +3513,6 @@ impl OxiditeApp {
         let multiple_panes = pane_rects.len() > 1;
         let focused_window = ctx.input(|i| i.focused);
         let mut new_focused = None;
-        let mut pending_resizes: Vec<(SessionClientHandle, TermSize)> = Vec::new();
         let mut pending_hostkey: Option<(PaneId, bool)> = None;
         let mut pending_auth: Option<(PaneId, Vec<String>)> = None;
         let mut pending_copy = None;
@@ -3490,79 +3593,100 @@ impl OxiditeApp {
                     });
             }
 
-            let mut banner_action = None;
-            let show_banner = is_active_pane
-                && !pane.banner_dismissed
-                && pane.active_agent.is_none()
-                && !pane.canvas.alt_screen()
-                && inner_rect.height() >= 220.0;
-            if show_banner {
+            let pane_raw = pane.raw_override
+                || pane.canvas.alt_screen()
+                || pane.active_agent.is_some()
+                || !self.composer.visible;
+
+            if pane_raw {
+                let out = pane.canvas.show(
+                    &mut pane_ui,
+                    &self.vt_theme,
+                    TerminalRenderOpts {
+                        pane_id_salt: pane_id,
+                        font_size: self.prefs.font_size,
+                        line_height: self.prefs.line_height,
+                        focused: focused_window,
+                        is_active_pane,
+                        dim_inactive_panes: self.prefs.dim_inactive_panes && multiple_panes,
+                        auto_copy_selection: self.prefs.auto_copy_selection,
+                        ctrl_scroll_zoom: self.prefs.ctrl_scroll_zoom,
+                        cursor_style: &self.prefs.cursor_style,
+                        cursor_blink: self.prefs.cursor_blink,
+                        detect_urls: self.prefs.detect_urls,
+                        search_query: &search_q,
+                        palette: p,
+                        atlas: &self.icon_atlas,
+                    },
+                );
+                if out.clicked && !is_active_pane {
+                    new_focused = Some(pane_id);
+                }
+                if let Some(new_sz) = out.resized_to {
+                    pane.deferred_resize = Some(new_sz);
+                    pane.last_resize_ev = Some(Instant::now());
+                }
+                if let Some(copied) = out.auto_copied_text {
+                    pending_copy = Some(copied);
+                }
+                if out.zoom_delta != 0 {
+                    zoom_steps = out.zoom_delta;
+                }
+                if out.opened_url.is_some() {
+                    open_url = out.opened_url;
+                }
+            } else {
+                let avail_sz = pane_ui.available_size();
+                let measured = TerminalCanvas::measure_grid_for_size(
+                    &pane_ui,
+                    avail_sz,
+                    self.prefs.font_size,
+                    self.prefs.line_height,
+                );
+                if pane.canvas.sync_grid_size(measured) {
+                    pane.deferred_resize = Some(measured);
+                    pane.last_resize_ev = Some(Instant::now());
+                }
+
                 let cwd_hint = pane
                     .canvas
                     .terminal
                     .cwd
                     .as_ref()
                     .map(|c| c.display().to_string());
-                let max_bh = (inner_rect.height() * 0.56).clamp(140.0, 390.0);
-                ScrollArea::vertical()
-                    .id_salt(("oxidite-proj-banner", pane_id))
-                    .max_height(max_bh)
-                    .auto_shrink([false, true])
-                    .show(&mut pane_ui, |ui| {
-                        banner_action = project_banner::show_project_banner(
-                            ui,
-                            p,
-                            pane.project_report.as_ref(),
-                            pane.project_scan_loading,
-                            cwd_hint.as_deref(),
-                            pane.is_ssh,
-                            &pane.title,
-                        );
-                    });
-            }
-
-            let out = pane.canvas.show(
-                &mut pane_ui,
-                &self.vt_theme,
-                TerminalRenderOpts {
-                    pane_id_salt: pane_id,
-                    font_size: self.prefs.font_size,
-                    line_height: self.prefs.line_height,
-                    focused: focused_window,
-                    is_active_pane,
-                    dim_inactive_panes: self.prefs.dim_inactive_panes && multiple_panes,
-                    auto_copy_selection: self.prefs.auto_copy_selection,
-                    ctrl_scroll_zoom: self.prefs.ctrl_scroll_zoom,
-                    cursor_style: &self.prefs.cursor_style,
-                    cursor_blink: self.prefs.cursor_blink,
-                    detect_urls: self.prefs.detect_urls,
-                    search_query: &search_q,
-                    palette: p,
-                    atlas: &self.icon_atlas,
-                },
-            );
-            if let Some(act) = banner_action {
-                match act {
-                    BannerAction::Dismiss => pane.banner_dismissed = true,
-                    other => pending_banner_act = Some(other),
+                let banner_act = pane.blocks.show(
+                    &mut pane_ui,
+                    p,
+                    &self.vt_theme,
+                    &self.icon_atlas,
+                    self.prefs.font_size,
+                    pane.project_report.as_ref(),
+                    pane.project_scan_loading,
+                    cwd_hint.as_deref(),
+                    pane.is_ssh,
+                    &pane.title,
+                    pane.banner_dismissed,
+                );
+                if let Some(act) = banner_act {
+                    match act {
+                        BannerAction::Dismiss => pane.banner_dismissed = true,
+                        other => pending_banner_act = Some(other),
+                    }
+                }
+                if pane_ui.ui_contains_pointer()
+                    && ctx.input(|i| i.pointer.any_pressed())
+                    && !is_active_pane
+                {
+                    new_focused = Some(pane_id);
                 }
             }
-            if out.clicked && !is_active_pane {
-                new_focused = Some(pane_id);
-            }
-            if let Some(new_sz) = out.resized_to
-                && let Some(ref h) = pane.handle
-            {
-                pending_resizes.push((h.clone(), new_sz));
-            }
-            if let Some(copied) = out.auto_copied_text {
-                pending_copy = Some(copied);
-            }
-            if out.zoom_delta != 0 {
-                zoom_steps = out.zoom_delta;
-            }
-            if out.opened_url.is_some() {
-                open_url = out.opened_url;
+
+            if !pane_raw && !is_active_pane && self.prefs.dim_inactive_panes && multiple_panes {
+                ui.painter().rect_filled(
+                    inner_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 72),
+                );
             }
         }
 
@@ -3570,11 +3694,6 @@ impl OxiditeApp {
             && let Some(tab_mut) = self.tabs.get_mut(tab_idx)
         {
             tab_mut.focused_pane = pid;
-        }
-        for (handle, sz) in pending_resizes {
-            self.rt.spawn(async move {
-                let _ = handle.resize(sz).await;
-            });
         }
         if let Some(text) = pending_copy {
             ctx.copy_text(text);
@@ -3870,7 +3989,8 @@ impl OxiditeApp {
                     ("Ctrl+Shift+Z / Alt+Shift+Z", "Focus mode"),
                     ("Ctrl+Shift+B", "Toggle Workspaces sidebar"),
                     ("Ctrl+Shift+G", "Toggle Changes dock"),
-                    ("Ctrl+Space", "Toggle Command Composer"),
+                    ("Ctrl+Shift+L / Ctrl+Space", "Toggle Raw terminal / Blocks"),
+                    ("Ctrl+= / Ctrl+- / Ctrl+0", "Zoom in / out / reset to 70%"),
                     ("Ctrl+,", "Settings & Appearance"),
                     ("Ctrl+Shift+C / V", "Copy selection / Paste"),
                 ] {
