@@ -2752,7 +2752,7 @@ impl OxiditeApp {
                         let reserve = if cfg!(target_os = "macos") { 68.0 } else { 0.0 };
                         (self.side_w_last - reserve).max(168.0)
                     } else {
-                        78.0
+                        86.0
                     };
 
                     let (rail_r, _) =
@@ -2765,7 +2765,7 @@ impl OxiditeApp {
                         Stroke::new(1.0_f32, p.line32()),
                     );
                     ui.scope_builder(
-                        egui::UiBuilder::new().max_rect(rail_r.shrink2(Vec2::new(8.0, 0.0))),
+                        egui::UiBuilder::new().max_rect(rail_r.shrink2(Vec2::new(10.0, 0.0))),
                         |ui| {
                             ui.horizontal_centered(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -2885,20 +2885,21 @@ impl OxiditeApp {
                         },
                     );
 
-                    // #sb sidebar toggle (38x40 with 1px right separator)
-                    let sb_rect = Rect::from_min_size(
-                        Pos2::new(rail_r.right() + 1.0, tb_r.top()),
-                        Vec2::new(38.0, 40.0),
-                    );
-                    let sb_alloc = ui.allocate_exact_size(Vec2::new(38.0, 40.0), Sense::click());
+                    // #sb sidebar toggle (spaced right of rail seam so hover never overlaps [+])
+                    ui.add_space(6.0);
+                    let sb_alloc = ui.allocate_exact_size(Vec2::new(34.0, 40.0), Sense::click());
                     let sb_resp = sb_alloc.1;
+                    let sb_pill = Rect::from_center_size(sb_alloc.0.center(), Vec2::splat(28.0));
                     if sb_resp.hovered() {
-                        ui.painter().rect_filled(sb_alloc.0, 0, p.bg3_32());
+                        ui.painter()
+                            .rect_filled(sb_pill, CornerRadius::same(6), p.bg3_32());
                     }
+                    ui.add_space(5.0);
+                    let sb_sep_x = sb_alloc.0.right() + 4.0;
                     ui.painter().line_segment(
                         [
-                            Pos2::new(sb_alloc.0.right(), sb_alloc.0.top()),
-                            Pos2::new(sb_alloc.0.right(), sb_alloc.0.bottom()),
+                            Pos2::new(sb_sep_x, tb_r.top()),
+                            Pos2::new(sb_sep_x, tb_r.bottom()),
                         ],
                         Stroke::new(1.0_f32, p.line32()),
                     );
@@ -2932,13 +2933,12 @@ impl OxiditeApp {
                     } else {
                         120.0
                     };
-                    let tab_area_left = sb_alloc.0.right() + 1.0;
+                    let tab_area_left = sb_sep_x + 1.0;
                     let tab_area_right = (tb_r.right() - win_ctrl_w).max(tab_area_left + 80.0);
                     let rest_rect = Rect::from_min_max(
                         Pos2::new(tab_area_left, tb_r.top()),
                         Pos2::new(tab_area_right, tb_r.bottom()),
                     );
-                    let _ = sb_rect;
                     self.show_tabbar_contents(ui, rest_rect, p);
 
                     if !cfg!(target_os = "macos") {
@@ -3017,7 +3017,7 @@ impl OxiditeApp {
                                                     let body_r = Rect::from_min_max(
                                                         t_rect.min,
                                                         Pos2::new(
-                                                            t_rect.right() - 26.0,
+                                                            t_rect.right() - 28.0,
                                                             t_rect.bottom(),
                                                         ),
                                                     );
@@ -3028,10 +3028,10 @@ impl OxiditeApp {
                                                     );
                                                     let close_r = Rect::from_center_size(
                                                         Pos2::new(
-                                                            t_rect.right() - 14.0,
+                                                            t_rect.right() - 15.0,
                                                             t_rect.center().y,
                                                         ),
-                                                        Vec2::splat(20.0),
+                                                        Vec2::splat(22.0),
                                                     );
                                                     let close_resp = ui.interact(
                                                         close_r,
@@ -3142,26 +3142,52 @@ impl OxiditeApp {
                                                         },
                                                     );
 
-                                                    // Close button
+                                                    // Prominent close button (×)
                                                     if close_resp.hovered() {
                                                         ui.painter().rect_filled(
                                                             close_r,
-                                                            CornerRadius::same(4),
+                                                            CornerRadius::same(5),
                                                             p.bg3_32(),
                                                         );
                                                     }
-                                                    icons::draw_icon(
-                                                        ui.painter(),
-                                                        Rect::from_center_size(
-                                                            close_r.center(),
-                                                            Vec2::splat(10.0),
-                                                        ),
-                                                        IconName::Close,
-                                                        if close_resp.hovered() {
-                                                            p.fg32()
-                                                        } else {
-                                                            p.mute32()
-                                                        },
+                                                    let fg = p.fg32();
+                                                    let close_col = if close_resp.hovered() {
+                                                        fg
+                                                    } else if is_active {
+                                                        Color32::from_rgba_unmultiplied(
+                                                            fg.r(),
+                                                            fg.g(),
+                                                            fg.b(),
+                                                            215,
+                                                        )
+                                                    } else {
+                                                        Color32::from_rgba_unmultiplied(
+                                                            fg.r(),
+                                                            fg.g(),
+                                                            fg.b(),
+                                                            145,
+                                                        )
+                                                    };
+                                                    let cc = close_r.center();
+                                                    let arm = 4.2_f32;
+                                                    let stroke_w = if close_resp.hovered() {
+                                                        1.9_f32
+                                                    } else {
+                                                        1.65_f32
+                                                    };
+                                                    ui.painter().line_segment(
+                                                        [
+                                                            Pos2::new(cc.x - arm, cc.y - arm),
+                                                            Pos2::new(cc.x + arm, cc.y + arm),
+                                                        ],
+                                                        Stroke::new(stroke_w, close_col),
+                                                    );
+                                                    ui.painter().line_segment(
+                                                        [
+                                                            Pos2::new(cc.x + arm, cc.y - arm),
+                                                            Pos2::new(cc.x - arm, cc.y + arm),
+                                                        ],
+                                                        Stroke::new(stroke_w, close_col),
                                                     );
 
                                                     if close_resp.clicked() {
