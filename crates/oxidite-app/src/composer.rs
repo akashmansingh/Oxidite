@@ -27,6 +27,7 @@ const COMMON_VERBS: &[&str] = &[
 
 pub enum ComposerEvent {
     CompletionsLoaded {
+        pane_id: u64,
         seq: u64,
         res: Result<CompleteResponse, String>,
     },
@@ -278,7 +279,7 @@ impl ComposerState {
     }
 
     pub fn apply_event(&mut self, ev: ComposerEvent) {
-        let ComposerEvent::CompletionsLoaded { seq, res } = ev;
+        let ComposerEvent::CompletionsLoaded { seq, res, .. } = ev;
         if seq != self.req_seq || self.buffer.is_empty() || self.buffer.contains('\n') {
             return;
         }
@@ -377,6 +378,7 @@ impl ComposerState {
     #[allow(clippy::too_many_arguments)]
     fn dispatch_complete(
         &mut self,
+        pane_id: u64,
         cursor_chars: usize,
         session_id: Option<&str>,
         rest: Option<&RestClient>,
@@ -402,7 +404,7 @@ impl ComposerState {
                 .complete(&s_c, &line, cursor_chars)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx_c.send(ComposerEvent::CompletionsLoaded { seq, res });
+            let _ = tx_c.send(ComposerEvent::CompletionsLoaded { pane_id, seq, res });
             ctx_c.request_repaint();
         });
     }
@@ -741,13 +743,16 @@ impl ComposerState {
                                 ctx.memory_mut(|m| m.request_focus(ed_id));
                                 if applied.is_some_and(|v| v.ends_with(['/', '\\'])) {
                                     let end_c = self.buffer.chars().count();
-                                    self.dispatch_complete(end_c, session_id, rest, rt, tx, ctx);
+                                    self.dispatch_complete(
+                                        pane_id, end_c, session_id, rest, rt, tx, ctx,
+                                    );
                                 }
                             } else if tab_pressed {
                                 self.sync_active_token_span(cursor_chars);
                                 ctx.memory_mut(|m| m.request_focus(ed_id));
                                 if self.completions.is_empty() {
                                     self.dispatch_complete(
+                                        pane_id,
                                         cursor_chars,
                                         session_id,
                                         rest,
@@ -768,7 +773,7 @@ impl ComposerState {
                                     if applied.is_some_and(|v| v.ends_with(['/', '\\'])) {
                                         let end_c = self.buffer.chars().count();
                                         self.dispatch_complete(
-                                            end_c, session_id, rest, rt, tx, ctx,
+                                            pane_id, end_c, session_id, rest, rt, tx, ctx,
                                         );
                                     }
                                 } else {
@@ -781,7 +786,7 @@ impl ComposerState {
                                         sync_cursor_to_end(ctx, ed_id, &self.buffer);
                                         let end_c = self.buffer.chars().count();
                                         self.dispatch_complete(
-                                            end_c, session_id, rest, rt, tx, ctx,
+                                            pane_id, end_c, session_id, rest, rt, tx, ctx,
                                         );
                                     } else {
                                         let applied = self.apply_completion(self.selected_idx);
@@ -789,7 +794,7 @@ impl ComposerState {
                                         if applied.is_some_and(|v| v.ends_with(['/', '\\'])) {
                                             let end_c = self.buffer.chars().count();
                                             self.dispatch_complete(
-                                                end_c, session_id, rest, rt, tx, ctx,
+                                                pane_id, end_c, session_id, rest, rt, tx, ctx,
                                             );
                                         }
                                     }
@@ -841,7 +846,15 @@ impl ComposerState {
                                     t.elapsed() >= Duration::from_millis(LIVE_THROTTLE_MS)
                                 });
                             if immediate {
-                                self.dispatch_complete(cursor_chars, session_id, rest, rt, tx, ctx);
+                                self.dispatch_complete(
+                                    pane_id,
+                                    cursor_chars,
+                                    session_id,
+                                    rest,
+                                    rt,
+                                    tx,
+                                    ctx,
+                                );
                             } else {
                                 ctx.request_repaint_after(Duration::from_millis(
                                     LIVE_THROTTLE_MS + 8,
@@ -885,7 +898,7 @@ impl ComposerState {
             let pop_h = rows_n * row_h + 12.0;
             let pop_pos = Pos2::new(r.left() + 12.0, (r.top() - pop_h - 6.0).max(46.0));
             let mut pick = None;
-            egui::Area::new(ui.id().with("composer-completions-popup"))
+            egui::Area::new(ui.id().with(("composer-completions-popup", pane_id)))
                 .order(egui::Order::Foreground)
                 .fixed_pos(pop_pos)
                 .show(ctx, |ui| {
@@ -997,7 +1010,7 @@ impl ComposerState {
                 ctx.memory_mut(|m| m.request_focus(ed_id));
                 if applied.is_some_and(|v| v.ends_with(['/', '\\'])) {
                     let end_c = self.buffer.chars().count();
-                    self.dispatch_complete(end_c, session_id, rest, rt, tx, ctx);
+                    self.dispatch_complete(pane_id, end_c, session_id, rest, rt, tx, ctx);
                 }
             }
         }
