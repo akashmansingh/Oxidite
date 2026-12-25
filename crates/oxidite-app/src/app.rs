@@ -2723,6 +2723,7 @@ impl OxiditeApp {
 
         let focused_pane_id = tab.focused_pane;
         let zoomed = tab.zoomed;
+        let multiple_in_tree = tab.tree.leaf_count() > 1;
         let full_rect = ui.available_rect_before_wrap();
         let mut pane_rects: Vec<(PaneId, Rect)> = Vec::new();
         let mut dividers: Vec<DividerRect> = Vec::new();
@@ -2731,7 +2732,7 @@ impl OxiditeApp {
             pane_rects.push((focused_pane_id, full_rect));
         } else {
             tab.tree
-                .layout(full_rect, 1, 2.0, &mut pane_rects, &mut dividers);
+                .layout(full_rect, 1, 4.0, &mut pane_rects, &mut dividers);
         }
 
         let mut divider_update: Option<(u64, f32)> = None;
@@ -2776,6 +2777,8 @@ impl OxiditeApp {
         let multiple_panes = pane_rects.len() > 1;
         let focused_window = ctx.input(|i| i.focused);
         let mut new_focused = None;
+        let mut toggle_zoom_pane: Option<PaneId> = None;
+        let mut close_pane_req: Option<PaneId> = None;
         let mut pending_hostkey: Option<(PaneId, bool)> = None;
         let mut pending_auth: Option<(PaneId, Vec<String>)> = None;
         let mut pending_copy = None;
@@ -2794,19 +2797,32 @@ impl OxiditeApp {
                 continue;
             };
 
-            if multiple_panes {
-                // Top 2px accent bar matching `.pane:focus-within { border-top-color: var(--acc); }`
-                if is_active_pane {
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0)),
-                        0,
-                        p.acc32(),
-                    );
+            let inner_rect = if multiple_in_tree {
+                let chrome = overlays::show_split_pane_chrome(
+                    ui,
+                    p,
+                    &self.icon_atlas,
+                    overlays::SplitPaneChromeSpec {
+                        pane_id,
+                        rect,
+                        title: &pane.title,
+                        is_active: is_active_pane,
+                        is_zoomed: zoomed,
+                        active_agent: pane.active_agent.as_deref(),
+                        shell_kind: pane.shell_kind.as_deref(),
+                        is_ssh: pane.is_ssh,
+                    },
+                );
+                if chrome.clicked_focus && !is_active_pane {
+                    new_focused = Some(pane_id);
                 }
-            }
-
-            let inner_rect = if is_active_pane && multiple_panes {
-                Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 2.0), rect.max)
+                if chrome.toggle_zoom {
+                    toggle_zoom_pane = Some(pane_id);
+                }
+                if chrome.close {
+                    close_pane_req = Some(pane_id);
+                }
+                chrome.inner_rect
             } else {
                 rect
             };
@@ -2961,6 +2977,18 @@ impl OxiditeApp {
             && let Some(tab_mut) = self.core.tabs.get_mut(tab_idx)
         {
             tab_mut.focused_pane = pid;
+        }
+        if let Some(pid) = toggle_zoom_pane
+            && let Some(tab_mut) = self.core.tabs.get_mut(tab_idx)
+        {
+            tab_mut.focused_pane = pid;
+            tab_mut.zoomed = !tab_mut.zoomed;
+            if !tab_mut.zoomed {
+                self.core.focus_mode = false;
+            }
+        }
+        if let Some(pid) = close_pane_req {
+            self.close_pane(tab_idx, pid);
         }
         if let Some(text) = pending_copy {
             ctx.copy_text(text);

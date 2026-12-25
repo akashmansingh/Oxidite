@@ -2,10 +2,11 @@
 
 use crate::core_state::{ActivityItem, ShareModalState};
 use crate::design_system::{self, DesignTokens};
+use crate::icons::{self, IconAtlas};
 use crate::theme_sync;
 use crate::web_themes::UiPalette;
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Order, Pos2,
+    self, Align, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Order, Pos2, Rect,
     RichText, ScrollArea, Sense, Stroke, TextureHandle, Vec2,
 };
 use std::collections::VecDeque;
@@ -34,6 +35,235 @@ pub enum StatusBarAction {
 pub enum ShareModalAction {
     Create,
     Revoke(String),
+}
+
+/// Configuration for drawing Waveterminal-style rounded split-pane chrome.
+pub struct SplitPaneChromeSpec<'a> {
+    pub pane_id: u64,
+    pub rect: Rect,
+    pub title: &'a str,
+    pub is_active: bool,
+    pub is_zoomed: bool,
+    pub active_agent: Option<&'a str>,
+    pub shell_kind: Option<&'a str>,
+    pub is_ssh: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitPaneChromeOut {
+    pub inner_rect: Rect,
+    pub clicked_focus: bool,
+    pub toggle_zoom: bool,
+    pub close: bool,
+}
+
+/// Renders a rounded Waveterminal-style card frame + header (`title`, Maximize/Restore, Close `×`)
+/// around a split pane and returns the inset content rect + any header action.
+pub fn show_split_pane_chrome(
+    ui: &mut egui::Ui,
+    p: &UiPalette,
+    atlas: &IconAtlas,
+    spec: SplitPaneChromeSpec<'_>,
+) -> SplitPaneChromeOut {
+    const HDR_H: f32 = 26.0;
+    let card_rect = spec.rect.shrink(3.0);
+    let radius = CornerRadius::same(7);
+    let border_col = if spec.is_active {
+        p.acc32()
+    } else {
+        UiPalette::mix(p.line, p.mute, 0.25)
+    };
+    let border_w = if spec.is_active { 1.5_f32 } else { 1.0_f32 };
+
+    ui.painter().rect_filled(card_rect, radius, p.bg32());
+
+    let hdr_rect = Rect::from_min_max(
+        card_rect.min,
+        Pos2::new(
+            card_rect.right(),
+            (card_rect.top() + HDR_H).min(card_rect.bottom()),
+        ),
+    );
+    let hdr_radius = CornerRadius {
+        nw: 7,
+        ne: 7,
+        sw: 0,
+        se: 0,
+    };
+    ui.painter().rect_filled(hdr_rect, hdr_radius, p.bg2_32());
+    design_system::hairline_h(ui.painter(), hdr_rect, hdr_rect.bottom(), p);
+
+    let mut out = SplitPaneChromeOut {
+        inner_rect: Rect::from_min_max(
+            Pos2::new(card_rect.left() + 1.5, hdr_rect.bottom() + 1.0),
+            Pos2::new(
+                (card_rect.right() - 1.5).max(card_rect.left() + 20.0),
+                (card_rect.bottom() - 1.5).max(hdr_rect.bottom() + 8.0),
+            ),
+        ),
+        clicked_focus: false,
+        toggle_zoom: false,
+        close: false,
+    };
+
+    // Header right buttons: [Maximize/Restore] [Close ×]
+    let close_r = Rect::from_center_size(
+        Pos2::new(hdr_rect.right() - 14.0, hdr_rect.center().y),
+        Vec2::splat(19.0),
+    );
+    let zoom_r = Rect::from_center_size(
+        Pos2::new(close_r.left() - 13.0, hdr_rect.center().y),
+        Vec2::splat(19.0),
+    );
+    let hdr_drag_r = Rect::from_min_max(
+        hdr_rect.min,
+        Pos2::new(
+            (zoom_r.left() - 6.0).max(hdr_rect.left() + 10.0),
+            hdr_rect.bottom(),
+        ),
+    );
+
+    let close_resp = ui
+        .interact(
+            close_r,
+            ui.id().with(("split_pane_close", spec.pane_id)),
+            Sense::click(),
+        )
+        .on_hover_text("Close pane (Ctrl+Shift+W)");
+    let zoom_resp = ui
+        .interact(
+            zoom_r,
+            ui.id().with(("split_pane_zoom", spec.pane_id)),
+            Sense::click(),
+        )
+        .on_hover_text(if spec.is_zoomed {
+            "Restore split panes"
+        } else {
+            "Maximize pane"
+        });
+    let hdr_resp = ui.interact(
+        hdr_drag_r,
+        ui.id().with(("split_pane_hdr", spec.pane_id)),
+        Sense::click(),
+    );
+    if hdr_resp.clicked() {
+        out.clicked_focus = true;
+    }
+
+    // Left badge + pane title + active indicator dot
+    let badge_r = Rect::from_center_size(
+        Pos2::new(hdr_rect.left() + 15.0, hdr_rect.center().y),
+        Vec2::splat(13.0),
+    );
+    icons::draw_agent_badge(
+        ui.painter(),
+        badge_r,
+        atlas,
+        spec.active_agent,
+        spec.shell_kind,
+        spec.is_ssh,
+        p,
+    );
+    let title_clip = Rect::from_min_max(
+        Pos2::new(badge_r.right() + 6.0, hdr_rect.top()),
+        Pos2::new(hdr_drag_r.right() - 4.0, hdr_rect.bottom()),
+    );
+    ui.painter().with_clip_rect(title_clip).text(
+        Pos2::new(title_clip.left(), hdr_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        spec.title,
+        if spec.is_active {
+            theme_sync::font_bold(11.5)
+        } else {
+            egui::FontId::proportional(11.5)
+        },
+        if spec.is_active { p.fg32() } else { p.mute32() },
+    );
+
+    // Paint Maximize / Restore glyph
+    if spec.is_zoomed {
+        ui.painter().rect_filled(
+            zoom_r,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(p.acc.r, p.acc.g, p.acc.b, 38),
+        );
+    } else if zoom_resp.hovered() {
+        ui.painter()
+            .rect_filled(zoom_r, CornerRadius::same(4), p.bg3_32());
+    }
+    let zc = zoom_r.center();
+    let zcol = if spec.is_zoomed {
+        p.acc32()
+    } else if zoom_resp.hovered() {
+        p.fg32()
+    } else {
+        p.mute32()
+    };
+    let zst = Stroke::new(1.3_f32, zcol);
+    if spec.is_zoomed {
+        let front = Rect::from_center_size(Pos2::new(zc.x - 1.2, zc.y + 1.2), Vec2::splat(7.0));
+        let back = Rect::from_center_size(Pos2::new(zc.x + 1.4, zc.y - 1.4), Vec2::splat(7.0));
+        ui.painter()
+            .line_segment([back.left_top(), back.right_top()], zst);
+        ui.painter()
+            .line_segment([back.right_top(), back.right_bottom()], zst);
+        ui.painter()
+            .rect_stroke(front, 1, zst, egui::StrokeKind::Middle);
+    } else {
+        ui.painter().rect_stroke(
+            Rect::from_center_size(zc, Vec2::splat(8.5)),
+            1,
+            zst,
+            egui::StrokeKind::Middle,
+        );
+    }
+    if zoom_resp.clicked() {
+        out.toggle_zoom = true;
+    }
+
+    // Paint Close × glyph
+    if close_resp.hovered() {
+        ui.painter().rect_filled(
+            close_r,
+            CornerRadius::same(4),
+            Color32::from_rgb(0xc4, 0x2b, 0x1c),
+        );
+    }
+    let cc = close_r.center();
+    let xcol = if close_resp.hovered() {
+        Color32::WHITE
+    } else {
+        p.mute32()
+    };
+    let arm = 3.8_f32;
+    let xst = Stroke::new(1.5_f32, xcol);
+    ui.painter().line_segment(
+        [
+            Pos2::new(cc.x - arm, cc.y - arm),
+            Pos2::new(cc.x + arm, cc.y + arm),
+        ],
+        xst,
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(cc.x + arm, cc.y - arm),
+            Pos2::new(cc.x - arm, cc.y + arm),
+        ],
+        xst,
+    );
+    if close_resp.clicked() {
+        out.close = true;
+    }
+
+    // Paint rounded border on top so corners look crisp cleanly around header & canvas
+    ui.painter().rect_stroke(
+        card_rect,
+        radius,
+        Stroke::new(border_w, border_col),
+        egui::StrokeKind::Inside,
+    );
+
+    out
 }
 
 /// Renders the dotted empty stage (`18x18` dot matrix) and left-aligned `"Nothing attached"` prompt.
