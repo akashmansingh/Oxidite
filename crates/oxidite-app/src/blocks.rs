@@ -65,12 +65,24 @@ pub struct CommandBlock {
     pub duration_label: String,
 }
 
-#[derive(Default)]
 pub struct CommandBlockList {
     pub entries: VecDeque<CommandBlock>,
     pub pre_command_start_row: usize,
     pub scroll_to_top_req: bool,
     pub scroll_to_bottom_req: bool,
+    pub stick_to_bottom: bool,
+}
+
+impl Default for CommandBlockList {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            pre_command_start_row: 0,
+            scroll_to_top_req: false,
+            scroll_to_bottom_req: false,
+            stick_to_bottom: true,
+        }
+    }
 }
 
 #[must_use]
@@ -240,6 +252,12 @@ impl CommandBlockList {
     pub fn reset(&mut self) {
         self.entries.clear();
         self.pre_command_start_row = 0;
+        self.stick_to_bottom = true;
+    }
+
+    pub fn pin_to_bottom(&mut self) {
+        self.stick_to_bottom = true;
+        self.scroll_to_bottom_req = true;
     }
 
     pub fn start_command(&mut self, cmd: String, meta: BlockMeta, canvas: &TerminalCanvas) {
@@ -271,7 +289,7 @@ impl CommandBlockList {
         while self.entries.len() > MAX_BLOCKS {
             self.entries.pop_front();
         }
-        self.scroll_to_bottom_req = true;
+        self.pin_to_bottom();
     }
 
     pub fn sync_from_terminal(&mut self, canvas: &TerminalCanvas) {
@@ -356,15 +374,18 @@ impl CommandBlockList {
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, to_color32(vt_theme.background));
 
+        let user_forced_top = self.scroll_to_top_req;
         let mut scroll_area = ScrollArea::vertical()
             .id_salt(("oxidite-blocks-scroll", pane_id))
             .auto_shrink([false, false]);
         if self.scroll_to_top_req {
             self.scroll_to_top_req = false;
+            self.stick_to_bottom = false;
             scroll_area = scroll_area.vertical_scroll_offset(0.0);
         }
         let scroll_to_bot = self.scroll_to_bottom_req;
         self.scroll_to_bottom_req = false;
+        scroll_area = scroll_area.stick_to_bottom(self.stick_to_bottom);
 
         let scroll_resp = scroll_area.show(ui, |ui| {
             ui.set_width(rect.width());
@@ -539,7 +560,16 @@ impl CommandBlockList {
                 ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
             }
         });
-        let _ = scroll_resp;
+        let max_off = (scroll_resp.content_size.y - scroll_resp.inner_rect.height()).max(0.0);
+        let scrolling_up = ui.rect_contains_pointer(rect)
+            && ui.input(|i| i.smooth_scroll_delta.y > 1.0 || i.raw_scroll_delta.y > 1.0);
+        if scrolling_up && scroll_resp.state.offset.y + 18.0 < max_off {
+            self.stick_to_bottom = false;
+        } else if !user_forced_top
+            && (max_off <= 2.0 || scroll_resp.state.offset.y + 12.0 >= max_off)
+        {
+            self.stick_to_bottom = true;
+        }
 
         // Floating Jump-to-Top / Jump-to-Bottom buttons (matches `.jump-btn`)
         let top_r = Rect::from_min_size(
@@ -576,6 +606,7 @@ impl CommandBlockList {
                 resp.on_hover_text(tip).clicked()
             };
         if draw_jump(top_r, "blk-jump-top", &atlas.jump_top, "Jump to top") {
+            self.stick_to_bottom = false;
             self.scroll_to_top_req = true;
         }
         if draw_jump(
@@ -584,7 +615,7 @@ impl CommandBlockList {
             &atlas.jump_bottom,
             "Jump to latest bottom",
         ) {
-            self.scroll_to_bottom_req = true;
+            self.pin_to_bottom();
         }
 
         banner_action

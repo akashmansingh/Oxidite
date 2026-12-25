@@ -2218,7 +2218,7 @@ impl eframe::App for OxiditeApp {
                 let comp_reserve = if show_comp {
                     self.composer
                         .last_height
-                        .clamp(74.0, (rem_rect.height() * 0.36).max(86.0))
+                        .clamp(74.0, (rem_rect.height() * 0.42).max(90.0))
                 } else {
                     0.0
                 };
@@ -2287,6 +2287,11 @@ impl eframe::App for OxiditeApp {
                         ctx,
                     );
                     self.text_input_focused |= comp_out.has_focus;
+                    if (comp_out.changed || comp_out.send.is_some())
+                        && let Some(pane) = self.active_pane_mut()
+                    {
+                        pane.blocks.pin_to_bottom();
+                    }
                     if let Some(cmd) = comp_out.submitted_cmd
                         && let Some(pid) = self.active_pane_id()
                         && let Some(pane) = self.panes.get_mut(&pid)
