@@ -7,9 +7,100 @@ use crate::theme_sync;
 use crate::web_themes::UiPalette;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText,
-    Stroke, Vec2,
+    Stroke, TextureHandle, Vec2,
     text::{LayoutJob, TextFormat},
 };
+use std::collections::{HashMap, VecDeque};
+
+const MAX_CACHED_IMAGES: usize = 24;
+
+pub enum MdImageEntry {
+    Loading,
+    Ready {
+        texture: TextureHandle,
+        size: [usize; 2],
+    },
+    Failed(String),
+}
+
+#[derive(Default)]
+pub struct MdImageCache {
+    pub entries: HashMap<String, MdImageEntry>,
+    order: VecDeque<String>,
+}
+
+impl MdImageCache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    pub fn insert_loading(&mut self, key: String) {
+        self.touch_key(&key);
+        self.entries.insert(key, MdImageEntry::Loading);
+        self.evict_excess();
+    }
+
+    pub fn insert_result(
+        &mut self,
+        ctx: &egui::Context,
+        key: String,
+        res: Result<Vec<u8>, String>,
+    ) {
+        self.touch_key(&key);
+        match res {
+            Ok(bytes) => match decode_image_bytes(&bytes) {
+                Ok((color_img, size)) => {
+                    let texture = ctx.load_texture(
+                        format!("md_img:{key}"),
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.entries
+                        .insert(key, MdImageEntry::Ready { texture, size });
+                }
+                Err(e) => {
+                    self.entries.insert(key, MdImageEntry::Failed(e));
+                }
+            },
+            Err(e) => {
+                self.entries.insert(key, MdImageEntry::Failed(e));
+            }
+        }
+        self.evict_excess();
+    }
+
+    fn touch_key(&mut self, key: &str) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_string());
+    }
+
+    fn evict_excess(&mut self) {
+        while self.order.len() > MAX_CACHED_IMAGES {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+    }
+}
+
+fn decode_image_bytes(bytes: &[u8]) -> Result<(egui::ColorImage, [usize; 2]), String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let dyn_img = reader.decode().map_err(|e| e.to_string())?;
+    let rgba = dyn_img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Ok((color_img, size))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableAlign {
@@ -18,13 +109,17 @@ pub enum TableAlign {
     Right,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum MdBlock {
     Heading {
         level: u8,
         text: String,
     },
     Code(String),
+    Image {
+        alt: String,
+        src: String,
+    },
     Table {
         headers: Vec<String>,
         aligns: Vec<Option<TableAlign>>,
@@ -37,7 +132,7 @@ enum MdBlock {
     Paragraph(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ListItem {
     Plain(String),
     Task { checked: bool, text: String },
@@ -178,6 +273,214 @@ fn is_block_boundary(lines: &[&str], i: usize) -> bool {
         || ordered_item(line).is_some()
         || blockquote_text(line).is_some()
         || is_hr_line(line)
+        || parse_markdown_image_line(line).is_some()
+        || contains_html_block_or_img(line)
+}
+
+#[must_use]
+pub fn is_supported_image_ext(path: &str) -> bool {
+    let clean = path.split(['?', '#']).next().unwrap_or(path).trim();
+    clean.rsplit('.').next().is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif"
+        )
+    })
+}
+
+/// Resolves an image `src` path relative to `base_md_path`, rejecting URL schemes and keeping traversal normalized.
+#[must_use]
+pub fn resolve_local_image_path(base_md_path: &str, img_src: &str) -> Option<String> {
+    let mut clean = img_src
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '<' || c == '>');
+    if let Some((before_frag, _)) = clean.split_once('#') {
+        clean = before_frag;
+    }
+    if let Some((before_q, _)) = clean.split_once('?') {
+        clean = before_q;
+    }
+    clean = clean.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let lc = clean.to_ascii_lowercase();
+    if lc.starts_with("http://")
+        || lc.starts_with("https://")
+        || lc.starts_with("data:")
+        || lc.starts_with("javascript:")
+        || lc.starts_with("vbscript:")
+        || lc.starts_with("file:")
+    {
+        return None;
+    }
+    if !is_supported_image_ext(clean) {
+        return None;
+    }
+
+    let base_norm = base_md_path.replace('\\', "/");
+    let src_norm = clean.replace('\\', "/");
+
+    let combined = if src_norm.starts_with('/')
+        || (src_norm.len() >= 3
+            && src_norm.as_bytes()[0].is_ascii_alphabetic()
+            && src_norm.as_bytes()[1] == b':'
+            && src_norm.as_bytes()[2] == b'/')
+    {
+        src_norm
+    } else if let Some((dir, _)) = base_norm.rsplit_once('/') {
+        if dir.is_empty() {
+            src_norm
+        } else {
+            format!("{dir}/{src_norm}")
+        }
+    } else {
+        src_norm
+    };
+
+    // Normalize `.` and `..` segments cleanly while preserving Windows drive prefix or leading `/`
+    let mut drive_prefix: Option<String> = None;
+    let mut abs_root = false;
+    let mut rest = combined.as_str();
+    if rest.len() >= 2 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.as_bytes()[1] == b':' {
+        drive_prefix = Some(rest[..2].to_string());
+        rest = rest[2..].trim_start_matches('/');
+        abs_root = true;
+    } else if rest.starts_with('/') {
+        abs_root = true;
+        rest = rest.trim_start_matches('/');
+    }
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if !stack.is_empty() && *stack.last().unwrap_or(&"") != ".." {
+                stack.pop();
+            } else if !abs_root {
+                stack.push("..");
+            }
+        } else {
+            stack.push(seg);
+        }
+    }
+
+    if stack.is_empty() {
+        return None;
+    }
+    let joined = stack.join("/");
+    Some(match drive_prefix {
+        Some(drv) => format!("{drv}/{joined}"),
+        None if abs_root => format!("/{joined}"),
+        None => joined,
+    })
+}
+
+fn parse_markdown_image_line(line: &str) -> Option<(String, String)> {
+    let t = line.trim();
+    let rest = t.strip_prefix("![")?;
+    let rb = rest.find("](")?;
+    let alt = rest[..rb].trim().to_string();
+    let after = &rest[rb + 2..];
+    let rp = after.rfind(')')?;
+    if !after[rp + 1..].trim().is_empty() {
+        return None;
+    }
+    let mut url_part = after[..rp].trim();
+    // Handle optional title: `path/to/img.png "title"`
+    if let Some((first, _)) = url_part.split_once(char::is_whitespace)
+        && !url_part.starts_with('<')
+    {
+        url_part = first.trim();
+    }
+    let src = url_part.trim_matches(['<', '>', '"', '\'']).trim();
+    if src.is_empty() {
+        return None;
+    }
+    Some((alt, src.to_string()))
+}
+
+fn extract_html_attr(tag: &str, attr: &str) -> Option<String> {
+    let lc = tag.to_ascii_lowercase();
+    for quote in ['"', '\''] {
+        let needle = format!("{attr}={quote}");
+        if let Some(pos) = lc.find(&needle) {
+            let start = pos + needle.len();
+            if let Some(end_rel) = tag[start..].find(quote) {
+                return Some(tag[start..start + end_rel].trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_html_images(line: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let lc = line.to_ascii_lowercase();
+    let mut idx = 0usize;
+    while let Some(rel) = lc[idx..].find("<img") {
+        let start = idx + rel;
+        let Some(end_rel) = lc[start..].find('>') else {
+            break;
+        };
+        let tag = &line[start..=start + end_rel];
+        if let Some(src) = extract_html_attr(tag, "src")
+            && !src.is_empty()
+        {
+            let alt = extract_html_attr(tag, "alt").unwrap_or_default();
+            out.push((alt, src));
+        }
+        idx = start + end_rel + 1;
+    }
+    out
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .trim()
+        .to_string()
+}
+
+fn contains_html_block_or_img(line: &str) -> bool {
+    let t = line.trim().to_ascii_lowercase();
+    t.contains("<img")
+        || matches!(
+            t.as_str(),
+            "<details>"
+                | "</details>"
+                | "<table>"
+                | "</table>"
+                | "<thead>"
+                | "</thead>"
+                | "<tbody>"
+                | "</tbody>"
+                | "<tr>"
+                | "</tr>"
+                | "<td>"
+                | "</td>"
+                | "</p>"
+                | "</div>"
+        )
+        || t.starts_with("<summary")
+        || t.starts_with("<p ")
+        || t == "<p>"
+        || t.starts_with("<td ")
+        || t.starts_with("<div ")
 }
 
 fn parse_blocks(src: &str) -> Vec<MdBlock> {
@@ -219,6 +522,32 @@ fn parse_blocks(src: &str) -> Vec<MdBlock> {
                 aligns,
                 rows,
             });
+            continue;
+        }
+
+        if let Some((alt, src)) = parse_markdown_image_line(line) {
+            blocks.push(MdBlock::Image { alt, src });
+            i += 1;
+            continue;
+        }
+
+        if contains_html_block_or_img(line) {
+            for (alt, src) in extract_html_images(line) {
+                blocks.push(MdBlock::Image { alt, src });
+            }
+            let lc = line.trim().to_ascii_lowercase();
+            if lc.contains("<summary") {
+                let text = strip_html_tags(line);
+                if !text.is_empty() {
+                    blocks.push(MdBlock::Paragraph(format!("**{text}**")));
+                }
+            } else if !lc.contains("<img") {
+                let text = strip_html_tags(line);
+                if !text.is_empty() {
+                    blocks.push(MdBlock::Paragraph(text));
+                }
+            }
+            i += 1;
             continue;
         }
 
@@ -349,6 +678,95 @@ fn parse_inline(text: &str) -> Vec<InlineSeg> {
             segs.push(InlineSeg::Bold(bold));
             i = rel + 2;
             continue;
+        }
+
+        if chars[i] == '<'
+            && let Some(gt) = chars[i + 1..].iter().position(|&c| c == '>')
+        {
+            let tag_inner: String = chars[i + 1..i + 1 + gt].iter().collect();
+            let tag_lc = tag_inner.trim().to_ascii_lowercase();
+            if tag_lc == "br" || tag_lc == "br/" || tag_lc == "br /" {
+                flush_plain(&mut segs, &mut plain);
+                plain.push(' ');
+                i = i + 2 + gt;
+                continue;
+            }
+            let mut handled_wrapper = false;
+            for (open_t, close_t, is_bold) in [
+                ("strong", "</strong>", true),
+                ("b", "</b>", true),
+                ("code", "</code>", false),
+                ("kbd", "</kbd>", false),
+            ] {
+                if tag_lc == open_t || tag_lc.starts_with(&format!("{open_t} ")) {
+                    let rest_str: String = chars[i + 2 + gt..].iter().collect();
+                    if let Some(end_b) = rest_str.to_ascii_lowercase().find(close_t) {
+                        flush_plain(&mut segs, &mut plain);
+                        let inner = strip_html_tags(&rest_str[..end_b]);
+                        if !inner.is_empty() {
+                            if is_bold {
+                                segs.push(InlineSeg::Bold(inner));
+                            } else {
+                                segs.push(InlineSeg::Code(inner));
+                            }
+                        }
+                        let consumed_chars = rest_str[..end_b].chars().count() + close_t.len();
+                        i = i + 2 + gt + consumed_chars;
+                        handled_wrapper = true;
+                        break;
+                    }
+                }
+            }
+            if handled_wrapper {
+                continue;
+            }
+            if !tag_lc.starts_with("http") {
+                i = i + 2 + gt;
+                continue;
+            }
+        }
+
+        // Linked badge image `[![alt](img)](url)` or inline `![alt](src)`
+        if chars[i] == '[' && chars.get(i + 1) == Some(&'!') && chars.get(i + 2) == Some(&'[') {
+            let rest: String = chars[i + 3..].iter().collect();
+            if let Some(rb1) = rest.find("](")
+                && let Some(rp1) = rest[rb1 + 2..].find(")](")
+                && let Some(rp2) = rest[rb1 + 2 + rp1 + 3..].find(')')
+            {
+                let alt = rest[..rb1].to_string();
+                let url = rest[rb1 + 2 + rp1 + 3..rb1 + 2 + rp1 + 3 + rp2]
+                    .trim()
+                    .to_string();
+                flush_plain(&mut segs, &mut plain);
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    segs.push(InlineSeg::Link {
+                        label: if alt.is_empty() { url.clone() } else { alt },
+                        url,
+                    });
+                } else {
+                    segs.push(InlineSeg::Plain(alt));
+                }
+                i += 3 + rb1 + 2 + rp1 + 3 + rp2 + 1;
+                continue;
+            }
+        }
+
+        if chars[i] == '!'
+            && chars.get(i + 1) == Some(&'[')
+            && let Some(cb) = chars[i + 2..].iter().position(|&c| c == ']')
+        {
+            let close_br = i + 2 + cb;
+            if chars.get(close_br + 1) == Some(&'(')
+                && let Some(cp) = chars[close_br + 2..].iter().position(|&c| c == ')')
+            {
+                let alt: String = chars[i + 2..close_br].iter().collect();
+                flush_plain(&mut segs, &mut plain);
+                if !alt.trim().is_empty() {
+                    segs.push(InlineSeg::Plain(format!("[{}]", alt.trim())));
+                }
+                i = close_br + 3 + cp;
+                continue;
+            }
         }
 
         if chars[i] == '['
@@ -507,8 +925,15 @@ fn render_inline_ui(
     });
 }
 
-/// Renders Markdown cleanly inside the file previewer (`#filebody`) and returns any clicked URL.
-pub fn show_markdown(ui: &mut egui::Ui, md: &str, p: &UiPalette) -> Option<String> {
+/// Renders Markdown with image cache loading inside the file previewer (`#filebody`) and returns any clicked URL.
+pub fn show_markdown_with_images<'a>(
+    ui: &mut egui::Ui,
+    md: &str,
+    p: &UiPalette,
+    base_md_path: &str,
+    mut image_cache: Option<&'a mut MdImageCache>,
+    request_image: &mut dyn FnMut(&mut MdImageCache, &str),
+) -> Option<String> {
     let blocks = parse_blocks(md);
     let mut open_url: Option<String> = None;
 
@@ -517,6 +942,112 @@ pub fn show_markdown(ui: &mut egui::Ui, md: &str, p: &UiPalette) -> Option<Strin
 
         for (idx, block) in blocks.into_iter().enumerate() {
             match block {
+                MdBlock::Image { alt, src } => {
+                    let lower = src.trim().to_ascii_lowercase();
+                    if lower.starts_with("http://") || lower.starts_with("https://") {
+                        let label = if alt.is_empty() {
+                            src.clone()
+                        } else {
+                            format!("[image: {alt}]")
+                        };
+                        if ui
+                            .link(RichText::new(label).size(12.5).color(p.acc2_32()))
+                            .clicked()
+                        {
+                            open_url = Some(src);
+                        }
+                        continue;
+                    }
+                    let Some(resolved) = resolve_local_image_path(base_md_path, &src) else {
+                        ui.label(
+                            RichText::new(format!(
+                                "[image: {}]",
+                                if alt.is_empty() { &src } else { &alt }
+                            ))
+                            .size(12.0)
+                            .color(p.mute32()),
+                        );
+                        continue;
+                    };
+
+                    if let Some(cache) = image_cache.as_deref_mut() {
+                        if !cache.entries.contains_key(&resolved) {
+                            request_image(cache, &resolved);
+                        }
+                        match cache.entries.get(&resolved) {
+                            Some(MdImageEntry::Ready { texture, size }) => {
+                                let max_w = ui.available_width().clamp(140.0, 720.0);
+                                let max_h = 460.0_f32;
+                                let [iw, ih] = *size;
+                                let scale = (max_w / iw.max(1) as f32)
+                                    .min(max_h / ih.max(1) as f32)
+                                    .min(1.0);
+                                let draw_size = Vec2::new(
+                                    (iw as f32 * scale).round().max(1.0),
+                                    (ih as f32 * scale).round().max(1.0),
+                                );
+                                Frame::new()
+                                    .fill(p.bg2_32())
+                                    .stroke(Stroke::new(1.0_f32, p.line32()))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::same(6))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Image::new((texture.id(), draw_size))
+                                                .corner_radius(CornerRadius::same(5)),
+                                        );
+                                        if !alt.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new(&alt).size(11.5).color(p.mute32()),
+                                            );
+                                        }
+                                    });
+                            }
+                            Some(MdImageEntry::Loading) => {
+                                Frame::new()
+                                    .fill(p.bg2_32())
+                                    .stroke(Stroke::new(1.0_f32, p.line32()))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("Loading image ({src})..."))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(p.mute32()),
+                                        );
+                                    });
+                            }
+                            Some(MdImageEntry::Failed(err)) => {
+                                Frame::new()
+                                    .fill(p.bg2_32())
+                                    .stroke(Stroke::new(1.0_f32, p.line32()))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Image unavailable ({src}): {err}"
+                                            ))
+                                            .size(11.5)
+                                            .color(p.mute32()),
+                                        );
+                                    });
+                            }
+                            None => {}
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "[image: {}]",
+                                if alt.is_empty() { &src } else { &alt }
+                            ))
+                            .size(12.0)
+                            .color(p.mute32()),
+                        );
+                    }
+                }
                 MdBlock::Heading { level, text } => {
                     let size = match level {
                         1 => 21.0,
@@ -760,5 +1291,53 @@ mod tests {
             InlineSeg::Link { url, .. } => url.starts_with("javascript:"),
             _ => false,
         }));
+    }
+
+    #[test]
+    fn parses_markdown_and_html_images_and_cleans_wrapper_tags() {
+        let md = "# Title\n\n![Terminal](docs/assets/terminal.png)\n\n<details>\n<summary><strong>Install</strong></summary>\n<table><tr><td><img src=\"docs/assets/mobile.jpg\" alt=\"Mobile\" width=\"200\"></td></tr></table>\n</details>\nPress <kbd>Ctrl+K</kbd>\n";
+        let blocks = parse_blocks(md);
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::Image { alt, src } if alt == "Terminal" && src == "docs/assets/terminal.png"
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::Image { alt, src } if alt == "Mobile" && src == "docs/assets/mobile.jpg"
+        )));
+        assert!(!blocks.iter().any(|b| match b {
+            MdBlock::Paragraph(t) => t.contains("<details>") || t.contains("<table>"),
+            _ => false,
+        }));
+        let segs = parse_inline("Press <kbd>Ctrl+K</kbd>");
+        assert!(
+            segs.iter()
+                .any(|s| matches!(s, InlineSeg::Code(c) if c == "Ctrl+K"))
+        );
+    }
+
+    #[test]
+    fn resolves_relative_image_paths_and_blocks_url_schemes() {
+        assert_eq!(
+            resolve_local_image_path(
+                "C:\\Work\\Projects\\Oxidite\\README.md",
+                "docs/assets/terminal.png"
+            )
+            .as_deref(),
+            Some("C:/Work/Projects/Oxidite/docs/assets/terminal.png")
+        );
+        assert_eq!(
+            resolve_local_image_path("/repo/docs/guide.md", "../assets/pic.jpeg?raw=1#top")
+                .as_deref(),
+            Some("/repo/assets/pic.jpeg")
+        );
+        assert_eq!(
+            resolve_local_image_path("README.md", "https://evil.test/x.png"),
+            None
+        );
+        assert_eq!(
+            resolve_local_image_path("README.md", "javascript:alert(1)"),
+            None
+        );
     }
 }

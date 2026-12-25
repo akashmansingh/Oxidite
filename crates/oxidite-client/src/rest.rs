@@ -668,6 +668,24 @@ impl RestClient {
         self.get_json(&path).await
     }
 
+    pub async fn fs_read_bytes(
+        &self,
+        session_id: &str,
+        file_path: &str,
+    ) -> Result<Vec<u8>, ClientError> {
+        let path = format!(
+            "/api/v1/fs/raw?session={}&path={}",
+            encode_path_seg(session_id),
+            encode_path_seg(file_path),
+        );
+        let (status, body) = self.request_raw("GET", &path, None, true).await?;
+        if (200..300).contains(&status) {
+            Ok(body)
+        } else {
+            Err(parse_api_error(status, &body))
+        }
+    }
+
     pub async fn git_changes(&self, session_id: &str) -> Result<GitChangesResponse, ClientError> {
         let path = format!(
             "/api/v1/git/changes?session={}",

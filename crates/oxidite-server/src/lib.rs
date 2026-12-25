@@ -275,6 +275,7 @@ pub fn create_app(state: AppState) -> Router {
             )
             .route("/fs/list", get(fs_list_handler))
             .route("/fs/read", get(fs_read_handler))
+            .route("/fs/raw", get(fs_raw_handler))
             .route("/project/scan", get(api_project_scan))
             .route("/git/changes", get(git_api::git_changes_handler))
             .route("/git/diff", get(git_api::git_diff_handler))
@@ -1194,14 +1195,13 @@ async fn fs_list_handler(
     }))
 }
 
-async fn fs_read_handler(
-    State(state): State<AppState>,
-    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
-    headers: HeaderMap,
-    axum::extract::Query(q): axum::extract::Query<FsListQuery>,
-) -> Result<Json<FsReadResponse>, StatusCode> {
-    const MAX_PREVIEW_BYTES: usize = 256 * 1024;
-    let user_id = git_api::check_auth(&state, peer.map(|c| c.0), &headers).await?;
+async fn resolve_readable_workspace_file(
+    state: &AppState,
+    peer: Option<std::net::SocketAddr>,
+    headers: &HeaderMap,
+    q: &FsListQuery,
+) -> Result<std::path::PathBuf, StatusCode> {
+    let user_id = git_api::check_auth(state, peer, headers).await?;
     let raw = q
         .path
         .as_deref()
@@ -1211,13 +1211,12 @@ async fn fs_read_handler(
     if security::has_ntfs_ads(raw) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let cwd = git_api::resolve_session_cwd(&state, &user_id, q.session.as_deref())
+    let cwd = git_api::resolve_session_cwd(state, &user_id, q.session.as_deref())
         .await?
         .ok_or(StatusCode::FORBIDDEN)?;
     let raw_owned = raw.to_string();
     let sec = state.security.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<FsReadResponse, StatusCode> {
-        use std::io::Read;
+    tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, StatusCode> {
         let p = std::path::PathBuf::from(raw_owned);
         let candidate = if p.is_absolute() { p } else { cwd.join(p) };
         let canon = security::canonical_clean_path(&candidate).ok_or(StatusCode::NOT_FOUND)?;
@@ -1227,6 +1226,22 @@ async fn fs_read_handler(
         if !canon.is_file() {
             return Err(StatusCode::BAD_REQUEST);
         }
+        Ok(canon)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
+
+async fn fs_read_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<FsListQuery>,
+) -> Result<Json<FsReadResponse>, StatusCode> {
+    const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+    let canon = resolve_readable_workspace_file(&state, peer.map(|c| c.0), &headers, &q).await?;
+    let res = tokio::task::spawn_blocking(move || -> Result<FsReadResponse, StatusCode> {
+        use std::io::Read;
         let file = std::fs::File::open(&canon).map_err(|_| StatusCode::FORBIDDEN)?;
         let mut buf = Vec::new();
         file.take((MAX_PREVIEW_BYTES + 1) as u64)
@@ -1257,6 +1272,57 @@ async fn fs_read_handler(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
 
     Ok(Json(res))
+}
+
+async fn fs_raw_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<FsListQuery>,
+) -> Result<axum::response::Response, StatusCode> {
+    const MAX_RAW_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+    let canon = resolve_readable_workspace_file(&state, peer.map(|c| c.0), &headers, &q).await?;
+    let ext = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let content_type = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+    };
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, StatusCode> {
+        use std::io::Read;
+        let file = std::fs::File::open(&canon).map_err(|_| StatusCode::FORBIDDEN)?;
+        let mut buf = Vec::new();
+        file.take((MAX_RAW_IMAGE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if buf.len() > MAX_RAW_IMAGE_BYTES {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+
+    let mut resp = axum::response::Response::new(axum::body::Body::from(bytes));
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(content_type),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
 }
 
 #[derive(Deserialize)]

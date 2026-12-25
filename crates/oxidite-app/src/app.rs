@@ -2115,12 +2115,24 @@ impl eframe::App for OxiditeApp {
                         Stroke::new(1.0_f32, p.line32()),
                     );
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    let md_ctx =
+                        active_sid
+                            .as_deref()
+                            .zip(self.rest.as_ref())
+                            .map(|(sid, rest)| diff_pane::MdRenderCtx {
+                                session_id: sid,
+                                rt: &self.rt,
+                                rest,
+                                tx: &self.git_tx,
+                                ctx,
+                            });
                     center_action = diff_pane::show_center_pane(
                         ui,
                         p,
                         self.git_dock.selected_diff_path.as_deref(),
                         &self.git_dock.diff_rows,
                         &mut self.git_dock.file_viewer,
+                        md_ctx,
                     );
                 });
             if let Some(act) = center_action {

@@ -30,21 +30,31 @@ fn test_state(manager: SessionManager) -> (AppState, String) {
 }
 
 async fn http_get(addr: std::net::SocketAddr, path: &str, token: &str) -> (u16, String) {
+    let (status, body) = http_get_raw(addr, path, token).await;
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+async fn http_get_raw(addr: std::net::SocketAddr, path: &str, token: &str) -> (u16, Vec<u8>) {
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).await.unwrap();
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).await.unwrap();
-    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
-    let status = head
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let split_pos = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let (head, body) = match split_pos {
+        Some(pos) => (&raw[..pos], raw[pos + 4..].to_vec()),
+        None => (raw.as_slice(), Vec::new()),
+    };
+    let head_str = String::from_utf8_lossy(head);
+    let status = head_str
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(0);
-    (status, body.to_string())
+    (status, body)
 }
 
 async fn http_post(
@@ -582,6 +592,35 @@ async fn test_fs_worktree_list_and_preview_api() {
     )
     .await;
     assert_eq!(st_esc, 403);
+
+    // 4. Raw image endpoint serves allowlisted PNG bytes and rejects non-images / traversal
+    let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    std::fs::create_dir_all(work_dir.join("docs")).unwrap();
+    std::fs::write(work_dir.join("docs/pic.png"), png_bytes).unwrap();
+    let (st_raw, raw_body) = http_get_raw(
+        addr,
+        &format!("/api/v1/fs/raw?session={sid}&path=docs/pic.png"),
+        &token,
+    )
+    .await;
+    assert_eq!(st_raw, 200);
+    assert!(raw_body.windows(png_bytes.len()).any(|w| w == png_bytes));
+
+    let (st_raw_rs, _) = http_get(
+        addr,
+        &format!("/api/v1/fs/raw?session={sid}&path=src/main.rs"),
+        &token,
+    )
+    .await;
+    assert_eq!(st_raw_rs, 415);
+
+    let (st_raw_esc, _) = http_get(
+        addr,
+        &format!("/api/v1/fs/raw?session={sid}&path=../outside/secret.txt"),
+        &token,
+    )
+    .await;
+    assert_eq!(st_raw_esc, 403);
 
     let _ = std::fs::remove_dir_all(&temp_root);
 }

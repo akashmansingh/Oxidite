@@ -86,6 +86,11 @@ pub enum GitDockEvent {
         session_id: String,
         res: Result<FsReadResponse, String>,
     },
+    MdImageLoaded {
+        session_id: String,
+        path: String,
+        res: Result<Vec<u8>, String>,
+    },
     OpFinished {
         session_id: String,
         ok: bool,
@@ -138,6 +143,7 @@ impl GitDockState {
             self.loading_dirs.clear();
             self.selected_file_path = None;
             self.file_viewer.close();
+            self.file_viewer.images.clear();
             self.status_banner = None;
         }
     }
@@ -339,6 +345,19 @@ impl GitDockState {
                     Err(e) => self.file_viewer.error = Some(e),
                 }
             }
+            GitDockEvent::MdImageLoaded {
+                session_id,
+                path,
+                res,
+            } => {
+                if active_sid != Some(session_id.as_str()) {
+                    return None;
+                }
+                if self.file_viewer.image_path.as_deref() == Some(path.as_str()) {
+                    self.file_viewer.loading = false;
+                }
+                self.file_viewer.images.insert_result(ctx, path, res);
+            }
             GitDockEvent::OpFinished {
                 session_id,
                 ok,
@@ -511,23 +530,42 @@ impl GitDockState {
 
         if let Some(file_path) = open_file {
             self.selected_file_path = Some(file_path.clone());
-            self.file_viewer.open_loading();
             out_action = Some(GitDockAction::EnsureDiffVisible);
             let r_c = r.clone();
             let s_c = sid.to_string();
             let tx_c = tx.clone();
             let ctx_c = ctx.clone();
-            rt.spawn(async move {
-                let res = r_c
-                    .fs_read(&s_c, &file_path)
-                    .await
-                    .map_err(|e| e.to_string());
-                let _ = tx_c.send(GitDockEvent::FileReadLoaded {
-                    session_id: s_c,
-                    res,
+            if crate::markdown::is_supported_image_ext(&file_path) {
+                self.file_viewer.open_image_loading(&file_path);
+                if self.file_viewer.loading {
+                    self.file_viewer.images.insert_loading(file_path.clone());
+                    rt.spawn(async move {
+                        let res = r_c
+                            .fs_read_bytes(&s_c, &file_path)
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx_c.send(GitDockEvent::MdImageLoaded {
+                            session_id: s_c,
+                            path: file_path,
+                            res,
+                        });
+                        ctx_c.request_repaint();
+                    });
+                }
+            } else {
+                self.file_viewer.open_loading();
+                rt.spawn(async move {
+                    let res = r_c
+                        .fs_read(&s_c, &file_path)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx_c.send(GitDockEvent::FileReadLoaded {
+                        session_id: s_c,
+                        res,
+                    });
+                    ctx_c.request_repaint();
                 });
-                ctx_c.request_repaint();
-            });
+            }
         }
 
         out_action

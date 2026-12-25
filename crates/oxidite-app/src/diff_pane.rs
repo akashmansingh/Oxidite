@@ -2,13 +2,16 @@
 //! transcoded 1-to-1 from `web/index.html`, `web/src/style.css`, and `web/src/main.ts`.
 
 use crate::icons::{self, IconName};
+use crate::markdown::{MdImageCache, MdImageEntry};
 use crate::web_themes::UiPalette;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, ScrollArea,
     Stroke, Vec2,
     text::{LayoutJob, TextFormat},
 };
-use oxidite_client::FsReadResponse;
+use oxidite_client::{FsReadResponse, RestClient};
+use std::sync::mpsc as std_mpsc;
+use tokio::runtime::Runtime;
 
 const MAX_RENDERED_ROWS: usize = 20_000;
 
@@ -370,20 +373,43 @@ pub struct FileViewerState {
     pub open: bool,
     pub loading: bool,
     pub preview: Option<FsReadResponse>,
+    pub image_path: Option<String>,
+    pub images: MdImageCache,
     pub mode: FileViewMode,
     pub error: Option<String>,
+}
+
+pub struct MdRenderCtx<'a> {
+    pub session_id: &'a str,
+    pub rt: &'a Runtime,
+    pub rest: &'a RestClient,
+    pub tx: &'a std_mpsc::Sender<crate::git_dock::GitDockEvent>,
+    pub ctx: &'a egui::Context,
 }
 
 impl FileViewerState {
     pub fn open_loading(&mut self) {
         self.open = true;
         self.loading = true;
+        self.image_path = None;
+        self.error = None;
+    }
+
+    pub fn open_image_loading(&mut self, path: &str) {
+        self.open = true;
+        self.loading = !matches!(
+            self.images.entries.get(path),
+            Some(MdImageEntry::Ready { .. })
+        );
+        self.preview = None;
+        self.image_path = Some(path.to_string());
         self.error = None;
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.loading = false;
+        self.image_path = None;
         self.error = None;
     }
 }
@@ -395,9 +421,10 @@ pub fn show_center_pane(
     diff_path: Option<&str>,
     diff_rows: &[DiffRow],
     file_state: &mut FileViewerState,
+    md_ctx: Option<MdRenderCtx<'_>>,
 ) -> Option<DiffPaneAction> {
     if file_state.open {
-        return show_file_viewer(ui, palette, file_state);
+        return show_file_viewer(ui, palette, file_state, md_ctx);
     }
     show_diff_viewer(ui, palette, diff_path, diff_rows)
 }
@@ -677,20 +704,35 @@ fn show_file_viewer(
     ui: &mut egui::Ui,
     palette: &UiPalette,
     state: &mut FileViewerState,
+    md_ctx: Option<MdRenderCtx<'_>>,
 ) -> Option<DiffPaneAction> {
     let mut action = None;
-    let title = state
-        .preview
-        .as_ref()
-        .map_or("File preview", |p| p.name.as_str())
-        .to_string();
-    let full_path = state
-        .preview
-        .as_ref()
-        .map_or("", |p| p.path.as_str())
-        .to_string();
-    let is_md = title.to_ascii_lowercase().ends_with(".md")
-        || title.to_ascii_lowercase().ends_with(".markdown");
+    let image_only_path = state.image_path.clone();
+    let title = if let Some(ref img_p) = image_only_path {
+        img_p
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .unwrap_or("Image preview")
+            .to_string()
+    } else {
+        state
+            .preview
+            .as_ref()
+            .map_or("File preview", |p| p.name.as_str())
+            .to_string()
+    };
+    let full_path = if let Some(ref img_p) = image_only_path {
+        img_p.clone()
+    } else {
+        state
+            .preview
+            .as_ref()
+            .map_or("", |p| p.path.as_str())
+            .to_string()
+    };
+    let is_md = image_only_path.is_none()
+        && (title.to_ascii_lowercase().ends_with(".md")
+            || title.to_ascii_lowercase().ends_with(".markdown"));
 
     let header_h = 44.0;
     let (h_rect, _) = ui.allocate_exact_size(
@@ -822,6 +864,51 @@ fn show_file_viewer(
         return action;
     }
 
+    if let Some(ref img_p) = image_only_path {
+        ScrollArea::both()
+            .id_salt(("file_img", img_p))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(20, 16))
+                    .show(ui, |ui| match state.images.entries.get(img_p) {
+                        Some(MdImageEntry::Ready { texture, size }) => {
+                            let max_w = ui.available_width().clamp(160.0, 960.0);
+                            let max_h = 680.0_f32;
+                            let [iw, ih] = *size;
+                            let scale = (max_w / iw.max(1) as f32)
+                                .min(max_h / ih.max(1) as f32)
+                                .min(1.0);
+                            let draw_size = Vec2::new(
+                                (iw as f32 * scale).round().max(1.0),
+                                (ih as f32 * scale).round().max(1.0),
+                            );
+                            ui.add(
+                                egui::Image::new((texture.id(), draw_size))
+                                    .corner_radius(CornerRadius::same(6)),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!("{iw} × {ih} px"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.mute32()),
+                            );
+                        }
+                        Some(MdImageEntry::Loading) | None => {
+                            ui.label(RichText::new("Loading image...").color(palette.mute32()));
+                        }
+                        Some(MdImageEntry::Failed(err)) => {
+                            ui.label(
+                                RichText::new(format!("Could not decode image: {err}"))
+                                    .color(palette.delbar32()),
+                            );
+                        }
+                    });
+            });
+        return action;
+    }
+
     let Some(ref preview) = state.preview else {
         return action;
     };
@@ -834,12 +921,44 @@ fn show_file_viewer(
                 Frame::new()
                     .inner_margin(Margin::symmetric(20, 16))
                     .show(ui, |ui| {
-                        if let Some(url) =
-                            crate::markdown::show_markdown(ui, &preview.content, palette)
-                        {
+                        let base_path = preview.path.clone();
+                        let md_text = preview.content.clone();
+                        let truncated = preview.truncated;
+                        let url_opt = crate::markdown::show_markdown_with_images(
+                            ui,
+                            &md_text,
+                            palette,
+                            &base_path,
+                            Some(&mut state.images),
+                            &mut |cache, resolved| {
+                                cache.insert_loading(resolved.to_string());
+                                if let Some(ref mctx) = md_ctx {
+                                    let r_c = mctx.rest.clone();
+                                    let s_c = mctx.session_id.to_string();
+                                    let p_c = resolved.to_string();
+                                    let tx_c = mctx.tx.clone();
+                                    let ctx_c = mctx.ctx.clone();
+                                    mctx.rt.spawn(async move {
+                                        let res = r_c
+                                            .fs_read_bytes(&s_c, &p_c)
+                                            .await
+                                            .map_err(|e| e.to_string());
+                                        let _ = tx_c.send(
+                                            crate::git_dock::GitDockEvent::MdImageLoaded {
+                                                session_id: s_c,
+                                                path: p_c,
+                                                res,
+                                            },
+                                        );
+                                        ctx_c.request_repaint();
+                                    });
+                                }
+                            },
+                        );
+                        if let Some(url) = url_opt {
                             action = Some(DiffPaneAction::OpenUrl(url));
                         }
-                        if preview.truncated {
+                        if truncated {
                             ui.add_space(6.0);
                             Frame::new()
                                 .fill(palette.bg2_32())
