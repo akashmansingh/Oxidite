@@ -57,6 +57,22 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Cargo Test
         run: cargo test --locked --all-targets
+      - name: Desktop visual snapshot verification (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --locked -p oxidite-app --bin oxidite
+          python scripts/e2e/desktop-visual.py --bin target/debug/oxidite.exe --out e2e-out/desktop-visual
+      - name: Desktop visual snapshot verification (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p oxidite-app --bin oxidite
+          python3 scripts/e2e/desktop-visual.py --bin target/debug/oxidite --out e2e-out/desktop-visual
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-visual-snapshots-${{ matrix.os }}
+          path: e2e-out/desktop-visual/
+          if-no-files-found: ignore
 
   web:
     name: Web Test & Build

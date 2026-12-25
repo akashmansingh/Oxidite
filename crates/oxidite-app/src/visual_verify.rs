@@ -1,0 +1,1345 @@
+//! Pure-Rust headless `egui` tessellation -> RGBA software rasterizer and golden screenshot scenes.
+//!
+//! Used both by `cargo test -p oxidite-app` pixel-invariant assertions and by
+//! `oxidite --dump-visual-snapshots <dir>` across Windows and Linux CI runners without requiring
+//! a GPU, display server, or Xvfb.
+
+use crate::blocks::{BlockMeta, CommandBlockList};
+use crate::composer::{ComposerContext, ComposerEvent, ComposerState};
+use crate::core_state::{ActivityItem, LeftRailTab, ShareModalState};
+use crate::design_system;
+use crate::diff_pane::{self, FileViewMode, FileViewerState};
+use crate::git_dock::{GitDockEvent, GitDockState};
+use crate::icons::IconAtlas;
+use crate::overlays::{self, StatusBarModel};
+use crate::settings_view::SettingsSection;
+use crate::split_tree::{PaneId, SplitAxis, SplitNode};
+use crate::terminal_view::{TerminalCanvas, TerminalRenderOpts};
+use crate::theme_sync;
+use crate::top_ribbon::{self, TabChipModel, TopRibbonModel};
+use crate::web_themes::{self, UiPalette};
+use eframe::egui::{
+    self, Align, Color32, Frame, Layout, Margin, Pos2, Rect, RichText, Sense, TextureHandle, Vec2,
+};
+use image::{ImageBuffer, Rgba, RgbaImage};
+use oxidite_client::{
+    CompletionItem, FsReadResponse, GitBranchesResponse, GitChangesResponse, GitCommitSummary,
+    GitFileChange, LinkState, ProjectReport,
+};
+use std::collections::{HashMap, VecDeque};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc as std_mpsc;
+use tokio::runtime::Runtime;
+
+pub const SNAPSHOT_WIDTH: u32 = 1280;
+pub const SNAPSHOT_HEIGHT: u32 = 800;
+const SNAPSHOT_ZOOM: f32 = 0.70;
+
+pub const SNAPSHOT_FILES: &[&str] = &[
+    "01_empty_stage_onyx.png",
+    "02_workspace_blocks_composer.png",
+    "03_autocomplete_popup_multiline.png",
+    "04_markdown_tables_and_image.png",
+    "05_split_panes.png",
+    "06_light_theme_solarized.png",
+];
+
+#[derive(Clone)]
+struct SoftwareTexture {
+    width: usize,
+    height: usize,
+    /// Premultiplied sRGBA `[r, g, b, a]` texels matching `epaint::Color32`.
+    pixels: Vec<[u8; 4]>,
+}
+
+impl SoftwareTexture {
+    fn sample_bilinear(&self, uv: Pos2) -> [f32; 4] {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+            return [1.0, 1.0, 1.0, 1.0];
+        }
+        let u = uv.x.clamp(0.0, 1.0);
+        let v = uv.y.clamp(0.0, 1.0);
+        let fx = (u * self.width as f32 - 0.5).clamp(0.0, (self.width - 1) as f32);
+        let fy = (v * self.height as f32 - 0.5).clamp(0.0, (self.height - 1) as f32);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+
+        let p00 = self.pixels[y0 * self.width + x0];
+        let p10 = self.pixels[y0 * self.width + x1];
+        let p01 = self.pixels[y1 * self.width + x0];
+        let p11 = self.pixels[y1 * self.width + x1];
+
+        let mut out = [0.0_f32; 4];
+        for c in 0..4 {
+            let a = f32::from(p00[c]) * (1.0 - tx) + f32::from(p10[c]) * tx;
+            let b = f32::from(p01[c]) * (1.0 - tx) + f32::from(p11[c]) * tx;
+            out[c] = (a * (1.0 - ty) + b * ty) / 255.0;
+        }
+        out
+    }
+}
+
+struct SoftwareRenderer {
+    textures: HashMap<egui::TextureId, SoftwareTexture>,
+}
+
+impl SoftwareRenderer {
+    fn new() -> Self {
+        Self {
+            textures: HashMap::new(),
+        }
+    }
+
+    fn apply_textures_delta(&mut self, delta: &egui::TexturesDelta) {
+        for (id, img_delta) in &delta.set {
+            let (w, h, src_pixels) = match &img_delta.image {
+                egui::ImageData::Color(c) => (
+                    c.size[0],
+                    c.size[1],
+                    c.pixels.iter().map(|px| px.to_array()).collect::<Vec<_>>(),
+                ),
+                egui::ImageData::Font(f) => (
+                    f.size[0],
+                    f.size[1],
+                    f.srgba_pixels(None)
+                        .map(|px| px.to_array())
+                        .collect::<Vec<_>>(),
+                ),
+            };
+            if let Some([ox, oy]) = img_delta.pos {
+                if let Some(existing) = self.textures.get_mut(id) {
+                    for row in 0..h {
+                        let dy = oy + row;
+                        if dy >= existing.height {
+                            continue;
+                        }
+                        for col in 0..w {
+                            let dx = ox + col;
+                            if dx < existing.width {
+                                existing.pixels[dy * existing.width + dx] =
+                                    src_pixels[row * w + col];
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.textures.insert(
+                    *id,
+                    SoftwareTexture {
+                        width: w,
+                        height: h,
+                        pixels: src_pixels,
+                    },
+                );
+            }
+        }
+        for id in &delta.free {
+            self.textures.remove(id);
+        }
+    }
+
+    fn rasterize(&self, clipped: &[egui::ClippedPrimitive], ppp: f32, clear: Color32) -> RgbaImage {
+        let width = SNAPSHOT_WIDTH as usize;
+        let height = SNAPSHOT_HEIGHT as usize;
+        let bg = clear.to_array();
+        let mut fb = vec![
+            [
+                f32::from(bg[0]) / 255.0,
+                f32::from(bg[1]) / 255.0,
+                f32::from(bg[2]) / 255.0,
+                1.0_f32,
+            ];
+            width * height
+        ];
+
+        for cp in clipped {
+            let egui::epaint::Primitive::Mesh(mesh) = &cp.primitive else {
+                continue;
+            };
+            let min_x = (cp.clip_rect.left() * ppp).floor().max(0.0) as usize;
+            let min_y = (cp.clip_rect.top() * ppp).floor().max(0.0) as usize;
+            let max_x = (cp.clip_rect.right() * ppp).ceil().min(width as f32) as usize;
+            let max_y = (cp.clip_rect.bottom() * ppp).ceil().min(height as f32) as usize;
+            if min_x >= max_x || min_y >= max_y {
+                continue;
+            }
+            let tex = self.textures.get(&mesh.texture_id);
+
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                let v0 = &mesh.vertices[tri[0] as usize];
+                let mut v1 = &mesh.vertices[tri[1] as usize];
+                let mut v2 = &mesh.vertices[tri[2] as usize];
+                let p0 = Pos2::new(v0.pos.x * ppp, v0.pos.y * ppp);
+                let mut p1 = Pos2::new(v1.pos.x * ppp, v1.pos.y * ppp);
+                let mut p2 = Pos2::new(v2.pos.x * ppp, v2.pos.y * ppp);
+
+                let mut area = edge_fn(p0, p1, p2);
+                if area.abs() < 1e-6 {
+                    continue;
+                }
+                if area < 0.0 {
+                    std::mem::swap(&mut v1, &mut v2);
+                    std::mem::swap(&mut p1, &mut p2);
+                    area = -area;
+                }
+                let inv_area = 1.0 / area;
+
+                let bx0 = (p0.x.min(p1.x).min(p2.x).floor() as isize).max(min_x as isize) as usize;
+                let by0 = (p0.y.min(p1.y).min(p2.y).floor() as isize).max(min_y as isize) as usize;
+                let bx1 = (p0.x.max(p1.x).max(p2.x).ceil() as usize).min(max_x);
+                let by1 = (p0.y.max(p1.y).max(p2.y).ceil() as usize).min(max_y);
+                if bx0 >= bx1 || by0 >= by1 {
+                    continue;
+                }
+
+                let c0 = v0.color.to_array();
+                let c1 = v1.color.to_array();
+                let c2 = v2.color.to_array();
+
+                for py in by0..by1 {
+                    let cy = py as f32 + 0.5;
+                    for px in bx0..bx1 {
+                        let pt = Pos2::new(px as f32 + 0.5, cy);
+                        let e0 = edge_fn(p1, p2, pt);
+                        let e1 = edge_fn(p2, p0, pt);
+                        let e2 = edge_fn(p0, p1, pt);
+                        if !inside_edge(e0, p1, p2)
+                            || !inside_edge(e1, p2, p0)
+                            || !inside_edge(e2, p0, p1)
+                        {
+                            continue;
+                        }
+                        let w0 = e0 * inv_area;
+                        let w1 = e1 * inv_area;
+                        let w2 = (e2 * inv_area).max(0.0);
+
+                        let vr =
+                            (w0 * f32::from(c0[0]) + w1 * f32::from(c1[0]) + w2 * f32::from(c2[0]))
+                                / 255.0;
+                        let vg =
+                            (w0 * f32::from(c0[1]) + w1 * f32::from(c1[1]) + w2 * f32::from(c2[1]))
+                                / 255.0;
+                        let vb =
+                            (w0 * f32::from(c0[2]) + w1 * f32::from(c1[2]) + w2 * f32::from(c2[2]))
+                                / 255.0;
+                        let va =
+                            (w0 * f32::from(c0[3]) + w1 * f32::from(c1[3]) + w2 * f32::from(c2[3]))
+                                / 255.0;
+
+                        let uv = Pos2::new(
+                            w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x,
+                            w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y,
+                        );
+                        let ts = tex.map_or([1.0, 1.0, 1.0, 1.0], |t| t.sample_bilinear(uv));
+
+                        let sr = ts[0] * vr;
+                        let sg = ts[1] * vg;
+                        let sb = ts[2] * vb;
+                        let sa = (ts[3] * va).clamp(0.0, 1.0);
+                        let inv_sa = 1.0 - sa;
+
+                        let dst = &mut fb[py * width + px];
+                        dst[0] = (sr + dst[0] * inv_sa).clamp(0.0, 1.0);
+                        dst[1] = (sg + dst[1] * inv_sa).clamp(0.0, 1.0);
+                        dst[2] = (sb + dst[2] * inv_sa).clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
+
+        let mut img: RgbaImage = ImageBuffer::new(SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT);
+        for (i, px) in img.pixels_mut().enumerate() {
+            let c = fb[i];
+            *px = Rgba([
+                (c[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (c[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (c[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+                255,
+            ]);
+        }
+        img
+    }
+}
+
+#[inline]
+fn edge_fn(a: Pos2, b: Pos2, c: Pos2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+#[inline]
+fn inside_edge(e: f32, a: Pos2, b: Pos2) -> bool {
+    e > 0.0 || (e == 0.0 && ((a.y == b.y && a.x > b.x) || a.y < b.y))
+}
+
+struct Assets {
+    dot_grid_tex: TextureHandle,
+    setting_tex: TextureHandle,
+    icon_atlas: IconAtlas,
+}
+
+impl Assets {
+    fn load(ctx: &egui::Context) -> Self {
+        let setting_rgba = include_bytes!("../icons/setting-32.rgba");
+        let setting_img = egui::ColorImage::from_rgba_unmultiplied([32, 32], setting_rgba);
+        let setting_tex = ctx.load_texture(
+            "oxidite-setting-icon",
+            setting_img,
+            egui::TextureOptions::LINEAR,
+        );
+        Self {
+            dot_grid_tex: design_system::create_dot_grid_texture(ctx),
+            setting_tex,
+            icon_atlas: IconAtlas::load(ctx),
+        }
+    }
+}
+
+fn render_headless_ui(
+    palette: &UiPalette,
+    mut build_ui: impl FnMut(&egui::Context, &Assets),
+) -> RgbaImage {
+    let ctx = egui::Context::default();
+    theme_sync::install_fonts(&ctx);
+    ctx.set_zoom_factor(SNAPSHOT_ZOOM);
+    theme_sync::apply_web_palette_visuals(&ctx, palette);
+    let assets = Assets::load(&ctx);
+    let mut renderer = SoftwareRenderer::new();
+
+    let logical_w = SNAPSHOT_WIDTH as f32 / SNAPSHOT_ZOOM;
+    let logical_h = SNAPSHOT_HEIGHT as f32 / SNAPSHOT_ZOOM;
+    let mut last_clipped = Vec::new();
+    let mut last_ppp = SNAPSHOT_ZOOM;
+
+    for pass in 0..2 {
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(logical_w, logical_h),
+            )),
+            viewports: std::iter::once((
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    native_pixels_per_point: Some(1.0),
+                    focused: Some(true),
+                    ..Default::default()
+                },
+            ))
+            .collect(),
+            time: Some(f64::from(pass) * 0.05),
+            ..Default::default()
+        };
+        let output = ctx.run(raw_input, |ctx| {
+            build_ui(ctx, &assets);
+        });
+        renderer.apply_textures_delta(&output.textures_delta);
+        last_ppp = output.pixels_per_point;
+        last_clipped = ctx.tessellate(output.shapes, output.pixels_per_point);
+    }
+
+    renderer.rasterize(&last_clipped, last_ppp, palette.bg32())
+}
+
+fn sample_project_report() -> ProjectReport {
+    ProjectReport {
+        wordmark: "OXIDITE".to_string(),
+        name: "Oxidite".to_string(),
+        path: "/home/akash/Projects/Oxidite".to_string(),
+        git_branch: Some("feat/native-desktop-app".to_string()),
+        language: Some("Rust".to_string()),
+        languages: vec![
+            "Rust".to_string(),
+            "TypeScript".to_string(),
+            "CSS".to_string(),
+            "Python".to_string(),
+        ],
+        frameworks: vec!["egui".to_string(), "Axum".to_string(), "Tokio".to_string()],
+        databases: vec!["PostgreSQL".to_string(), "SQLite".to_string()],
+        pkg_manager: Some("cargo".to_string()),
+        prod_deps: Some(84),
+        dev_deps: Some(14),
+        files: 342,
+        directories: 66,
+        truncated: false,
+        scan_time_ms: 19,
+    }
+}
+
+fn sample_activity_log() -> VecDeque<ActivityItem> {
+    let mut q = VecDeque::new();
+    q.push_back(ActivityItem {
+        session_id: Some("s1".to_string()),
+        title: "Oxidite".to_string(),
+        detail: "Running · zsh".to_string(),
+        state_kind: "Running".to_string(),
+    });
+    q.push_back(ActivityItem {
+        session_id: Some("s2".to_string()),
+        title: "prod-web-01".to_string(),
+        detail: "Reconnecting (#1)".to_string(),
+        state_kind: "Reconnecting".to_string(),
+    });
+    q
+}
+
+fn populate_sample_git_dock() -> GitDockState {
+    GitDockState {
+        changes: GitChangesResponse {
+            is_repo: true,
+            folder: Some("/home/akash/Projects/Oxidite".to_string()),
+            branch: "feat/native-desktop-app".to_string(),
+            ahead: 2,
+            behind: 0,
+            files: vec![
+                GitFileChange {
+                    path: "crates/oxidite-app/src/design_system.rs".to_string(),
+                    add: 96,
+                    del: 0,
+                    staged: true,
+                },
+                GitFileChange {
+                    path: "crates/oxidite-app/src/visual_verify.rs".to_string(),
+                    add: 410,
+                    del: 0,
+                    staged: false,
+                },
+                GitFileChange {
+                    path: "crates/oxidite-app/src/app.rs".to_string(),
+                    add: 34,
+                    del: 112,
+                    staged: false,
+                },
+            ],
+        },
+        branches: GitBranchesResponse {
+            is_repo: true,
+            current: "feat/native-desktop-app".to_string(),
+            branches: vec!["feat/native-desktop-app".to_string(), "main".to_string()],
+        },
+        history: vec![
+            GitCommitSummary {
+                hash: "43fcc4b".to_string(),
+                subject:
+                    "refactor(core): separate pure WorkspaceCore state and mode policies from UI"
+                        .to_string(),
+            },
+            GitCommitSummary {
+                hash: "b628dae".to_string(),
+                subject:
+                    "refactor(ui): port top_ribbon and overlays into standalone view-model modules"
+                        .to_string(),
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+fn sample_blocks_and_canvas() -> (CommandBlockList, TerminalCanvas) {
+    let mut canvas = TerminalCanvas::new(100, 32);
+    let mut blocks = CommandBlockList::default();
+    let meta = BlockMeta {
+        folder: Some("~/Projects/Oxidite".to_string()),
+        branch: Some("feat/native-desktop-app".to_string()),
+        files: 3,
+        add: 540,
+        del: 112,
+    };
+    blocks.start_command("git status --short".to_string(), meta.clone(), &canvas);
+    canvas.feed_bytes(
+        b"\x1b[32mA \x1b[0m crates/oxidite-app/src/design_system.rs\r\n\x1b[33mM \x1b[0m crates/oxidite-app/src/app.rs\r\n",
+    );
+    blocks.sync_from_terminal(&canvas);
+    blocks.start_command("cargo test -p oxidite-app".to_string(), meta, &canvas);
+    canvas.feed_bytes(b"\x1b[1;32mtest result:\x1b[0m ok. 31 passed; 0 failed; 0 ignored\r\n");
+    blocks.sync_from_terminal(&canvas);
+    (blocks, canvas)
+}
+
+fn draw_sample_left_sidebar(
+    ctx: &egui::Context,
+    p: &UiPalette,
+    activity_log: &VecDeque<ActivityItem>,
+) {
+    egui::SidePanel::left("oxidite-side")
+        .resizable(false)
+        .exact_width(240.0)
+        .frame(design_system::panel_frame(p.bg32()))
+        .show(ctx, |ui| {
+            let sr = ui.max_rect();
+            design_system::hairline_v(ui.painter(), sr.right(), sr.top(), sr.bottom(), p);
+            let avail_h = ui.available_height();
+            let act_reserve = (avail_h * 0.36).clamp(108.0, 175.0);
+            let body_h = (avail_h - act_reserve).max(96.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), body_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let (hr, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+                    design_system::hairline_h(ui.painter(), hr, hr.bottom(), p);
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(hr.shrink2(Vec2::new(12.0, 0.0))),
+                        |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.label(
+                                    RichText::new("Workspaces")
+                                        .font(theme_sync::font_bold(14.0))
+                                        .color(p.fg32()),
+                                );
+                            });
+                        },
+                    );
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Oxidite (local · zsh)")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(p.fg32()),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("~/Projects/Oxidite")
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.mute32()),
+                            );
+                        });
+                },
+            );
+            let _ = overlays::show_activity_sidebar(ui, p, activity_log);
+        });
+}
+
+fn encode_test_png_banner() -> Vec<u8> {
+    let mut img: RgbaImage = ImageBuffer::new(160, 64);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let accent = if (x + y) % 16 < 8 {
+            Rgba([0x28, 0xc8, 0x80, 0xff])
+        } else {
+            Rgba([0x3b, 0x82, 0xf6, 0xff])
+        };
+        *px = accent;
+    }
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Png)
+        .expect("encode test PNG");
+    buf.into_inner()
+}
+
+pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
+    let activity = sample_activity_log();
+    let (_comp_tx, _) = std_mpsc::channel::<ComposerEvent>();
+    let (comp_tx, _comp_rx) = std_mpsc::channel::<ComposerEvent>();
+    let (git_tx, _git_rx) = std_mpsc::channel::<GitDockEvent>();
+
+    match name {
+        "01_empty_stage_onyx.png" => {
+            let p = web_themes::palette_by_id("onyx");
+            Ok(render_headless_ui(p, |ctx, assets| {
+                let mut rib_more = false;
+                let mut model = TopRibbonModel {
+                    show_sidebar: true,
+                    focus_mode: false,
+                    left_rail: LeftRailTab::Workspaces,
+                    side_w_last: 240.0,
+                    settings_open: false,
+                    settings_section: SettingsSection::Appearance,
+                    new_modal_open: false,
+                    always_show_tabs: true,
+                    tabs: &[],
+                    show_git_dock: false,
+                    show_diff_pane: false,
+                    active_tab_is_split: false,
+                    share_open: false,
+                    find_open: false,
+                    composer_visible: true,
+                    help_open: false,
+                    rib_more_open: &mut rib_more,
+                };
+                let _ = top_ribbon::show_top_ribbon(
+                    ctx,
+                    p,
+                    &assets.icon_atlas,
+                    &assets.setting_tex,
+                    &mut model,
+                );
+                let _ = overlays::show_status_bar(
+                    ctx,
+                    p,
+                    &StatusBarModel {
+                        a_state: "ok",
+                        b_state: "down",
+                        target_lbl: "host",
+                        msg_txt: "No session open",
+                        kib: 0,
+                        viewer_mode: false,
+                        viewers_cnt: 0,
+                        can_reclaim: false,
+                        ui_zoom: SNAPSHOT_ZOOM,
+                    },
+                );
+                draw_sample_left_sidebar(ctx, p, &activity);
+                egui::CentralPanel::default()
+                    .frame(design_system::panel_frame(p.bg32()))
+                    .show(ctx, |ui| {
+                        overlays::show_empty_stage(ui, p, &assets.dot_grid_tex);
+                    });
+            }))
+        }
+        "02_workspace_blocks_composer.png" => {
+            let p = web_themes::palette_by_id("onyx");
+            let vt_theme = p.to_oxidite_theme();
+            let report = sample_project_report();
+            let (mut blocks, _canvas) = sample_blocks_and_canvas();
+            let mut dock = populate_sample_git_dock();
+            let mut composer = ComposerState {
+                buffer: "git diff --stat".to_string(),
+                ..Default::default()
+            };
+            let comp_ctx = ComposerContext {
+                folder: Some("~/Projects/Oxidite".to_string()),
+                branch: Some("feat/native-desktop-app".to_string()),
+                files: 3,
+                add: 540,
+                del: 112,
+            };
+            Ok(render_headless_ui(p, |ctx, assets| {
+                let mut rib_more = false;
+                let chips = [
+                    TabChipModel {
+                        title: "Oxidite",
+                        link: LinkState::Connected,
+                        is_active: true,
+                        is_split: false,
+                        active_agent: None,
+                        shell_kind: Some("zsh"),
+                        is_ssh: false,
+                    },
+                    TabChipModel {
+                        title: "prod-web-01",
+                        link: LinkState::Retrying { attempt: 1 },
+                        is_active: false,
+                        is_split: false,
+                        active_agent: Some("claude"),
+                        shell_kind: None,
+                        is_ssh: true,
+                    },
+                ];
+                let mut model = TopRibbonModel {
+                    show_sidebar: true,
+                    focus_mode: false,
+                    left_rail: LeftRailTab::Workspaces,
+                    side_w_last: 240.0,
+                    settings_open: false,
+                    settings_section: SettingsSection::Appearance,
+                    new_modal_open: false,
+                    always_show_tabs: true,
+                    tabs: &chips,
+                    show_git_dock: true,
+                    show_diff_pane: false,
+                    active_tab_is_split: false,
+                    share_open: false,
+                    find_open: false,
+                    composer_visible: true,
+                    help_open: false,
+                    rib_more_open: &mut rib_more,
+                };
+                let _ = top_ribbon::show_top_ribbon(
+                    ctx,
+                    p,
+                    &assets.icon_atlas,
+                    &assets.setting_tex,
+                    &mut model,
+                );
+                let _ = overlays::show_status_bar(
+                    ctx,
+                    p,
+                    &StatusBarModel {
+                        a_state: "ok",
+                        b_state: "ok",
+                        target_lbl: "Oxidite",
+                        msg_txt: "Running",
+                        kib: 14,
+                        viewer_mode: false,
+                        viewers_cnt: 0,
+                        can_reclaim: false,
+                        ui_zoom: SNAPSHOT_ZOOM,
+                    },
+                );
+                draw_sample_left_sidebar(ctx, p, &activity);
+                egui::SidePanel::right("oxidite-chg")
+                    .resizable(false)
+                    .exact_width(275.0)
+                    .frame(design_system::panel_frame(p.bg32()))
+                    .show(ctx, |ui| {
+                        let cr = ui.max_rect();
+                        design_system::hairline_v(
+                            ui.painter(),
+                            cr.left(),
+                            cr.top(),
+                            cr.bottom(),
+                            p,
+                        );
+                        let _ = dock.show(ui, p, Some("s1"), rt, None, &git_tx, ctx);
+                    });
+                egui::CentralPanel::default()
+                    .frame(design_system::panel_frame(p.bg32()))
+                    .show(ctx, |ui| {
+                        let rem_rect = ui.available_rect_before_wrap();
+                        ui.allocate_rect(rem_rect, Sense::hover());
+                        let comp_reserve = composer
+                            .last_height
+                            .clamp(74.0, (rem_rect.height() * 0.42).max(90.0));
+                        let split_y = (rem_rect.bottom() - comp_reserve).max(rem_rect.top() + 90.0);
+                        let stage_rect =
+                            Rect::from_min_max(rem_rect.min, Pos2::new(rem_rect.right(), split_y));
+                        let comp_rect =
+                            Rect::from_min_max(Pos2::new(rem_rect.left(), split_y), rem_rect.max);
+                        let mut stage_ui =
+                            ui.new_child(egui::UiBuilder::new().max_rect(stage_rect));
+                        stage_ui.set_clip_rect(stage_rect);
+                        let _ = blocks.show(
+                            &mut stage_ui,
+                            1,
+                            p,
+                            &vt_theme,
+                            &assets.icon_atlas,
+                            14.0,
+                            Some(&report),
+                            false,
+                            Some("/home/akash/Projects/Oxidite"),
+                            false,
+                            "",
+                            false,
+                        );
+                        let mut comp_ui = ui.new_child(egui::UiBuilder::new().max_rect(comp_rect));
+                        comp_ui.set_clip_rect(comp_rect);
+                        let _ = composer.show(
+                            &mut comp_ui,
+                            1,
+                            p,
+                            &comp_ctx,
+                            Some("s1"),
+                            true,
+                            true,
+                            rt,
+                            None,
+                            &comp_tx,
+                            ctx,
+                        );
+                    });
+            }))
+        }
+        "03_autocomplete_popup_multiline.png" => {
+            let p = web_themes::palette_by_id("onyx");
+            let vt_theme = p.to_oxidite_theme();
+            let report = sample_project_report();
+            let (mut blocks, _canvas) = sample_blocks_and_canvas();
+            let mut composer = ComposerState {
+                buffer: "git add crates/\ncargo ".to_string(),
+                request_focus: true,
+                completions: vec![
+                    CompletionItem {
+                        value: "test".to_string(),
+                        display: "cargo test --locked".to_string(),
+                        kind: "history".to_string(),
+                    },
+                    CompletionItem {
+                        value: "clippy".to_string(),
+                        display: "cargo clippy --all-targets".to_string(),
+                        kind: "git".to_string(),
+                    },
+                    CompletionItem {
+                        value: "fmt".to_string(),
+                        display: "cargo fmt --all -- --check".to_string(),
+                        kind: "file".to_string(),
+                    },
+                    CompletionItem {
+                        value: "build".to_string(),
+                        display: "cargo build --release".to_string(),
+                        kind: "command".to_string(),
+                    },
+                ],
+                ..Default::default()
+            };
+            let comp_ctx = ComposerContext {
+                folder: Some("~/Projects/Oxidite".to_string()),
+                branch: Some("feat/native-desktop-app".to_string()),
+                files: 3,
+                add: 540,
+                del: 112,
+            };
+            Ok(render_headless_ui(p, |ctx, assets| {
+                let mut rib_more = false;
+                let chips = [TabChipModel {
+                    title: "Oxidite",
+                    link: LinkState::Connected,
+                    is_active: true,
+                    is_split: false,
+                    active_agent: None,
+                    shell_kind: Some("bash"),
+                    is_ssh: false,
+                }];
+                let mut model = TopRibbonModel {
+                    show_sidebar: false,
+                    focus_mode: false,
+                    left_rail: LeftRailTab::Workspaces,
+                    side_w_last: 240.0,
+                    settings_open: false,
+                    settings_section: SettingsSection::Appearance,
+                    new_modal_open: false,
+                    always_show_tabs: true,
+                    tabs: &chips,
+                    show_git_dock: false,
+                    show_diff_pane: false,
+                    active_tab_is_split: false,
+                    share_open: false,
+                    find_open: false,
+                    composer_visible: true,
+                    help_open: false,
+                    rib_more_open: &mut rib_more,
+                };
+                let _ = top_ribbon::show_top_ribbon(
+                    ctx,
+                    p,
+                    &assets.icon_atlas,
+                    &assets.setting_tex,
+                    &mut model,
+                );
+                let _ = overlays::show_status_bar(
+                    ctx,
+                    p,
+                    &StatusBarModel {
+                        a_state: "ok",
+                        b_state: "ok",
+                        target_lbl: "Oxidite",
+                        msg_txt: "Running",
+                        kib: 14,
+                        viewer_mode: false,
+                        viewers_cnt: 0,
+                        can_reclaim: false,
+                        ui_zoom: SNAPSHOT_ZOOM,
+                    },
+                );
+                egui::CentralPanel::default()
+                    .frame(design_system::panel_frame(p.bg32()))
+                    .show(ctx, |ui| {
+                        let rem_rect = ui.available_rect_before_wrap();
+                        ui.allocate_rect(rem_rect, Sense::hover());
+                        let comp_reserve = composer
+                            .last_height
+                            .clamp(92.0, (rem_rect.height() * 0.42).max(110.0));
+                        let split_y = (rem_rect.bottom() - comp_reserve).max(rem_rect.top() + 90.0);
+                        let stage_rect =
+                            Rect::from_min_max(rem_rect.min, Pos2::new(rem_rect.right(), split_y));
+                        let comp_rect =
+                            Rect::from_min_max(Pos2::new(rem_rect.left(), split_y), rem_rect.max);
+                        let mut stage_ui =
+                            ui.new_child(egui::UiBuilder::new().max_rect(stage_rect));
+                        stage_ui.set_clip_rect(stage_rect);
+                        let _ = blocks.show(
+                            &mut stage_ui,
+                            2,
+                            p,
+                            &vt_theme,
+                            &assets.icon_atlas,
+                            14.0,
+                            Some(&report),
+                            false,
+                            Some("/home/akash/Projects/Oxidite"),
+                            false,
+                            "",
+                            true,
+                        );
+                        let mut comp_ui = ui.new_child(egui::UiBuilder::new().max_rect(comp_rect));
+                        comp_ui.set_clip_rect(comp_rect);
+                        let _ = composer.show(
+                            &mut comp_ui,
+                            2,
+                            p,
+                            &comp_ctx,
+                            Some("s1"),
+                            true,
+                            true,
+                            rt,
+                            None,
+                            &comp_tx,
+                            ctx,
+                        );
+                    });
+            }))
+        }
+        "04_markdown_tables_and_image.png" => {
+            let p = web_themes::palette_by_id("onyx");
+            let mut dock = populate_sample_git_dock();
+            let png_bytes = encode_test_png_banner();
+            let md_text = "# Oxidite Verification\n\n\
+                ![Preview Banner](docs/banner.png)\n\n\
+                | Layer | Status | Guarantee |\n\
+                |---|---|---|\n\
+                | Protocol | Active | Offset replay |\n\
+                | SSH | Healthy | Keepalive + tmux |\n";
+            let mut viewer = FileViewerState {
+                open: true,
+                loading: false,
+                preview: Some(FsReadResponse {
+                    path: "/workspace/README.md".to_string(),
+                    name: "README.md".to_string(),
+                    content: md_text.to_string(),
+                    truncated: false,
+                }),
+                image_path: None,
+                images: Default::default(),
+                mode: FileViewMode::Rendered,
+                error: None,
+            };
+            let img_key = crate::markdown::resolve_local_image_path(
+                "/workspace/README.md",
+                "docs/banner.png",
+            )
+            .unwrap_or_else(|| "/workspace/docs/banner.png".to_string());
+            let mut seeded_img = false;
+
+            Ok(render_headless_ui(p, |ctx, assets| {
+                if !seeded_img {
+                    viewer
+                        .images
+                        .insert_result(ctx, img_key.clone(), Ok(png_bytes.clone()));
+                    seeded_img = true;
+                }
+                let mut rib_more = false;
+                let chips = [TabChipModel {
+                    title: "Oxidite",
+                    link: LinkState::Connected,
+                    is_active: true,
+                    is_split: false,
+                    active_agent: None,
+                    shell_kind: Some("zsh"),
+                    is_ssh: false,
+                }];
+                let mut model = TopRibbonModel {
+                    show_sidebar: false,
+                    focus_mode: false,
+                    left_rail: LeftRailTab::Workspaces,
+                    side_w_last: 240.0,
+                    settings_open: false,
+                    settings_section: SettingsSection::Appearance,
+                    new_modal_open: false,
+                    always_show_tabs: true,
+                    tabs: &chips,
+                    show_git_dock: true,
+                    show_diff_pane: true,
+                    active_tab_is_split: false,
+                    share_open: false,
+                    find_open: false,
+                    composer_visible: true,
+                    help_open: false,
+                    rib_more_open: &mut rib_more,
+                };
+                let _ = top_ribbon::show_top_ribbon(
+                    ctx,
+                    p,
+                    &assets.icon_atlas,
+                    &assets.setting_tex,
+                    &mut model,
+                );
+                let _ = overlays::show_status_bar(
+                    ctx,
+                    p,
+                    &StatusBarModel {
+                        a_state: "ok",
+                        b_state: "ok",
+                        target_lbl: "Oxidite",
+                        msg_txt: "Running",
+                        kib: 18,
+                        viewer_mode: false,
+                        viewers_cnt: 0,
+                        can_reclaim: false,
+                        ui_zoom: SNAPSHOT_ZOOM,
+                    },
+                );
+                egui::SidePanel::right("oxidite-chg")
+                    .resizable(false)
+                    .exact_width(275.0)
+                    .frame(design_system::panel_frame(p.bg32()))
+                    .show(ctx, |ui| {
+                        let cr = ui.max_rect();
+                        design_system::hairline_v(
+                            ui.painter(),
+                            cr.left(),
+                            cr.top(),
+                            cr.bottom(),
+                            p,
+                        );
+                        let _ = dock.show(ui, p, Some("s1"), rt, None, &git_tx, ctx);
+                    });
+                egui::CentralPanel::default()
+                    .frame(design_system::panel_frame(p.bg32()))
+                    .show(ctx, |ui| {
+                        let _ = diff_pane::show_center_pane(ui, p, None, &[], &mut viewer, None);
+                    });
+            }))
+        }
+        "05_split_panes.png" => {
+            let p = web_themes::palette_by_id("onyx");
+            let vt_theme = p.to_oxidite_theme();
+            let (mut blocks_left, _) = sample_blocks_and_canvas();
+            let mut right_canvas = TerminalCanvas::new(72, 28);
+            right_canvas.feed_bytes(
+                b"\x1b[1;36m[oxidite-server]\x1b[0m listening on 127.0.0.1:7842\r\n\
+                \x1b[32mOK\x1b[0m attached session s1\r\n\
+                \x1b[33mkeepalive:\x1b[0m healthy (rtt 2ms)\r\n\
+                \x1b[34mtmux:\x1b[0m session oxidite-s1 synchronized\r\n\
+                akash@host:~/Projects/Oxidite$ ",
+            );
+            let split = SplitNode::Branch {
+                axis: SplitAxis::Horizontal,
+                ratio: 0.5,
+                first: Box::new(SplitNode::Leaf(1)),
+                second: Box::new(SplitNode::Leaf(2)),
+            };
+            Ok(render_headless_ui(p, |ctx, assets| {
+                let mut rib_more = false;
+                let chips = [TabChipModel {
+                    title: "Oxidite (split)",
+                    link: LinkState::Connected,
+                    is_active: true,
+                    is_split: true,
+                    active_agent: None,
+                    shell_kind: Some("zsh"),
+                    is_ssh: false,
+                }];
+                let mut model = TopRibbonModel {
+                    show_sidebar: false,
+                    focus_mode: false,
+                    left_rail: LeftRailTab::Workspaces,
+                    side_w_last: 240.0,
+                    settings_open: false,
+                    settings_section: SettingsSection::Appearance,
+                    new_modal_open: false,
+                    always_show_tabs: true,
+                    tabs: &chips,
+                    show_git_dock: false,
+                    show_diff_pane: false,
+                    active_tab_is_split: true,
+                    share_open: false,
+                    find_open: false,
+                    composer_visible: true,
+                    help_open: false,
+                    rib_more_open: &mut rib_more,
+                };
+                let _ = top_ribbon::show_top_ribbon(
+                    ctx,
+                    p,
+                    &assets.icon_atlas,
+                    &assets.setting_tex,
+                    &mut model,
+                );
+                let _ = overlays::show_status_bar(
+                    ctx,
+                    p,
+                    &StatusBarModel {
+                        a_state: "ok",
+                        b_state: "ok",
+                        target_lbl: "Oxidite",
+                        msg_txt: "Running",
+                        kib: 22,
+                        viewer_mode: false,
+                        viewers_cnt: 0,
+                        can_reclaim: false,
+                        ui_zoom: SNAPSHOT_ZOOM,
+                    },
+                );
+                egui::CentralPanel::default()
+                    .frame(design_system::panel_frame(p.bg32()))
+                    .show(ctx, |ui| {
+                        let full = ui.available_rect_before_wrap();
+                        let mut pane_rects: Vec<(PaneId, Rect)> = Vec::new();
+                        let mut dividers = Vec::new();
+                        split.layout(full, 1, 2.0, &mut pane_rects, &mut dividers);
+                        for div in dividers {
+                            ui.painter().rect_filled(div.rect, 0, p.line32());
+                        }
+                        for (pid, prect) in pane_rects {
+                            let mut p_ui = ui.new_child(egui::UiBuilder::new().max_rect(prect));
+                            p_ui.set_clip_rect(prect);
+                            if pid == 1 {
+                                let _ = blocks_left.show(
+                                    &mut p_ui,
+                                    1,
+                                    p,
+                                    &vt_theme,
+                                    &assets.icon_atlas,
+                                    14.0,
+                                    None,
+                                    false,
+                                    Some("/home/akash/Projects/Oxidite"),
+                                    false,
+                                    "",
+                                    true,
+                                );
+                            } else {
+                                let _ = right_canvas.show(
+                                    &mut p_ui,
+                                    &vt_theme,
+                                    TerminalRenderOpts {
+                                        pane_id_salt: 2,
+                                        font_size: 14.0,
+                                        line_height: 1.2,
+                                        focused: false,
+                                        is_active_pane: false,
+                                        dim_inactive_panes: false,
+                                        auto_copy_selection: false,
+                                        ctrl_scroll_zoom: true,
+                                        cursor_style: "block",
+                                        cursor_blink: false,
+                                        detect_urls: true,
+                                        search_query: "",
+                                        palette: p,
+                                        atlas: &assets.icon_atlas,
+                                    },
+                                );
+                            }
+                        }
+                    });
+            }))
+        }
+        "06_light_theme_solarized.png" => {
+            let p = web_themes::palette_by_id("solarized-light");
+            let mut share = ShareModalState {
+                open: true,
+                mode: "viewer".to_string(),
+                ttl_secs: 3600,
+                busy: false,
+                error: None,
+                shares: vec![("tok_1".to_string(), "Viewer share link".to_string(), 3600)],
+            };
+            Ok(render_headless_ui(p, |ctx, assets| {
+                let mut rib_more = false;
+                let mut model = TopRibbonModel {
+                    show_sidebar: true,
+                    focus_mode: false,
+                    left_rail: LeftRailTab::Workspaces,
+                    side_w_last: 240.0,
+                    settings_open: false,
+                    settings_section: SettingsSection::Appearance,
+                    new_modal_open: false,
+                    always_show_tabs: true,
+                    tabs: &[],
+                    show_git_dock: false,
+                    show_diff_pane: false,
+                    active_tab_is_split: false,
+                    share_open: share.open,
+                    find_open: false,
+                    composer_visible: true,
+                    help_open: false,
+                    rib_more_open: &mut rib_more,
+                };
+                let _ = top_ribbon::show_top_ribbon(
+                    ctx,
+                    p,
+                    &assets.icon_atlas,
+                    &assets.setting_tex,
+                    &mut model,
+                );
+                let _ = overlays::show_status_bar(
+                    ctx,
+                    p,
+                    &StatusBarModel {
+                        a_state: "ok",
+                        b_state: "down",
+                        target_lbl: "host",
+                        msg_txt: "Solarized Light parity",
+                        kib: 0,
+                        viewer_mode: false,
+                        viewers_cnt: 0,
+                        can_reclaim: false,
+                        ui_zoom: SNAPSHOT_ZOOM,
+                    },
+                );
+                draw_sample_left_sidebar(ctx, p, &activity);
+                egui::CentralPanel::default()
+                    .frame(design_system::panel_frame(p.bg32()))
+                    .show(ctx, |ui| {
+                        overlays::show_empty_stage(ui, p, &assets.dot_grid_tex);
+                    });
+                let _ = overlays::show_share_modal(ctx, p, &mut share, true);
+            }))
+        }
+        other => Err(format!("Unknown visual snapshot scene: {other}")),
+    }
+}
+
+/// Renders all 6 golden desktop screenshots to `out_dir` as `1280x800` RGBA PNGs.
+pub fn generate_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    let rt = Runtime::new().map_err(|e| format!("tokio runtime init failed: {e}"))?;
+    let mut written = Vec::with_capacity(SNAPSHOT_FILES.len());
+    for file_name in SNAPSHOT_FILES {
+        let img = render_scene(file_name, &rt)?;
+        let out_path = out_dir.join(file_name);
+        img.save_with_format(&out_path, image::ImageFormat::Png)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        written.push(out_path);
+    }
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luma(px: &Rgba<u8>) -> u32 {
+        (u32::from(px[0]) * 299 + u32::from(px[1]) * 587 + u32::from(px[2]) * 114) / 1000
+    }
+
+    #[test]
+    fn empty_stage_renders_flush_top_bar_dot_matrix_and_prompt_text() {
+        let rt = Runtime::new().unwrap();
+        let img = render_scene("01_empty_stage_onyx.png", &rt).unwrap();
+        assert_eq!(img.dimensions(), (SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT));
+
+        let p = web_themes::palette_by_id("onyx");
+        // Top ribbon strip sits cleanly at y=10 (no light/grey border)
+        let top_px = img.get_pixel(300, 10);
+        assert_eq!(
+            [top_px[0], top_px[1], top_px[2]],
+            [p.bg2.r, p.bg2.g, p.bg2.b]
+        );
+
+        // Stage region has dark background AND dotted grid pixels AND bright prompt text on the left
+        let mut bg_hits = 0usize;
+        let mut dot_or_text_hits = 0usize;
+        for y in 180..480 {
+            for x in 300..900 {
+                let px = img.get_pixel(x, y);
+                if [px[0], px[1], px[2]] == [p.bg.r, p.bg.g, p.bg.b] {
+                    bg_hits += 1;
+                } else if luma(px) > 15 {
+                    dot_or_text_hits += 1;
+                }
+            }
+        }
+        assert!(bg_hits > 100_000);
+        assert!(dot_or_text_hits > 200);
+    }
+
+    #[test]
+    fn composer_stage_is_pitch_black_without_blue_bar() {
+        let rt = Runtime::new().unwrap();
+        let img = render_scene("02_workspace_blocks_composer.png", &rt).unwrap();
+        // Check composer input prompt strip (below pills, above bottom status bar): never emit a bright blue vertical accent line
+        for y in 728..770 {
+            for x in 170..192 {
+                let px = img.get_pixel(x, y);
+                assert!(
+                    !(px[2] > 180 && px[0] < 90),
+                    "unexpected blue bar pixel at ({x},{y}): {px:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn autocomplete_popup_renders_above_composer() {
+        let rt = Runtime::new().unwrap();
+        let img = render_scene("03_autocomplete_popup_multiline.png", &rt).unwrap();
+        let mut popup_pixels = 0usize;
+        for y in 580..715 {
+            for x in 8..340 {
+                let px = img.get_pixel(x, y);
+                // Elevated popup surface (#141821-family slate, blended against pitch black stage)
+                if px[2] > px[0] + 4 && luma(px) >= 16 {
+                    popup_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            popup_pixels > 4_000,
+            "expected popup surface above composer, got {popup_pixels}"
+        );
+    }
+
+    #[test]
+    fn markdown_preview_renders_table_and_decoded_banner_image() {
+        let rt = Runtime::new().unwrap();
+        let img = render_scene("04_markdown_tables_and_image.png", &rt).unwrap();
+        let mut colored_banner_pixels = 0usize;
+        for y in 80..220 {
+            for x in 10..260 {
+                let px = img.get_pixel(x, y);
+                if (px[1] > 150 && px[0] < 90) || (px[2] > 200 && px[0] < 90) {
+                    colored_banner_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            colored_banner_pixels > 1_500,
+            "expected decoded PNG banner image pixels inside markdown view"
+        );
+        // Verify all 3 columns of the Markdown table render text across left, middle, and right regions
+        let mut col1_text = 0usize;
+        let mut col2_text = 0usize;
+        let mut col3_text = 0usize;
+        for y in 160..320 {
+            for x in 12..340 {
+                if luma(img.get_pixel(x, y)) > 140 {
+                    col1_text += 1;
+                }
+            }
+            for x in 360..700 {
+                if luma(img.get_pixel(x, y)) > 140 {
+                    col2_text += 1;
+                }
+            }
+            for x in 715..1060 {
+                if luma(img.get_pixel(x, y)) > 140 {
+                    col3_text += 1;
+                }
+            }
+        }
+        assert!(
+            col1_text > 30 && col2_text > 30 && col3_text > 30,
+            "expected all 3 markdown table columns visible: ({col1_text}, {col2_text}, {col3_text})"
+        );
+    }
+
+    #[test]
+    fn split_panes_render_both_halves_and_light_theme_has_high_luminance() {
+        let rt = Runtime::new().unwrap();
+        let split_img = render_scene("05_split_panes.png", &rt).unwrap();
+        let mut left_text = 0usize;
+        let mut right_text = 0usize;
+        for y in 60..760 {
+            for x in 20..620 {
+                if luma(split_img.get_pixel(x, y)) > 70 {
+                    left_text += 1;
+                }
+            }
+            for x in 660..1240 {
+                if luma(split_img.get_pixel(x, y)) > 70 {
+                    right_text += 1;
+                }
+            }
+        }
+        assert!(left_text > 300 && right_text > 200);
+
+        let light_img = render_scene("06_light_theme_solarized.png", &rt).unwrap();
+        let p = web_themes::palette_by_id("solarized-light");
+        let top_luma = luma(&Rgba([p.bg2.r, p.bg2.g, p.bg2.b, 255]));
+        assert!(top_luma > 200);
+        // Centered modal surface sits over dark scrim and renders in bright Solarized Light cream
+        let modal_bg_px = light_img.get_pixel(640, 420);
+        assert!(
+            luma(modal_bg_px) > 220,
+            "expected bright light-mode modal surface, got {modal_bg_px:?}"
+        );
+    }
+}

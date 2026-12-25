@@ -221,8 +221,8 @@ pub fn render_wordmark_fitted(raw_name: &str, container_width_px: f32) -> Fitted
         .bytes()
         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'));
     let avail_px = container_width_px.max(140.0);
-    // Monospace character advance ratio (~0.62em including safety margin for subpixel rounding)
-    const CHAR_RATIO: f32 = 0.62;
+    // Monospace character advance ratio (~0.70em including block glyph advance margin)
+    const CHAR_RATIO: f32 = 0.70;
     const MAX_FONT: f32 = 12.5;
     const MIN_ART_FONT: f32 = 5.5;
 
@@ -388,7 +388,7 @@ pub fn show_project_banner(
     let wm_col_w = if stacked {
         full_w - 32.0
     } else {
-        full_w * 0.54 - 38.0
+        full_w * 0.50 - 38.0
     };
     let wm = render_wordmark_fitted(raw_name, wm_col_w.max(150.0));
 
@@ -439,6 +439,7 @@ pub fn show_project_banner(
                 .show(ui, |ui| {
                     ui.set_width((full_w - 32.0).max(200.0));
                     let render_left = |ui: &mut egui::Ui| {
+                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 14.0;
                             let font = if wm.is_art {

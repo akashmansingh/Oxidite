@@ -24,6 +24,7 @@ mod tailscale_install;
 mod terminal_view;
 mod theme_sync;
 mod top_ribbon;
+mod visual_verify;
 mod web_themes;
 
 use eframe::egui;
@@ -40,6 +41,27 @@ fn load_app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--dump-visual-snapshots" {
+            let dir = args
+                .next()
+                .unwrap_or_else(|| "e2e-out/desktop-visual".into());
+            match visual_verify::generate_all_snapshots(std::path::Path::new(&dir)) {
+                Ok(files) => {
+                    for path in files {
+                        println!("{}", path.display());
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    eprintln!("visual snapshot generation failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     linux_desktop::ensure_desktop_entry();
 

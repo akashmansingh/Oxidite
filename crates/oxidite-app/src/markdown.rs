@@ -1282,7 +1282,8 @@ pub fn show_markdown_with_images<'a>(
                         }
                     }
                     let spacing_x = 12.0_f32;
-                    let avail_w = (ui.available_width() - 16.0).max(200.0);
+                    let inner_pad_x = 10.0_f32;
+                    let avail_w = (ui.available_width() - inner_pad_x * 2.0 - 4.0).max(200.0);
                     let total_w: f32 =
                         col_widths.iter().sum::<f32>() + spacing_x * ncols.saturating_sub(1) as f32;
                     if total_w < avail_w && ncols > 0 {
@@ -1292,20 +1293,69 @@ pub fn show_markdown_with_images<'a>(
                         }
                     }
 
-                    Frame::new()
-                        .stroke(Stroke::new(1.0_f32, p.line32()))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            egui::ScrollArea::horizontal()
-                                .id_salt(("md_tbl", idx))
+                    let mut render_table_rows = |ui: &mut egui::Ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            // Header row
+                            let hdr_resp = Frame::new()
+                                .fill(p.bg2_32())
+                                .inner_margin(Margin::symmetric(10, 7))
                                 .show(ui, |ui| {
-                                    egui::Grid::new(("md_grid", idx))
-                                        .striped(true)
-                                        .spacing([spacing_x, 7.0])
-                                        .show(ui, |ui| {
-                                            for (c, h) in headers.iter().enumerate() {
-                                                let col_w = col_widths[c];
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = spacing_x;
+                                        for (c, h) in headers.iter().enumerate() {
+                                            let col_w = col_widths[c];
+                                            let cell_align = match aligns.get(c).copied().flatten()
+                                            {
+                                                Some(TableAlign::Center) => Align::Center,
+                                                Some(TableAlign::Right) => Align::Max,
+                                                _ => Align::LEFT,
+                                            };
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(col_w, 18.0),
+                                                Layout::top_down(cell_align),
+                                                |ui| {
+                                                    ui.set_min_width(col_w);
+                                                    ui.set_max_width(col_w);
+                                                    render_inline_ui(
+                                                        ui,
+                                                        h,
+                                                        13.0,
+                                                        true,
+                                                        p.fg32(),
+                                                        p,
+                                                        &mut open_url,
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                                });
+                            let hr = hdr_resp.response.rect;
+                            ui.painter().line_segment(
+                                [
+                                    egui::Pos2::new(hr.left(), hr.bottom()),
+                                    egui::Pos2::new(hr.right(), hr.bottom()),
+                                ],
+                                Stroke::new(1.0_f32, p.line32()),
+                            );
+
+                            // Body rows
+                            for (r_idx, row) in rows.iter().enumerate() {
+                                let row_fill = if r_idx % 2 == 1 {
+                                    p.bg2_32()
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let row_resp = Frame::new()
+                                    .fill(row_fill)
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = spacing_x;
+                                            for (c, cell) in row.iter().enumerate() {
+                                                let col_w =
+                                                    col_widths.get(c).copied().unwrap_or(140.0);
                                                 let cell_align =
                                                     match aligns.get(c).copied().flatten() {
                                                         Some(TableAlign::Center) => Align::Center,
@@ -1313,15 +1363,16 @@ pub fn show_markdown_with_images<'a>(
                                                         _ => Align::LEFT,
                                                     };
                                                 ui.allocate_ui_with_layout(
-                                                    Vec2::new(col_w, 0.0),
+                                                    Vec2::new(col_w, 18.0),
                                                     Layout::top_down(cell_align),
                                                     |ui| {
                                                         ui.set_min_width(col_w);
+                                                        ui.set_max_width(col_w);
                                                         render_inline_ui(
                                                             ui,
-                                                            h,
+                                                            cell,
                                                             13.0,
-                                                            true,
+                                                            false,
                                                             p.fg32(),
                                                             p,
                                                             &mut open_url,
@@ -1329,40 +1380,39 @@ pub fn show_markdown_with_images<'a>(
                                                     },
                                                 );
                                             }
-                                            ui.end_row();
-                                            for row in rows {
-                                                for (c, cell) in row.iter().enumerate() {
-                                                    let col_w =
-                                                        col_widths.get(c).copied().unwrap_or(140.0);
-                                                    let cell_align =
-                                                        match aligns.get(c).copied().flatten() {
-                                                            Some(TableAlign::Center) => {
-                                                                Align::Center
-                                                            }
-                                                            Some(TableAlign::Right) => Align::Max,
-                                                            _ => Align::LEFT,
-                                                        };
-                                                    ui.allocate_ui_with_layout(
-                                                        Vec2::new(col_w, 0.0),
-                                                        Layout::top_down(cell_align),
-                                                        |ui| {
-                                                            ui.set_min_width(col_w);
-                                                            render_inline_ui(
-                                                                ui,
-                                                                cell,
-                                                                13.0,
-                                                                false,
-                                                                p.fg32(),
-                                                                p,
-                                                                &mut open_url,
-                                                            );
-                                                        },
-                                                    );
-                                                }
-                                                ui.end_row();
-                                            }
                                         });
-                                });
+                                    });
+                                if r_idx + 1 < rows.len() {
+                                    let rr = row_resp.response.rect;
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::Pos2::new(rr.left(), rr.bottom()),
+                                            egui::Pos2::new(rr.right(), rr.bottom()),
+                                        ],
+                                        Stroke::new(
+                                            1.0_f32,
+                                            Color32::from_rgba_unmultiplied(
+                                                p.line.r, p.line.g, p.line.b, 95,
+                                            ),
+                                        ),
+                                    );
+                                }
+                            }
+                        });
+                    };
+
+                    Frame::new()
+                        .stroke(Stroke::new(1.0_f32, p.line32()))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::ZERO)
+                        .show(ui, |ui| {
+                            if total_w > avail_w {
+                                egui::ScrollArea::horizontal()
+                                    .id_salt(("md_tbl", idx))
+                                    .show(ui, |ui| render_table_rows(ui));
+                            } else {
+                                render_table_rows(ui);
+                            }
                         });
                 }
                 MdBlock::Paragraph(text) => {
