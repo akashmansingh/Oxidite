@@ -1063,13 +1063,33 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         let full = ui.available_rect_before_wrap();
                         let mut pane_rects: Vec<(PaneId, Rect)> = Vec::new();
                         let mut dividers = Vec::new();
-                        split.layout(full, 1, 2.0, &mut pane_rects, &mut dividers);
+                        split.layout(full, 1, 4.0, &mut pane_rects, &mut dividers);
                         for div in dividers {
                             ui.painter().rect_filled(div.rect, 0, p.line32());
                         }
                         for (pid, prect) in pane_rects {
-                            let mut p_ui = ui.new_child(egui::UiBuilder::new().max_rect(prect));
-                            p_ui.set_clip_rect(prect);
+                            let chrome = overlays::show_split_pane_chrome(
+                                ui,
+                                p,
+                                &assets.icon_atlas,
+                                overlays::SplitPaneChromeSpec {
+                                    pane_id: pid,
+                                    rect: prect,
+                                    title: if pid == 1 {
+                                        "~/Projects/Oxidite"
+                                    } else {
+                                        "gateway-server"
+                                    },
+                                    is_active: pid == 1,
+                                    is_zoomed: false,
+                                    active_agent: if pid == 1 { Some("claude") } else { None },
+                                    shell_kind: Some("zsh"),
+                                    is_ssh: pid == 2,
+                                },
+                            );
+                            let mut p_ui =
+                                ui.new_child(egui::UiBuilder::new().max_rect(chrome.inner_rect));
+                            p_ui.set_clip_rect(chrome.inner_rect);
                             if pid == 1 {
                                 let _ = blocks_left.show(
                                     &mut p_ui,
@@ -1256,7 +1276,7 @@ mod tests {
             for x in 8..340 {
                 let px = img.get_pixel(x, y);
                 // Elevated popup surface (#141821-family slate, blended against pitch black stage)
-                if px[2] > px[0] + 4 && luma(px) >= 16 {
+                if u16::from(px[2]) > u16::from(px[0]) + 4 && luma(px) >= 16 {
                     popup_pixels += 1;
                 }
             }
@@ -1330,6 +1350,23 @@ mod tests {
             }
         }
         assert!(left_text > 300 && right_text > 200);
+        // Active split pane top border draws accent stroke cleanly below the top ribbon
+        let p_onyx = web_themes::palette_by_id("onyx");
+        let mut active_border_px = 0usize;
+        for x in 10..620 {
+            for y in 28..38 {
+                let px = split_img.get_pixel(x, y);
+                if u16::from(px[2]) > u16::from(px[0]) + 40
+                    && [px[0], px[1], px[2]] != [p_onyx.bg2.r, p_onyx.bg2.g, p_onyx.bg2.b]
+                {
+                    active_border_px += 1;
+                }
+            }
+        }
+        assert!(
+            active_border_px > 200,
+            "expected rounded accent border on active split pane, got {active_border_px}"
+        );
 
         let light_img = render_scene("06_light_theme_solarized.png", &rt).unwrap();
         let p = web_themes::palette_by_id("solarized-light");
