@@ -539,11 +539,16 @@ impl GitDockState {
                 self.file_viewer.open_image_loading(&file_path);
                 if self.file_viewer.loading {
                     self.file_viewer.images.insert_loading(file_path.clone());
+                    let roots = if !self.fs_root.trim().is_empty() {
+                        vec![self.fs_root.clone()]
+                    } else {
+                        Vec::new()
+                    };
                     rt.spawn(async move {
-                        let res = r_c
-                            .fs_read_bytes(&s_c, &file_path)
-                            .await
-                            .map_err(|e| e.to_string());
+                        let res = crate::diff_pane::fetch_image_with_loopback_fallback(
+                            &r_c, &s_c, &file_path, roots,
+                        )
+                        .await;
                         let _ = tx_c.send(GitDockEvent::MdImageLoaded {
                             session_id: s_c,
                             path: file_path,

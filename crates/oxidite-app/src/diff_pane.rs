@@ -9,7 +9,7 @@ use eframe::egui::{
     Stroke, Vec2,
     text::{LayoutJob, TextFormat},
 };
-use oxidite_client::{FsReadResponse, RestClient};
+use oxidite_client::{ClientError, FsReadResponse, RestClient};
 use std::sync::mpsc as std_mpsc;
 use tokio::runtime::Runtime;
 
@@ -381,10 +381,36 @@ pub struct FileViewerState {
 
 pub struct MdRenderCtx<'a> {
     pub session_id: &'a str,
+    pub session_cwd: Option<&'a str>,
     pub rt: &'a Runtime,
     pub rest: &'a RestClient,
     pub tx: &'a std_mpsc::Sender<crate::git_dock::GitDockEvent>,
     pub ctx: &'a egui::Context,
+}
+
+/// Fetches image bytes from `/api/v1/fs/raw`, falling back to bounded local workspace reads on
+/// HTTP 404 from loopback gateways (for instance, when an older `oxidited` daemon is running).
+pub async fn fetch_image_with_loopback_fallback(
+    rest: &RestClient,
+    session_id: &str,
+    path: &str,
+    allowed_roots: Vec<String>,
+) -> Result<Vec<u8>, String> {
+    match rest.fs_read_bytes(session_id, path).await {
+        Ok(bytes) => Ok(bytes),
+        Err(ClientError::Api { status: 404, .. }) if rest.is_loopback() => {
+            let p_owned = path.to_string();
+            let fallback = tokio::task::spawn_blocking(move || {
+                let root_refs: Vec<&str> = allowed_roots.iter().map(String::as_str).collect();
+                crate::markdown::read_local_image_fallback(&p_owned, &root_refs)
+            })
+            .await
+            .ok()
+            .flatten();
+            fallback.ok_or_else(|| "API error (404 HTTP_404): HTTP 404".to_string())
+        }
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 impl FileViewerState {
@@ -938,11 +964,24 @@ fn show_file_viewer(
                                     let p_c = resolved.to_string();
                                     let tx_c = mctx.tx.clone();
                                     let ctx_c = mctx.ctx.clone();
+                                    let mut roots = Vec::new();
+                                    if let Some(parent) = std::path::Path::new(&base_path)
+                                        .parent()
+                                        .and_then(|d| d.to_str())
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        roots.push(parent.to_string());
+                                    }
+                                    if let Some(cwd) = mctx.session_cwd
+                                        && !cwd.trim().is_empty()
+                                    {
+                                        roots.push(cwd.to_string());
+                                    }
                                     mctx.rt.spawn(async move {
-                                        let res = r_c
-                                            .fs_read_bytes(&s_c, &p_c)
-                                            .await
-                                            .map_err(|e| e.to_string());
+                                        let res = fetch_image_with_loopback_fallback(
+                                            &r_c, &s_c, &p_c, roots,
+                                        )
+                                        .await;
                                         let _ = tx_c.send(
                                             crate::git_dock::GitDockEvent::MdImageLoaded {
                                                 session_id: s_c,

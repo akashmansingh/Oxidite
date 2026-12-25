@@ -102,6 +102,43 @@ fn decode_image_bytes(bytes: &[u8]) -> Result<(egui::ColorImage, [usize; 2]), St
     Ok((color_img, size))
 }
 
+/// Safely reads an allowlisted local image file as a loopback fallback (max 10 MiB, strictly
+/// confined within one of `allowed_roots` after canonicalization).
+#[must_use]
+pub fn read_local_image_fallback(path: &str, allowed_roots: &[&str]) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    const MAX_LOCAL_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+    if !is_supported_image_ext(path) {
+        return None;
+    }
+    let canon_target = std::fs::canonicalize(path).ok()?;
+    if !canon_target.is_file() {
+        return None;
+    }
+    let within_root = allowed_roots.iter().any(|root| {
+        let trimmed = root.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Ok(canon_root) = std::fs::canonicalize(trimmed) else {
+            return false;
+        };
+        canon_root.parent().is_some() && canon_target.starts_with(&canon_root)
+    });
+    if !within_root {
+        return None;
+    }
+    let file = std::fs::File::open(&canon_target).ok()?;
+    let mut buf = Vec::new();
+    file.take((MAX_LOCAL_IMAGE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_LOCAL_IMAGE_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableAlign {
     Left,
@@ -842,15 +879,25 @@ fn build_inline_job(
 
     for seg in parse_inline(text) {
         match seg {
-            InlineSeg::Plain(t) => job.append(&t, 0.0, base_fmt.clone()),
-            InlineSeg::Bold(t) => job.append(&t, 0.0, bold_fmt.clone()),
+            InlineSeg::Plain(t) => job.append(&strip_vs16(&t), 0.0, base_fmt.clone()),
+            InlineSeg::Bold(t) => job.append(&strip_vs16(&t), 0.0, bold_fmt.clone()),
             InlineSeg::Code(t) => {
-                job.append(&format!(" {t} "), 0.0, code_fmt.clone());
+                job.append(&format!(" {} ", strip_vs16(&t)), 0.0, code_fmt.clone());
             }
-            InlineSeg::Link { label, .. } => job.append(&label, 0.0, link_fmt.clone()),
+            InlineSeg::Link { label, .. } => {
+                job.append(&strip_vs16(&label), 0.0, link_fmt.clone());
+            }
         }
     }
     job
+}
+
+fn strip_vs16(s: &str) -> String {
+    if s.contains('\u{FE0F}') {
+        s.replace('\u{FE0F}', "")
+    } else {
+        s.to_string()
+    }
 }
 
 fn render_inline_ui(
@@ -1219,42 +1266,97 @@ pub fn show_markdown_with_images<'a>(
                     aligns,
                     rows,
                 } => {
+                    let ncols = headers.len().max(1);
+                    let mut col_widths = vec![88.0_f32; ncols];
+                    for (c, h) in headers.iter().enumerate() {
+                        let job = build_inline_job(h, 13.0, true, p.fg32(), p);
+                        let g = ui.painter().layout_job(job);
+                        col_widths[c] = col_widths[c].max((g.size().x + 22.0).clamp(88.0, 320.0));
+                    }
+                    for row in &rows {
+                        for (c, cell) in row.iter().enumerate().take(ncols) {
+                            let job = build_inline_job(cell, 13.0, false, p.fg32(), p);
+                            let g = ui.painter().layout_job(job);
+                            col_widths[c] =
+                                col_widths[c].max((g.size().x + 22.0).clamp(88.0, 340.0));
+                        }
+                    }
+                    let spacing_x = 12.0_f32;
+                    let avail_w = (ui.available_width() - 16.0).max(200.0);
+                    let total_w: f32 =
+                        col_widths.iter().sum::<f32>() + spacing_x * ncols.saturating_sub(1) as f32;
+                    if total_w < avail_w && ncols > 0 {
+                        let extra = (avail_w - total_w) / ncols as f32;
+                        for w in &mut col_widths {
+                            *w += extra;
+                        }
+                    }
+
                     Frame::new()
                         .stroke(Stroke::new(1.0_f32, p.line32()))
                         .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(8, 6))
                         .show(ui, |ui| {
                             egui::ScrollArea::horizontal()
                                 .id_salt(("md_tbl", idx))
                                 .show(ui, |ui| {
                                     egui::Grid::new(("md_grid", idx))
                                         .striped(true)
-                                        .spacing([14.0, 6.0])
+                                        .spacing([spacing_x, 7.0])
                                         .show(ui, |ui| {
                                             for (c, h) in headers.iter().enumerate() {
-                                                let align = aligns.get(c).copied().flatten();
-                                                let _ = align;
-                                                render_inline_ui(
-                                                    ui,
-                                                    h,
-                                                    13.0,
-                                                    true,
-                                                    p.fg32(),
-                                                    p,
-                                                    &mut open_url,
+                                                let col_w = col_widths[c];
+                                                let cell_align =
+                                                    match aligns.get(c).copied().flatten() {
+                                                        Some(TableAlign::Center) => Align::Center,
+                                                        Some(TableAlign::Right) => Align::Max,
+                                                        _ => Align::LEFT,
+                                                    };
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(col_w, 0.0),
+                                                    Layout::top_down(cell_align),
+                                                    |ui| {
+                                                        ui.set_min_width(col_w);
+                                                        render_inline_ui(
+                                                            ui,
+                                                            h,
+                                                            13.0,
+                                                            true,
+                                                            p.fg32(),
+                                                            p,
+                                                            &mut open_url,
+                                                        );
+                                                    },
                                                 );
                                             }
                                             ui.end_row();
                                             for row in rows {
                                                 for (c, cell) in row.iter().enumerate() {
-                                                    let _ = aligns.get(c);
-                                                    render_inline_ui(
-                                                        ui,
-                                                        cell,
-                                                        13.0,
-                                                        false,
-                                                        p.fg32(),
-                                                        p,
-                                                        &mut open_url,
+                                                    let col_w =
+                                                        col_widths.get(c).copied().unwrap_or(140.0);
+                                                    let cell_align =
+                                                        match aligns.get(c).copied().flatten() {
+                                                            Some(TableAlign::Center) => {
+                                                                Align::Center
+                                                            }
+                                                            Some(TableAlign::Right) => Align::Max,
+                                                            _ => Align::LEFT,
+                                                        };
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(col_w, 0.0),
+                                                        Layout::top_down(cell_align),
+                                                        |ui| {
+                                                            ui.set_min_width(col_w);
+                                                            render_inline_ui(
+                                                                ui,
+                                                                cell,
+                                                                13.0,
+                                                                false,
+                                                                p.fg32(),
+                                                                p,
+                                                                &mut open_url,
+                                                            );
+                                                        },
                                                     );
                                                 }
                                                 ui.end_row();
@@ -1339,5 +1441,26 @@ mod tests {
             resolve_local_image_path("README.md", "javascript:alert(1)"),
             None
         );
+    }
+
+    #[test]
+    fn strip_vs16_and_local_fallback_respect_roots() {
+        assert_eq!(strip_vs16("⚠️"), "⚠");
+        let base = std::env::temp_dir().join(format!("oxidite-md-fb-{}", std::process::id()));
+        let inside = base.join("ws");
+        let outside = base.join("other");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let ok_img = inside.join("shot.png");
+        let bad_img = outside.join("secret.png");
+        std::fs::write(&ok_img, [0x89, b'P', b'N', b'G']).unwrap();
+        std::fs::write(&bad_img, [0x89, b'P', b'N', b'G']).unwrap();
+
+        let root_str = inside.to_string_lossy().into_owned();
+        assert!(read_local_image_fallback(&ok_img.to_string_lossy(), &[&root_str]).is_some());
+        assert!(read_local_image_fallback(&bad_img.to_string_lossy(), &[&root_str]).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -265,13 +265,53 @@ fn linux_fallback_bold() -> Option<Vec<u8>> {
 
 #[cfg(target_os = "linux")]
 fn linux_fallback_mono() -> Option<Vec<u8>> {
-    fc_match_font("Sometype Mono")
-        .or_else(|| fc_match_font("JetBrains Mono"))
+    fc_match_font("JetBrains Mono")
         .or_else(|| fc_match_font("Cascadia Mono"))
         .or_else(|| fc_match_font("Fira Code"))
-        .or_else(|| fc_match_font("Ubuntu Mono"))
         .or_else(|| fc_match_font("DejaVu Sans Mono"))
+        .or_else(|| fc_match_font("Ubuntu Mono"))
+        .or_else(|| fc_match_font("Liberation Mono"))
         .or_else(|| fc_match_font("monospace:style=Regular"))
+        .or_else(|| fc_match_font("Sometype Mono"))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_symbol_fallbacks() -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for pat in [
+        ":charset=2190 21c4 251c 2500",
+        "DejaVu Sans Mono",
+        "DejaVu Sans",
+        "Noto Sans Symbols",
+        "Noto Sans Symbols2",
+        "Symbola",
+    ] {
+        let Some(p_out) = std::process::Command::new("fc-match")
+            .args(["--format=%{file}", pat])
+            .output()
+            .ok()
+        else {
+            continue;
+        };
+        if !p_out.status.success() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(&p_out.stdout).trim().to_string();
+        let lower = path.to_ascii_lowercase();
+        if (lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc"))
+            && seen.insert(path.clone())
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            out.push(bytes);
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_symbol_fallbacks() -> Vec<Vec<u8>> {
+    Vec::new()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -313,13 +353,13 @@ pub fn install_fonts(ctx: &egui::Context) {
         r"C:\Windows\Fonts\consola.ttf",
         "/System/Library/Fonts/SFNSMono.ttf",
         "/System/Library/Fonts/Menlo.ttc",
-        "/usr/share/fonts/truetype/sometype-mono/SometypeMono-Regular.ttf",
         "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
         "/usr/share/fonts/truetype/cascadia-code/CascadiaMono.ttf",
         "/usr/share/fonts/truetype/fira-code/FiraCode-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
         "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/sometype-mono/SometypeMono-Regular.ttf",
     ])
     .or_else(linux_fallback_mono);
 
@@ -358,6 +398,49 @@ pub fn install_fonts(ctx: &egui::Context) {
             .entry(FontFamily::Monospace)
             .or_default()
             .insert(0, "oxidite-mono".into());
+    }
+
+    // Append broad-Unicode & symbol fallback fonts so arrows (←→↑↓⇄), box drawing (├─└─),
+    // and geometric glyphs never render as missing-glyph boxes in Markdown or blocks.
+    let mut sym_fonts: Vec<Vec<u8>> = Vec::new();
+    for path in [
+        r"C:\Windows\Fonts\seguisym.ttf",
+        r"C:\Windows\Fonts\seguiemj.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            sym_fonts.push(bytes);
+        }
+    }
+    sym_fonts.extend(linux_symbol_fallbacks());
+
+    let ui_bold_key = FontFamily::Name(Arc::from("ui-bold"));
+    for (idx, bytes) in sym_fonts.into_iter().enumerate() {
+        let name = format!("oxidite-sym-{idx}");
+        fonts
+            .font_data
+            .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push(name.clone());
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .push(name.clone());
+        fonts
+            .families
+            .entry(ui_bold_key.clone())
+            .or_default()
+            .push(name);
     }
 
     ctx.set_fonts(fonts);

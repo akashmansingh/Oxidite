@@ -2150,12 +2150,17 @@ impl eframe::App for OxiditeApp {
                         Stroke::new(1.0_f32, p.line32()),
                     );
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    let active_cwd = self
+                        .active_pane()
+                        .and_then(|pane| pane.canvas.terminal.cwd.as_ref())
+                        .map(|c| c.display().to_string());
                     let md_ctx =
                         active_sid
                             .as_deref()
                             .zip(self.rest.as_ref())
                             .map(|(sid, rest)| diff_pane::MdRenderCtx {
                                 session_id: sid,
+                                session_cwd: active_cwd.as_deref(),
                                 rt: &self.rt,
                                 rest,
                                 tx: &self.git_tx,

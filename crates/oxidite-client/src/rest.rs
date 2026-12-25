@@ -409,6 +409,14 @@ impl RestClient {
         &self.base_url
     }
 
+    #[must_use]
+    pub fn is_loopback(&self) -> bool {
+        matches!(
+            self.base_url.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        )
+    }
+
     pub fn set_token(&mut self, token: Option<String>) -> Result<(), ClientError> {
         if let Some(ref t) = token
             && (t.contains('\r') || t.contains('\n'))
