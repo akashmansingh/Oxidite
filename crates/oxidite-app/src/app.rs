@@ -687,10 +687,7 @@ impl OxiditeApp {
         if let Some(pane) = self.active_pane()
             && let Some(ref h) = pane.handle
         {
-            let handle = h.clone();
-            self.rt.spawn(async move {
-                let _ = handle.input(bytes).await;
-            });
+            let _ = h.try_input(bytes);
         }
     }
 
@@ -739,11 +736,16 @@ impl OxiditeApp {
     }
 
     fn drain_messages(&mut self) {
+        const MAX_MSGS_PER_FRAME: usize = 256;
+        const MAX_DRAIN_TIME: Duration = Duration::from_millis(8);
         let active_sid = self
             .active_pane()
             .and_then(|p| p.session_id.map(|id| id.to_string()));
+        let started = Instant::now();
+        let mut processed = 0usize;
 
         while let Ok(msg) = self.rx.try_recv() {
+            processed += 1;
             match msg {
                 AppMsg::GatewayReady(Ok(boot)) => {
                     self.gateway_error = None;
@@ -985,6 +987,10 @@ impl OxiditeApp {
                     self.set_toast(format!("Attach failed: {e}"));
                 }
             }
+            if processed >= MAX_MSGS_PER_FRAME || started.elapsed() >= MAX_DRAIN_TIME {
+                self.ctx.request_repaint();
+                break;
+            }
         }
     }
 
@@ -1199,19 +1205,31 @@ impl OxiditeApp {
             self.send_to_active(out_bytes);
         }
 
-        ctx.input_mut(|i| {
-            i.keys_down.remove(&Key::Tab);
-            i.events.retain(|e| {
-                !matches!(
-                    e,
-                    egui::Event::Key {
-                        key: Key::Tab,
-                        modifiers,
-                        ..
-                    } if !modifiers.ctrl && !modifiers.alt
-                )
-            });
+        let has_plain_tab = events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: Key::Tab,
+                    modifiers,
+                    ..
+                } if !modifiers.ctrl && !modifiers.alt
+            )
         });
+        if has_plain_tab {
+            ctx.input_mut(|i| {
+                i.keys_down.remove(&Key::Tab);
+                i.events.retain(|e| {
+                    !matches!(
+                        e,
+                        egui::Event::Key {
+                            key: Key::Tab,
+                            modifiers,
+                            ..
+                        } if !modifiers.ctrl && !modifiers.alt
+                    )
+                });
+            });
+        }
     }
 
     fn build_palette_entries(&self) -> Vec<PaletteEntry> {
@@ -2159,9 +2177,12 @@ impl eframe::App for OxiditeApp {
         self.tabs.clear();
         if !handles.is_empty() {
             self.rt.block_on(async {
-                for h in handles {
-                    let _ = h.detach().await;
-                }
+                let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                    for h in handles {
+                        let _ = h.detach().await;
+                    }
+                })
+                .await;
             });
         }
     }

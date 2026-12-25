@@ -194,6 +194,13 @@ impl SessionClientHandle {
             .map_err(|_| ClientError::Closed)
     }
 
+    /// Non-blocking input enqueue for UI threads (drops instead of stalling when saturated).
+    pub fn try_input(&self, bytes: Vec<u8>) -> Result<(), ClientError> {
+        self.cmd_tx
+            .try_send(ClientCmd::Input(bytes))
+            .map_err(|_| ClientError::Closed)
+    }
+
     pub async fn resize(&self, size: TermSize) -> Result<(), ClientError> {
         self.cmd_tx
             .send(ClientCmd::Resize(size))

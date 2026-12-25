@@ -328,24 +328,6 @@ impl TerminalCanvas {
         });
 
         let (_, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-        if opts.is_active_pane {
-            ui.memory_mut(|m| {
-                if response.clicked() || m.focused().is_none() {
-                    m.request_focus(response.id);
-                }
-                if m.has_focus(response.id) {
-                    m.set_focus_lock_filter(
-                        response.id,
-                        egui::EventFilter {
-                            tab: true,
-                            horizontal_arrows: true,
-                            vertical_arrows: true,
-                            escape: true,
-                        },
-                    );
-                }
-            });
-        }
         if !ui.is_rect_visible(rect) {
             return output;
         }
@@ -366,7 +348,13 @@ impl TerminalCanvas {
         }
 
         if response.clicked() || response.drag_started() {
-            response.request_focus();
+            // Surrender focus from any inline TextEdit without grabbing egui/Wayland IME focus on
+            // the terminal canvas itself (`handle_shortcuts_and_input` reads raw events directly).
+            ui.memory_mut(|m| {
+                if let Some(fid) = m.focused() {
+                    m.surrender_focus(fid);
+                }
+            });
             output.clicked = true;
         }
 
