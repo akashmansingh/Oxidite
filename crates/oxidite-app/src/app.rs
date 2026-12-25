@@ -158,6 +158,7 @@ pub struct OxiditeApp {
     ctx: egui::Context,
     logo_tex: TextureHandle,
     setting_tex: TextureHandle,
+    dot_grid_tex: TextureHandle,
     icon_atlas: IconAtlas,
     rib_more_open: bool,
     text_input_focused: bool,
@@ -223,6 +224,26 @@ impl OxiditeApp {
         let setting_tex =
             cc.egui_ctx
                 .load_texture("oxidite-setting-icon", setting_img, TextureOptions::LINEAR);
+        let mut dot_pixels = vec![Color32::TRANSPARENT; 18 * 18];
+        for y in 8..=9 {
+            for x in 8..=9 {
+                dot_pixels[y * 18 + x] = Color32::WHITE;
+            }
+        }
+        let dot_img = ColorImage {
+            size: [18, 18],
+            pixels: dot_pixels,
+        };
+        let dot_grid_tex = cc.egui_ctx.load_texture(
+            "oxidite-empty-dots",
+            dot_img,
+            TextureOptions {
+                magnification: egui::TextureFilter::Nearest,
+                minification: egui::TextureFilter::Nearest,
+                wrap_mode: egui::TextureWrapMode::Repeat,
+                mipmap_mode: None,
+            },
+        );
         let icon_atlas = IconAtlas::load(&cc.egui_ctx);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -254,6 +275,7 @@ impl OxiditeApp {
             ctx: cc.egui_ctx.clone(),
             logo_tex,
             setting_tex,
+            dot_grid_tex,
             icon_atlas,
             rib_more_open: false,
             text_input_focused: false,
@@ -2216,7 +2238,7 @@ impl eframe::App for OxiditeApp {
                 let is_raw = self.active_pane().is_some_and(|pane| {
                     pane.raw_override || pane.canvas.alt_screen() || pane.active_agent.is_some()
                 });
-                let show_comp = self.composer.visible && !is_raw;
+                let show_comp = self.composer.visible && !is_raw && self.active_pane().is_some();
                 let rem_rect = ui.available_rect_before_wrap();
                 ui.allocate_rect(rem_rect, Sense::hover());
 
@@ -2813,25 +2835,25 @@ impl OxiditeApp {
                         draw_macos_traffic_lights(ui, ctx, p, is_max);
                     }
 
-                    // Left rail controls aligned over #side when visible
+                    // Left rail controls aligned flush over #side when visible
                     let rail_w = if self.show_sidebar && !self.focus_mode {
                         let reserve = if cfg!(target_os = "macos") { 68.0 } else { 0.0 };
                         (self.side_w_last - reserve).max(168.0)
                     } else {
-                        86.0
+                        80.0
                     };
 
                     let (rail_r, _) =
                         ui.allocate_exact_size(Vec2::new(rail_w, 40.0), Sense::hover());
                     ui.painter().line_segment(
                         [
-                            Pos2::new(rail_r.right(), rail_r.top()),
-                            Pos2::new(rail_r.right(), rail_r.bottom()),
+                            Pos2::new(rail_r.right(), tb_r.top()),
+                            Pos2::new(rail_r.right(), tb_r.bottom()),
                         ],
                         Stroke::new(1.0_f32, p.line32()),
                     );
                     ui.scope_builder(
-                        egui::UiBuilder::new().max_rect(rail_r.shrink2(Vec2::new(10.0, 0.0))),
+                        egui::UiBuilder::new().max_rect(rail_r.shrink2(Vec2::new(8.0, 0.0))),
                         |ui| {
                             ui.horizontal_centered(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -2951,17 +2973,17 @@ impl OxiditeApp {
                         },
                     );
 
-                    // #sb sidebar toggle (spaced right of rail seam so hover never overlaps [+])
-                    ui.add_space(6.0);
-                    let sb_alloc = ui.allocate_exact_size(Vec2::new(34.0, 40.0), Sense::click());
+                    // #sb sidebar toggle (40x40 compartment directly after left rail seam)
+                    let sb_alloc = ui.allocate_exact_size(Vec2::new(40.0, 40.0), Sense::click());
                     let sb_resp = sb_alloc.1;
-                    let sb_pill = Rect::from_center_size(sb_alloc.0.center(), Vec2::splat(28.0));
                     if sb_resp.hovered() {
-                        ui.painter()
-                            .rect_filled(sb_pill, CornerRadius::same(6), p.bg3_32());
+                        let fill_r = Rect::from_min_max(
+                            Pos2::new(sb_alloc.0.left() + 1.0, tb_r.top()),
+                            Pos2::new(sb_alloc.0.right() - 1.0, tb_r.bottom()),
+                        );
+                        ui.painter().rect_filled(fill_r, 0, p.bg3_32());
                     }
-                    ui.add_space(5.0);
-                    let sb_sep_x = sb_alloc.0.right() + 4.0;
+                    let sb_sep_x = sb_alloc.0.right();
                     ui.painter().line_segment(
                         [
                             Pos2::new(sb_sep_x, tb_r.top()),
@@ -3670,23 +3692,34 @@ impl OxiditeApp {
 
         let tab_idx = self.active_tab;
         let Some(tab) = self.tabs.get(tab_idx) else {
-            ui.centered_and_justified(|ui| {
-                ui.vertical_centered(|ui| {
-                    ui.image((self.logo_tex.id(), Vec2::new(40.0, 40.0)));
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Nothing attached")
-                            .strong()
-                            .size(22.0)
-                            .color(p.fg32()),
-                    );
-                    ui.label(
-                        RichText::new("Pick a session on the left, or press + to start one.")
-                            .size(13.5)
-                            .color(p.mute32()),
-                    );
-                });
-            });
+            let empty_rect = ui.available_rect_before_wrap();
+            ui.allocate_rect(empty_rect, Sense::hover());
+            let painter = ui.painter().with_clip_rect(empty_rect);
+            painter.rect_filled(empty_rect, CornerRadius::ZERO, p.bg32());
+            let uv_rect = Rect::from_min_max(
+                Pos2::ZERO,
+                Pos2::new(
+                    (empty_rect.width() / 18.0).max(1.0),
+                    (empty_rect.height() / 18.0).max(1.0),
+                ),
+            );
+            painter.image(self.dot_grid_tex.id(), empty_rect, uv_rect, p.line32());
+            let tx = empty_rect.left() + 32.0;
+            let mid_y = empty_rect.center().y;
+            painter.text(
+                Pos2::new(tx, mid_y - 4.0),
+                egui::Align2::LEFT_BOTTOM,
+                "Nothing attached",
+                theme_sync::font_bold(24.0),
+                p.fg32(),
+            );
+            painter.text(
+                Pos2::new(tx, mid_y + 4.0),
+                egui::Align2::LEFT_TOP,
+                "Pick a session on the left, or press + to start one.",
+                egui::FontId::proportional(13.5),
+                p.mute32(),
+            );
             return;
         };
 
