@@ -24,24 +24,31 @@ const COMPLETE_RATE_LIMIT_MIN: u32 = 600;
 
 const POWERSHELL_BUILTINS: &[&str] = &[
     "cd",
-    "chdir",
     "ls",
-    "dir",
-    "pwd",
+    "git",
     "cat",
+    "grep",
+    "rg",
+    "find",
+    "fd",
+    "rm",
     "cp",
     "mv",
-    "rm",
     "mkdir",
-    "rmdir",
+    "touch",
+    "head",
+    "tail",
+    "pwd",
     "clear",
     "cls",
     "echo",
     "exit",
-    "git",
     "cargo",
     "rustc",
     "rustup",
+    "python",
+    "pip",
+    "uv",
     "bun",
     "bunx",
     "npm",
@@ -50,13 +57,33 @@ const POWERSHELL_BUILTINS: &[&str] = &[
     "yarn",
     "node",
     "deno",
+    "claude",
+    "codex",
+    "agy",
+    "devin",
+    "cursor-agent",
+    "ssh",
+    "scp",
+    "docker",
+    "kubectl",
+    "gh",
+    "curl",
+    "wget",
+    "vim",
+    "nvim",
+    "nano",
+    "less",
+    "code",
+    "make",
+    "cmake",
+    "go",
+    "chdir",
+    "dir",
+    "rmdir",
     "winget",
     "choco",
     "scoop",
-    "python",
-    "pip",
     "pipx",
-    "uv",
     "poetry",
     "dotnet",
     "mvn",
@@ -64,12 +91,6 @@ const POWERSHELL_BUILTINS: &[&str] = &[
     "composer",
     "bundle",
     "gem",
-    "docker",
-    "kubectl",
-    "code",
-    "curl",
-    "ssh",
-    "scp",
     "pushd",
     "popd",
     "sl",
@@ -109,8 +130,33 @@ const POWERSHELL_BUILTINS: &[&str] = &[
 ];
 
 const GIT_SUBCOMMANDS: &[&str] = &[
-    "status", "switch", "checkout", "branch", "commit", "diff", "log", "add", "restore", "fetch",
-    "pull", "push", "merge", "rebase", "stash", "show", "reset", "clone", "init", "tag",
+    "status",
+    "diff",
+    "add",
+    "commit",
+    "push",
+    "pull",
+    "checkout",
+    "switch",
+    "branch",
+    "log",
+    "stash",
+    "fetch",
+    "rebase",
+    "merge",
+    "restore",
+    "reset",
+    "show",
+    "clone",
+    "tag",
+    "init",
+    "cherry-pick",
+    "worktree",
+    "remote",
+];
+
+const CARGO_SUBCOMMANDS: &[&str] = &[
+    "build", "test", "run", "check", "clippy", "fmt", "update", "add", "bench", "doc", "clean",
 ];
 
 #[derive(Deserialize)]
@@ -551,17 +597,13 @@ fn complete_commands(prefix: &str) -> Vec<CompletionItem> {
     let mut seen_lower: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
 
-    // Prioritize curated shell builtins and common developer tools before full PATH scan
-    let mut builtin_matches: Vec<&str> = POWERSHELL_BUILTINS
-        .iter()
-        .copied()
-        .filter(|cmd| cmd.to_ascii_lowercase().starts_with(&lower))
-        .collect();
-    builtin_matches.sort_by_key(|c| (c.len(), c.to_ascii_lowercase()));
-
-    for cmd in builtin_matches {
+    // Prioritize curated shell builtins and common developer tools in frequency order
+    for &cmd in POWERSHELL_BUILTINS {
+        if out.len() >= MAX_CANDIDATES {
+            break;
+        }
         let lc = cmd.to_ascii_lowercase();
-        if seen_lower.insert(lc) {
+        if lc.starts_with(&lower) && seen_lower.insert(lc) {
             out.push(CompletionItem {
                 value: cmd.to_string(),
                 display: cmd.to_string(),
@@ -625,7 +667,28 @@ pub async fn complete_handler(
         .map(|v| v.to_ascii_lowercase())
         .unwrap_or_default();
 
-    // 1. Git subcommands and branches
+    // 1. Git & Cargo subcommands and branches
+    if verb == "cargo"
+        && parsed.prev_tokens.len() == 1
+        && !parsed.active_raw.contains(['/', '\\', '.'])
+    {
+        let lower = parsed.active_raw.to_ascii_lowercase();
+        let candidates = CARGO_SUBCOMMANDS
+            .iter()
+            .filter(|s| s.starts_with(&lower))
+            .take(MAX_CANDIDATES)
+            .map(|s| CompletionItem {
+                value: (*s).to_string(),
+                display: (*s).to_string(),
+                kind: "cmd".into(),
+            })
+            .collect();
+        return Ok(Json(CompleteResponse {
+            replace_start: parsed.replace_start,
+            replace_end: parsed.replace_end,
+            candidates,
+        }));
+    }
     if verb == "git" {
         if parsed.prev_tokens.len() == 1 && !parsed.active_raw.contains(['/', '\\', '.']) {
             let lower = parsed.active_raw.to_ascii_lowercase();
@@ -861,5 +924,16 @@ mod tests {
         assert!(!jailed_up.iter().any(|c| c.display.contains("target_sub")));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn complete_commands_prioritizes_common_verbs_over_shorter_aliases() {
+        let g_items = complete_commands("g");
+        let values: Vec<&str> = g_items.iter().map(|c| c.value.as_str()).collect();
+        let git_pos = values.iter().position(|v| *v == "git").unwrap();
+        if let Some(gl_pos) = values.iter().position(|v| *v == "gl") {
+            assert!(git_pos < gl_pos, "expected git before gl: {values:?}");
+        }
+        assert!(GIT_SUBCOMMANDS.starts_with(&["status", "diff", "add", "commit", "push"]));
     }
 }
