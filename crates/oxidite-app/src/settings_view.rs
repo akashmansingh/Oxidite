@@ -491,8 +491,8 @@ impl SettingsViewState {
 
         let mut new_theme_selected = None;
         let bg = palette.bg32();
-        let side_bg = palette.bg2_32();
-        let card_bg = palette.bg2_32();
+        let main_bg = palette.bg2_32();
+        let card_bg = palette.bg3_32();
         let border = palette.line32();
         let accent = palette.acc32();
         let fg = palette.fg32();
@@ -506,56 +506,99 @@ impl SettingsViewState {
         let mut done_clicked = false;
 
         let sr = ctx.screen_rect();
-        let win_w = (sr.width() - 32.0).clamp(480.0, 880.0);
-        let win_h = (sr.height() - 40.0).clamp(360.0, 620.0);
-        let nav_w = if win_w < 680.0 { 164.0 } else { 210.0 };
+        let win_w = (sr.width() - 48.0).clamp(520.0, 860.0);
+        let win_h = (sr.height() - 48.0).clamp(380.0, 640.0);
+        let nav_w = if win_w < 680.0 { 168.0 } else { 216.0 };
+
+        // Dimmed backdrop matching `#settings-dlg::backdrop`.
+        let backdrop_resp = egui::Area::new(egui::Id::new("oxidite-settings-backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(sr.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(sr.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 170),
+                );
+                resp
+            })
+            .inner;
+        let backdrop_clicked = backdrop_resp.clicked();
 
         egui::Window::new("Settings")
-            .open(&mut open_flag)
+            .title_bar(false)
             .collapsible(false)
-            .resizable(true)
-            .default_size([win_w, win_h])
-            .min_size([460.0, 340.0])
-            .max_size([
-                (sr.width() - 20.0).max(460.0),
-                (sr.height() - 24.0).max(340.0),
-            ])
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .fixed_size([win_w, win_h])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(
-                Frame::window(&ctx.style())
-                    .fill(bg)
-                    .stroke(Stroke::new(1.0_f32, palette.mute32()))
-                    .corner_radius(CornerRadius::same(0))
-                    .inner_margin(Margin::same(0)),
+                Frame::new()
+                    .fill(main_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.line32()))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::ZERO),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    // Left Settings Sidebar (.set-nav)
-                    Frame::new()
-                        .fill(side_bg)
-                        .inner_margin(Margin::same(14))
-                        .show(ui, |ui| {
-                            ui.set_min_width(nav_w);
-                            ui.set_max_width(nav_w);
-                            ui.set_min_height((win_h - 32.0).clamp(300.0, 588.0));
+                let outer = Rect::from_min_size(ui.cursor().min, Vec2::new(win_w, win_h));
+                let _ = ui.allocate_exact_size(Vec2::new(win_w, win_h), Sense::hover());
 
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.image((logo.id(), Vec2::new(20.0, 20.0)));
-                                    let (gr, _) =
-                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                    icons::draw_icon(
-                                        ui.painter(),
-                                        gr,
-                                        IconName::SettingsGear,
-                                        fg_muted,
-                                    );
-                                    ui.label(
-                                        RichText::new("Settings").strong().size(17.0).color(fg),
-                                    );
-                                });
-                                ui.add_space(12.0);
+                let nav_rect =
+                    Rect::from_min_max(outer.min, Pos2::new(outer.left() + nav_w, outer.bottom()));
+                let main_rect =
+                    Rect::from_min_max(Pos2::new(nav_rect.right() + 1.0, outer.top()), outer.max);
 
+                // Paint left nav (`--bg`), divider (`--line`), and right body (`--bg2`).
+                ui.painter().rect_filled(
+                    nav_rect,
+                    CornerRadius {
+                        nw: 10,
+                        sw: 10,
+                        ne: 0,
+                        se: 0,
+                    },
+                    bg,
+                );
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(nav_rect.right(), nav_rect.top()),
+                        Pos2::new(nav_rect.right(), nav_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, border),
+                );
+
+                // Left Settings Sidebar (.set-nav)
+                let nav_inner = nav_rect.shrink2(Vec2::new(12.0, 14.0));
+                let foot_h = 84.0_f32;
+                let foot_rect = Rect::from_min_max(
+                    Pos2::new(nav_inner.left(), nav_inner.bottom() - foot_h),
+                    nav_inner.max,
+                );
+                let nav_top_rect = Rect::from_min_max(
+                    nav_inner.min,
+                    Pos2::new(nav_inner.right(), foot_rect.top() - 8.0),
+                );
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(nav_top_rect), |ui| {
+                    ui.set_clip_rect(nav_top_rect);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.image((logo.id(), Vec2::new(20.0, 20.0)));
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("Settings")
+                                    .font(crate::theme_sync::font_bold(16.0))
+                                    .color(fg),
+                            );
+                        });
+                        ui.add_space(12.0);
+
+                        ScrollArea::vertical()
+                            .id_salt("oxidite-settings-nav")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
                                 for sec in [
                                     SettingsSection::Appearance,
                                     SettingsSection::Terminal,
@@ -572,8 +615,17 @@ impl SettingsViewState {
                                     }
                                 }
                                 ui.add_space(6.0);
-                                ui.separator();
-                                ui.add_space(6.0);
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(ui.cursor().min.x, ui.cursor().min.y),
+                                        Pos2::new(
+                                            ui.cursor().min.x + ui.available_width(),
+                                            ui.cursor().min.y,
+                                        ),
+                                    ],
+                                    Stroke::new(1.0_f32, border),
+                                );
+                                ui.add_space(8.0);
                                 for sec in [
                                     SettingsSection::Gateway,
                                     SettingsSection::Devices,
@@ -606,124 +658,195 @@ impl SettingsViewState {
                                         }
                                     }
                                 }
-
-                                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                                    ui.add_space(4.0);
-                                    let btn_w = (nav_w - 28.0).max(110.0);
-                                    let done_btn = egui::Button::new(
-                                        RichText::new("Done")
-                                            .font(crate::theme_sync::font_bold(13.0))
-                                            .color(palette.bg32()),
-                                    )
-                                    .fill(fg)
-                                    .min_size(Vec2::new(btn_w, 32.0));
-                                    if ui.add(done_btn).clicked() {
-                                        done_clicked = true;
-                                    }
-                                    ui.add_space(6.0);
-                                    let reset_btn = egui::Button::new(
-                                        RichText::new("Reset defaults").color(fg),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::new(1.0_f32, palette.mute32()))
-                                    .min_size(Vec2::new(btn_w, 30.0));
-                                    if ui.add(reset_btn).clicked() {
-                                        reset_clicked = true;
-                                    }
-                                });
                             });
-                        });
+                    });
+                });
 
-                    ui.separator();
+                // Bottom-pinned footer (.set-nav-foot)
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(foot_rect.left(), foot_rect.top()),
+                        Pos2::new(foot_rect.right(), foot_rect.top()),
+                    ],
+                    Stroke::new(1.0_f32, border),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(foot_rect), |ui| {
+                    ui.vertical(|ui| {
+                        ui.add_space(10.0);
+                        let btn_w = foot_rect.width().max(110.0);
+                        let reset_btn =
+                            egui::Button::new(RichText::new("Reset defaults").size(12.5).color(fg))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0_f32, palette.mute32()))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(btn_w, 30.0));
+                        if ui.add(reset_btn).clicked() {
+                            reset_clicked = true;
+                        }
+                        ui.add_space(6.0);
+                        let done_btn = egui::Button::new(
+                            RichText::new("Done")
+                                .font(crate::theme_sync::font_bold(13.0))
+                                .color(palette.bg32()),
+                        )
+                        .fill(fg)
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(btn_w, 32.0));
+                        if ui.add(done_btn).clicked() {
+                            done_clicked = true;
+                        }
+                    });
+                });
 
-                    // Main Settings Content (.set-main)
-                    ScrollArea::vertical()
-                        .id_salt("oxidite-settings-body")
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width() - 16.0);
-                            ui.add_space(12.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(self.section.title())
-                                        .strong()
-                                        .size(18.0)
-                                        .color(fg),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
+                // Right Main Content Header + Scrollable Body (.set-main)
+                let hdr_rect = Rect::from_min_max(
+                    main_rect.min,
+                    Pos2::new(main_rect.right(), main_rect.top() + 54.0),
+                );
+                let body_rect = Rect::from_min_max(
+                    Pos2::new(main_rect.left(), hdr_rect.bottom()),
+                    main_rect.max,
+                );
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(hdr_rect.left(), hdr_rect.bottom()),
+                        Pos2::new(hdr_rect.right(), hdr_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, border),
+                );
+
+                let show_refresh = matches!(
+                    self.section,
+                    SettingsSection::Gateway
+                        | SettingsSection::Devices
+                        | SettingsSection::PhoneAccess
+                        | SettingsSection::Nodes
+                        | SettingsSection::Diagnostics
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(hdr_rect.shrink2(Vec2::new(22.0, 0.0))),
+                    |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.label(
+                                RichText::new(self.section.title())
+                                    .font(crate::theme_sync::font_bold(20.0))
+                                    .color(fg),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if icons::icon_button(
+                                    ui,
+                                    IconName::Close,
+                                    Vec2::splat(28.0),
+                                    14.0,
+                                    false,
+                                    palette,
+                                    "Close settings (Esc)",
+                                )
+                                .clicked()
+                                {
+                                    open_flag = false;
+                                }
+                                if show_refresh
+                                    && ui
                                         .add_enabled(
                                             !self.refresh_busy,
-                                            egui::Button::new("Refresh"),
+                                            egui::Button::new(
+                                                RichText::new(if self.refresh_busy {
+                                                    "Refreshing…"
+                                                } else {
+                                                    "Refresh"
+                                                })
+                                                .size(12.5),
+                                            ),
                                         )
                                         .clicked()
-                                    {
-                                        self.refresh_all(rt, rest, tx, ctx);
-                                    }
-                                });
+                                {
+                                    self.refresh_all(rt, rest, tx, ctx);
+                                }
                             });
-                            ui.add_space(10.0);
+                        });
+                    },
+                );
 
-                            if let Some((ok, ref msg)) = self.status_banner {
-                                Frame::new()
-                                    .fill(card_bg)
-                                    .stroke(Stroke::new(1.0_f32, if ok { ok_col } else { err_col }))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(12, 8))
-                                    .show(ui, |ui| {
-                                        ui.label(RichText::new(msg).color(if ok {
-                                            ok_col
-                                        } else {
-                                            err_col
-                                        }));
-                                    });
-                                ui.add_space(8.0);
-                            }
+                ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+                    ui.set_clip_rect(body_rect);
+                    ScrollArea::vertical()
+                        .id_salt("oxidite-settings-body")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let content_pad = Margin::symmetric(22, 14);
+                            Frame::new().inner_margin(content_pad).show(ui, |ui| {
+                                let inner_w = (body_rect.width() - 44.0).max(200.0);
+                                ui.set_width(inner_w);
+                                ui.set_max_width(inner_w);
 
-                            match self.section {
-                                SettingsSection::Appearance => {
-                                    new_theme_selected =
-                                        show_appearance_cards(ui, palette, prefs, rt, rest);
+                                if let Some((ok, ref msg)) = self.status_banner {
+                                    Frame::new()
+                                        .fill(card_bg)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            if ok { ok_col } else { err_col },
+                                        ))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_width((inner_w - 24.0).max(120.0));
+                                            ui.label(RichText::new(msg).color(if ok {
+                                                ok_col
+                                            } else {
+                                                err_col
+                                            }));
+                                        });
+                                    ui.add_space(10.0);
                                 }
-                                SettingsSection::Terminal => {
-                                    show_terminal_cards(ui, palette, prefs, rt, rest);
+
+                                match self.section {
+                                    SettingsSection::Appearance => {
+                                        new_theme_selected =
+                                            show_appearance_cards(ui, palette, prefs, rt, rest);
+                                    }
+                                    SettingsSection::Terminal => {
+                                        show_terminal_cards(ui, palette, prefs, rt, rest);
+                                    }
+                                    SettingsSection::Interaction => {
+                                        show_interaction_cards(ui, palette, prefs, rt, rest);
+                                    }
+                                    SettingsSection::Shortcuts => {
+                                        show_shortcuts_section(ui, palette);
+                                    }
+                                    SettingsSection::Gateway => {
+                                        self.show_gateway_section(
+                                            ui, ctx, tokens, card_bg, border, ok_col, err_col, fg,
+                                            fg_muted, rt, rest, base_url, token, tx,
+                                        );
+                                    }
+                                    SettingsSection::Devices => {
+                                        self.show_devices_section(
+                                            ui, ctx, card_bg, border, ok_col, err_col, accent, fg,
+                                            fg_muted, rt, rest, tx,
+                                        );
+                                    }
+                                    SettingsSection::PhoneAccess => {
+                                        self.show_phone_section(
+                                            ui, ctx, card_bg, border, ok_col, warn_col, fg_muted,
+                                            rt, rest, base_url, token, tx,
+                                        );
+                                    }
+                                    SettingsSection::Nodes => {
+                                        self.show_nodes_section(
+                                            ui, card_bg, border, ok_col, err_col, fg_muted,
+                                        );
+                                    }
+                                    SettingsSection::Diagnostics => {
+                                        self.show_diagnostics_section(
+                                            ui, ctx, card_bg, border, ok_col, warn_col, err_col,
+                                            fg_muted, rt, base_url, token, tx,
+                                        );
+                                    }
                                 }
-                                SettingsSection::Interaction => {
-                                    show_interaction_cards(ui, palette, prefs, rt, rest);
-                                }
-                                SettingsSection::Shortcuts => {
-                                    show_shortcuts_section(ui, palette);
-                                }
-                                SettingsSection::Gateway => {
-                                    self.show_gateway_section(
-                                        ui, ctx, tokens, card_bg, border, ok_col, err_col, fg,
-                                        fg_muted, rt, rest, base_url, token, tx,
-                                    );
-                                }
-                                SettingsSection::Devices => {
-                                    self.show_devices_section(
-                                        ui, ctx, card_bg, border, ok_col, err_col, accent, fg,
-                                        fg_muted, rt, rest, tx,
-                                    );
-                                }
-                                SettingsSection::PhoneAccess => {
-                                    self.show_phone_section(
-                                        ui, ctx, card_bg, border, ok_col, warn_col, fg_muted, rt,
-                                        rest, base_url, token, tx,
-                                    );
-                                }
-                                SettingsSection::Nodes => {
-                                    self.show_nodes_section(
-                                        ui, card_bg, border, ok_col, err_col, fg_muted,
-                                    );
-                                }
-                                SettingsSection::Diagnostics => {
-                                    self.show_diagnostics_section(
-                                        ui, ctx, card_bg, border, ok_col, warn_col, err_col,
-                                        fg_muted, rt, base_url, token, tx,
-                                    );
-                                }
-                            }
-                            ui.add_space(18.0);
+                                ui.add_space(12.0);
+                            });
                         });
                 });
             });
@@ -734,7 +857,7 @@ impl SettingsViewState {
             new_theme_selected = Some(prefs.theme_name.clone());
             persist_settings(prefs, rt, rest);
         }
-        self.open = open_flag && !done_clicked;
+        self.open = open_flag && !done_clicked && !backdrop_clicked;
         if !self.open {
             self.live_qr = None;
         }
@@ -1470,7 +1593,11 @@ fn settings_nav_btn(ui: &mut egui::Ui, p: &UiPalette, active: bool, label: &str)
         Pos2::new(rect.left() + 12.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(13.5),
+        if active {
+            crate::theme_sync::font_bold(13.5)
+        } else {
+            egui::FontId::proportional(13.5)
+        },
         if active { p.fg32() } else { p.mute32() },
     );
     resp.clicked()
@@ -1481,31 +1608,51 @@ fn setting_card(
     p: &UiPalette,
     title: &str,
     desc: &str,
+    ctrl_w: f32,
     add_control: impl FnOnce(&mut egui::Ui) -> bool,
 ) -> bool {
     let mut changed = false;
+    let card_w = ui.available_width();
     Frame::new()
-        .fill(p.bg2_32())
+        .fill(p.bg3_32())
         .stroke(Stroke::new(1.0_f32, p.line32()))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(14, 11))
+        .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
+            let inner_w = (card_w - 32.0).max(160.0);
+            ui.set_width(inner_w);
+            let left_w = (inner_w - ctrl_w - 14.0).max(120.0);
             ui.horizontal(|ui| {
-                let left_w = (ui.available_width() - 180.0).max(160.0);
                 ui.allocate_ui_with_layout(
-                    Vec2::new(left_w, 36.0),
+                    Vec2::new(left_w, 0.0),
                     Layout::top_down(Align::LEFT),
                     |ui| {
-                        ui.label(RichText::new(title).strong().size(13.5).color(p.fg32()));
-                        ui.label(RichText::new(desc).size(12.0).color(p.mute32()));
+                        ui.set_width(left_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title)
+                                    .font(crate::theme_sync::font_bold(13.5))
+                                    .color(p.fg32()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(desc).size(12.0).color(p.mute32()))
+                                .wrap(),
+                        );
                     },
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    changed = add_control(ui);
-                });
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ctrl_w, 30.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        changed = add_control(ui);
+                    },
+                );
             });
         });
-    ui.add_space(6.0);
+    ui.add_space(7.0);
     changed
 }
 
@@ -1513,14 +1660,15 @@ fn setting_card(
 fn pill_toggle(ui: &mut egui::Ui, p: &UiPalette, value: &mut bool) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         let track_sz = Vec2::new(40.0, 22.0);
         let (rect, resp) = ui.allocate_exact_size(track_sz, Sense::click());
         if resp.clicked() {
             *value = !*value;
             changed = true;
         }
-        let track_bg = if *value { p.acc32() } else { p.bg3_32() };
-        let track_stroke = Stroke::new(1.0_f32, if *value { p.acc32() } else { p.line32() });
+        let track_bg = if *value { p.acc32() } else { p.bg2_32() };
+        let track_stroke = Stroke::new(1.0_f32, if *value { p.acc32() } else { p.mute32() });
         ui.painter()
             .rect_filled(rect, CornerRadius::same(11), track_bg);
         ui.painter().rect_stroke(
@@ -1557,66 +1705,97 @@ fn show_appearance_cards(
 ) -> Option<String> {
     let mut selected_theme = None;
     let mut changed = false;
+    let card_w = ui.available_width();
 
     Frame::new()
-        .fill(p.bg2_32())
+        .fill(p.bg3_32())
         .stroke(Stroke::new(1.0_f32, p.line32()))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(14, 12))
+        .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Application Theme")
-                            .strong()
-                            .size(13.5)
-                            .color(p.fg32()),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Choose the color palette for the interface and terminal sessions.",
-                        )
-                        .size(12.0)
-                        .color(p.mute32()),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let cur = web_themes::palette_by_id(&prefs.theme_name);
-                    egui::ComboBox::from_id_salt("set-theme-combo")
-                        .width(190.0)
-                        .selected_text(cur.label)
-                        .show_ui(ui, |ui| {
-                            for pal in ALL_PALETTES {
-                                if ui
-                                    .selectable_label(prefs.theme_name == pal.id, pal.label)
-                                    .clicked()
-                                {
-                                    prefs.theme_name = pal.id.to_string();
-                                    selected_theme = Some(pal.id.to_string());
-                                    changed = true;
-                                }
-                            }
-                        });
-                });
-            });
-            ui.add_space(10.0);
+            let inner_w = (card_w - 32.0).max(180.0);
+            ui.set_width(inner_w);
+            let combo_w = 190.0_f32;
+            let left_w = (inner_w - combo_w - 14.0).max(120.0);
 
-            // 4-column swatch card grid (.set-theme-swatches)
-            let cols = 4usize;
-            let card_w = ((ui.available_width() - 24.0) / cols as f32).max(115.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(left_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Application Theme")
+                                    .font(crate::theme_sync::font_bold(13.5))
+                                    .color(p.fg32()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Choose the color palette for the interface and terminal sessions.",
+                                )
+                                .size(12.0)
+                                .color(p.mute32()),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(combo_w, 30.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        let cur = web_themes::palette_by_id(&prefs.theme_name);
+                        egui::ComboBox::from_id_salt("set-theme-combo")
+                            .width(combo_w - 4.0)
+                            .selected_text(cur.label)
+                            .show_ui(ui, |ui| {
+                                for pal in ALL_PALETTES {
+                                    if ui
+                                        .selectable_label(prefs.theme_name == pal.id, pal.label)
+                                        .clicked()
+                                    {
+                                        prefs.theme_name = pal.id.to_string();
+                                        selected_theme = Some(pal.id.to_string());
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    },
+                );
+            });
+            ui.add_space(12.0);
+
+            // Responsive swatch grid strictly bounded to `inner_w` (never overflows horizontally).
+            let gap = 8.0_f32;
+            let cols = if inner_w >= 540.0 {
+                4usize
+            } else if inner_w >= 380.0 {
+                3usize
+            } else {
+                2usize
+            };
+            let swatch_w = ((inner_w - gap * (cols - 1) as f32) / cols as f32)
+                .floor()
+                .max(88.0);
             for chunk in ALL_PALETTES.chunks(cols) {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
                     for pal in chunk {
                         let is_sel = prefs.theme_name == pal.id;
                         let fill = if is_sel {
-                            UiPalette::mix(p.acc, p.bg2, 0.16)
+                            UiPalette::mix(p.acc, p.bg2, 0.18)
                         } else {
-                            p.bg32()
+                            p.bg2_32()
                         };
                         let stroke =
                             Stroke::new(1.0_f32, if is_sel { p.acc32() } else { p.line32() });
                         let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(card_w, 34.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(swatch_w, 34.0), Sense::click());
                         ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
                         ui.painter().rect_stroke(
                             rect,
@@ -1624,21 +1803,25 @@ fn show_appearance_cards(
                             stroke,
                             egui::StrokeKind::Inside,
                         );
-                        let dot_c = Pos2::new(rect.left() + 16.0, rect.center().y);
-                        ui.painter().circle_filled(dot_c, 7.0, pal.acc32());
+                        let dot_c = Pos2::new(rect.left() + 14.0, rect.center().y);
+                        ui.painter().circle_filled(dot_c, 6.5, pal.acc32());
                         ui.painter().circle_filled(
-                            Pos2::new(dot_c.x + 3.0, dot_c.y + 3.0),
-                            3.8,
+                            Pos2::new(dot_c.x + 2.5, dot_c.y + 2.5),
+                            3.5,
                             pal.acc2_32(),
                         );
                         ui.painter()
-                            .circle_stroke(dot_c, 7.0, Stroke::new(1.0_f32, pal.line32()));
-                        ui.painter().text(
-                            Pos2::new(rect.left() + 30.0, rect.center().y),
+                            .circle_stroke(dot_c, 6.5, Stroke::new(1.0_f32, pal.line32()));
+                        let lbl_r = Rect::from_min_max(
+                            Pos2::new(rect.left() + 26.0, rect.top()),
+                            Pos2::new(rect.right() - 6.0, rect.bottom()),
+                        );
+                        ui.painter().with_clip_rect(lbl_r).text(
+                            Pos2::new(lbl_r.left(), lbl_r.center().y),
                             egui::Align2::LEFT_CENTER,
                             pal.label,
-                            egui::FontId::proportional(12.0),
-                            p.fg32(),
+                            egui::FontId::proportional(11.5),
+                            if is_sel { p.fg32() } else { p.mute32() },
                         );
                         if resp.clicked() {
                             prefs.theme_name = pal.id.to_string();
@@ -1647,16 +1830,17 @@ fn show_appearance_cards(
                         }
                     }
                 });
-                ui.add_space(4.0);
+                ui.add_space(6.0);
             }
         });
-    ui.add_space(6.0);
+    ui.add_space(7.0);
 
     changed |= setting_card(
         ui,
         p,
         "Dim inactive panes",
         "Dim inactive split panes so the active pane stands out.",
+        96.0,
         |ui| pill_toggle(ui, p, &mut prefs.dim_inactive_panes),
     );
     changed |= setting_card(
@@ -1664,6 +1848,7 @@ fn show_appearance_cards(
         p,
         "Always show tabs",
         "When disabled, the tab strip collapses when only one session is open.",
+        96.0,
         |ui| pill_toggle(ui, p, &mut prefs.always_show_tabs),
     );
     changed |= setting_card(
@@ -1671,6 +1856,7 @@ fn show_appearance_cards(
         p,
         "Show active shell title",
         "Display the running shell or agent name as the active tab title.",
+        96.0,
         |ui| pill_toggle(ui, p, &mut prefs.use_active_title),
     );
     changed |= setting_card(
@@ -1678,10 +1864,11 @@ fn show_appearance_cards(
         p,
         "Position of newly created tabs",
         "Specifies where new tabs appear in the tab row.",
+        176.0,
         |ui| {
             let mut c = false;
             egui::ComboBox::from_id_salt("set-new-tab-pos")
-                .width(160.0)
+                .width(170.0)
                 .selected_text(if prefs.new_tab_position == "afterCurrent" {
                     "After the current tab"
                 } else {
@@ -1732,6 +1919,7 @@ fn show_terminal_cards(
         p,
         "Font size",
         "Monospace terminal font size in points (10–28).",
+        176.0,
         |ui| {
             ui.add(egui::Slider::new(&mut prefs.font_size, 10.0..=28.0).step_by(1.0))
                 .changed()
@@ -1742,6 +1930,7 @@ fn show_terminal_cards(
         p,
         "Line height",
         "Line height multiplier for terminal rows (1.0–2.0).",
+        176.0,
         |ui| {
             ui.add(egui::Slider::new(&mut prefs.line_height, 1.0..=2.0).step_by(0.1))
                 .changed()
@@ -1752,10 +1941,11 @@ fn show_terminal_cards(
         p,
         "Cursor shape",
         "Visual shape rendered for the active terminal cursor.",
+        140.0,
         |ui| {
             let mut c = false;
             egui::ComboBox::from_id_salt("set-cursor-style")
-                .width(130.0)
+                .width(134.0)
                 .selected_text(match prefs.cursor_style.as_str() {
                     "underline" => "Underline",
                     "bar" => "Bar",
@@ -1781,6 +1971,7 @@ fn show_terminal_cards(
         p,
         "Cursor blink",
         "Blink the terminal cursor while focused.",
+        96.0,
         |ui| pill_toggle(ui, p, &mut prefs.cursor_blink),
     );
     if changed {
@@ -1801,6 +1992,7 @@ fn show_interaction_cards(
         p,
         "Auto-copy selection",
         "Automatically copy selected terminal text to clipboard on drag release.",
+        96.0,
         |ui| pill_toggle(ui, p, &mut prefs.auto_copy_selection),
     );
     changed |= setting_card(
@@ -1808,6 +2000,7 @@ fn show_interaction_cards(
         p,
         "Trim trailing whitespace on paste",
         "Strip trailing whitespace before sending multi-line clipboard text to shell.",
+        96.0,
         |ui| pill_toggle(ui, p, &mut prefs.trim_paste_whitespace),
     );
     changed |= setting_card(
@@ -1815,6 +2008,7 @@ fn show_interaction_cards(
         p,
         "Ctrl / Cmd + Scroll zoom",
         "Adjust terminal font size cleanly while holding Ctrl or Command.",
+        96.0,
         |ui| pill_toggle(ui, p, &mut prefs.ctrl_scroll_zoom),
     );
     changed |= setting_card(
@@ -1822,6 +2016,7 @@ fn show_interaction_cards(
         p,
         "Detect clickable URLs",
         "Highlight OSC 8 and detected links for Ctrl/Cmd + Click navigation.",
+        96.0,
         |ui| pill_toggle(ui, p, &mut prefs.detect_urls),
     );
     if changed {
@@ -1847,18 +2042,20 @@ fn show_shortcuts_section(ui: &mut egui::Ui, p: &UiPalette) {
         ),
         ("Open Settings", "Ctrl+,"),
     ];
+    let card_w = ui.available_width();
     for (desc, keys) in items {
         Frame::new()
-            .fill(p.bg2_32())
+            .fill(p.bg3_32())
             .stroke(Stroke::new(1.0_f32, p.line32()))
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::symmetric(14, 9))
             .show(ui, |ui| {
+                ui.set_width((card_w - 28.0).max(160.0));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(desc).size(13.0).color(p.fg32()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         Frame::new()
-                            .fill(p.bg3_32())
+                            .fill(p.bg2_32())
                             .stroke(Stroke::new(1.0_f32, p.line32()))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(8, 3))

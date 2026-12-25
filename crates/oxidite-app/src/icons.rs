@@ -28,7 +28,6 @@ pub enum IconName {
     ResizeDiag,
     Play,
     Pause,
-    SettingsGear,
 }
 
 fn pt(rect: Rect, grid: f32, x: f32, y: f32) -> Pos2 {
@@ -303,20 +302,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) 
         IconName::Pause => {
             painter.line_segment([p16(5.5, 3.5), p16(5.5, 12.5)], stroke);
             painter.line_segment([p16(10.5, 3.5), p16(10.5, 12.5)], stroke);
-        }
-        IconName::SettingsGear => {
-            let c = p16(8.0, 8.0);
-            let outer_r = 5.8 * (rect.width() / 16.0);
-            let inner_ring_r = 4.2 * (rect.width() / 16.0);
-            let bore_r = 2.0 * (rect.width() / 16.0);
-            painter.circle_stroke(c, inner_ring_r, stroke);
-            painter.circle_stroke(c, bore_r, stroke);
-            for i in 0..8 {
-                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-                let a_lo = Pos2::new(c.x + inner_ring_r * a.cos(), c.y + inner_ring_r * a.sin());
-                let a_hi = Pos2::new(c.x + outer_r * a.cos(), c.y + outer_r * a.sin());
-                painter.line_segment([a_lo, a_hi], Stroke::new(sw * 1.35, color));
-            }
         }
     }
 }
