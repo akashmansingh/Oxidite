@@ -4,6 +4,9 @@
 
 use crate::blocks::{BlockMeta, CommandBlockList};
 use crate::composer::{ComposerContext, ComposerEvent, ComposerState};
+use crate::core_state::{
+    self, FindBarState, LeftRailTab, ShareModalState, TabWorkspace, WorkspaceCore,
+};
 use crate::design_system::{self, DesignTokens};
 use crate::diff_pane::{self, DiffPaneAction};
 use crate::gateway::{self, GatewayBootstrap};
@@ -30,19 +33,12 @@ use oxidite_client::{
 };
 use oxidite_proto::{AttachMode, BackendSpec, SessionId, SessionState, TermSize};
 use oxidite_theme::Theme;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use uuid::Uuid;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum LeftRailTab {
-    #[default]
-    Workspaces,
-    Worktree,
-}
 
 struct PromptState {
     kind: PromptKind,
@@ -80,38 +76,6 @@ struct PaneState {
     last_scanned_cwd: Option<String>,
     banner_dismissed: bool,
     pending_startup_cmd: Option<String>,
-}
-
-struct TabWorkspace {
-    tree: SplitNode,
-    focused_pane: PaneId,
-    zoomed: bool,
-}
-
-#[derive(Default)]
-struct FindBarState {
-    open: bool,
-    query: String,
-    match_idx: usize,
-    total_matches: usize,
-    focus_input: bool,
-}
-
-#[derive(Default)]
-struct ShareModalState {
-    open: bool,
-    mode: String,
-    ttl_secs: u64,
-    busy: bool,
-    error: Option<String>,
-    shares: Vec<(String, String, u64)>,
-}
-
-struct ActivityItem {
-    session_id: Option<String>,
-    title: String,
-    detail: String,
-    state_kind: String,
 }
 
 enum AppMsg {
@@ -173,24 +137,15 @@ pub struct OxiditeApp {
     measured_term_size: TermSize,
 
     panes: HashMap<PaneId, PaneState>,
-    tabs: Vec<TabWorkspace>,
-    active_tab: usize,
-    next_id: u64,
+    core: WorkspaceCore,
 
     prefs: DesktopPrefs,
     ui_zoom: f32,
     palette_theme: &'static UiPalette,
     vt_theme: Theme,
 
-    left_rail: LeftRailTab,
-    show_sidebar: bool,
-    show_diff_pane: bool,
-    show_git_dock: bool,
-    focus_mode: bool,
-
     remote_sessions: Vec<SessionRecord>,
     last_sessions_poll: Instant,
-    activity_log: VecDeque<ActivityItem>,
 
     git_dock: GitDockState,
     composer: ComposerState,
@@ -269,21 +224,13 @@ impl OxiditeApp {
             pending_initial_spawn: false,
             measured_term_size: TermSize { rows: 28, cols: 90 },
             panes: HashMap::new(),
-            tabs: Vec::new(),
-            active_tab: 0,
-            next_id: 1,
+            core: WorkspaceCore::default(),
             prefs,
             ui_zoom: DEFAULT_UI_ZOOM,
             palette_theme: pal,
             vt_theme,
-            left_rail: LeftRailTab::Workspaces,
-            show_sidebar: true,
-            show_diff_pane: false,
-            show_git_dock: true,
-            focus_mode: false,
             remote_sessions: Vec::new(),
             last_sessions_poll: Instant::now() - Duration::from_secs(10),
-            activity_log: VecDeque::with_capacity(64),
             git_dock: GitDockState::default(),
             composer: ComposerState::default(),
             new_modal: NewSessionModalState::default(),
@@ -305,9 +252,7 @@ impl OxiditeApp {
     }
 
     fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+        self.core.alloc_id()
     }
 
     fn push_activity(
@@ -317,15 +262,8 @@ impl OxiditeApp {
         detail: impl Into<String>,
         state_kind: impl Into<String>,
     ) {
-        if self.activity_log.len() >= 60 {
-            self.activity_log.pop_front();
-        }
-        self.activity_log.push_back(ActivityItem {
-            session_id,
-            title: title.into(),
-            detail: detail.into(),
-            state_kind: state_kind.into(),
-        });
+        self.core
+            .push_activity(session_id, title, detail, state_kind);
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -344,7 +282,7 @@ impl OxiditeApp {
     }
 
     fn active_pane_id(&self) -> Option<PaneId> {
-        self.tabs.get(self.active_tab).map(|t| t.focused_pane)
+        self.core.active_pane_id()
     }
 
     fn active_pane(&self) -> Option<&PaneState> {
@@ -471,14 +409,7 @@ impl OxiditeApp {
             focused_pane: pane_id,
             zoomed: false,
         };
-        if self.prefs.new_tab_position == "afterCurrent" && !self.tabs.is_empty() {
-            let insert_at = (self.active_tab + 1).min(self.tabs.len());
-            self.tabs.insert(insert_at, new_tab);
-            self.active_tab = insert_at;
-        } else {
-            self.tabs.push(new_tab);
-            self.active_tab = self.tabs.len() - 1;
-        }
+        self.core.insert_tab(new_tab, &self.prefs.new_tab_position);
         self.poll_sessions_now();
     }
 
@@ -542,44 +473,28 @@ impl OxiditeApp {
     }
 
     fn split_active_pane(&mut self, axis: SplitAxis) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
+        let Some(tab) = self.core.tabs.get(self.core.active_tab) else {
             self.spawn_local_tab();
             return;
         };
         let target_pane = tab.focused_pane;
-        let (cur_size, cur_cwd) = self
+        let (cur_size, is_ssh, raw_cwd) = self
             .panes
             .get(&target_pane)
             .map(|p| {
                 (
                     p.canvas.current_size(),
-                    (!p.is_ssh)
-                        .then(|| {
-                            p.canvas
-                                .terminal
-                                .cwd
-                                .as_ref()
-                                .map(|c| c.display().to_string())
-                        })
-                        .flatten(),
+                    p.is_ssh,
+                    p.canvas
+                        .terminal
+                        .cwd
+                        .as_ref()
+                        .map(|c| c.display().to_string()),
                 )
             })
-            .unwrap_or((self.measured_term_size, None));
-        let half_size = match axis {
-            SplitAxis::Horizontal => TermSize {
-                rows: cur_size.rows,
-                cols: (cur_size.cols / 2).max(20),
-            },
-            SplitAxis::Vertical => TermSize {
-                rows: (cur_size.rows / 2).max(5),
-                cols: cur_size.cols,
-            },
-        };
-        let label = cur_cwd
-            .as_deref()
-            .and_then(|c| c.rsplit(['/', '\\']).find(|s| !s.is_empty()))
-            .unwrap_or("shell")
-            .to_owned();
+            .unwrap_or((self.measured_term_size, false, None));
+        let (half_size, cur_cwd, label) =
+            core_state::split_dimensions_and_label(cur_size, is_ssh, raw_cwd.as_deref(), axis);
         let Some(new_pane_id) = self.spawn_pane(
             SessionTarget::Create {
                 backend: BackendSpec::LocalPty {
@@ -593,7 +508,7 @@ impl OxiditeApp {
         ) else {
             return;
         };
-        if let Some(tab_mut) = self.tabs.get_mut(self.active_tab)
+        if let Some(tab_mut) = self.core.tabs.get_mut(self.core.active_tab)
             && tab_mut.tree.split_leaf(target_pane, new_pane_id, axis)
         {
             tab_mut.focused_pane = new_pane_id;
@@ -605,7 +520,7 @@ impl OxiditeApp {
     /// Suspends the open session (`detach`, keeping backend process running on gateway).
     fn suspend_tab_by_session(&mut self, sid: SessionId) {
         let mut target_tab = None;
-        for (idx, tab) in self.tabs.iter().enumerate() {
+        for (idx, tab) in self.core.tabs.iter().enumerate() {
             let mut leaves = Vec::new();
             tab.tree.collect_leaves(&mut leaves);
             if leaves
@@ -617,10 +532,7 @@ impl OxiditeApp {
             }
         }
         if let Some(idx) = target_tab {
-            let tab = self.tabs.remove(idx);
-            let mut leaves = Vec::new();
-            tab.tree.collect_leaves(&mut leaves);
-            for pid in leaves {
+            for pid in self.core.remove_tab_collecting_leaves(idx) {
                 if let Some(p) = self.panes.remove(&pid)
                     && let Some(h) = p.handle
                 {
@@ -628,9 +540,6 @@ impl OxiditeApp {
                         let _ = h.detach().await;
                     });
                 }
-            }
-            if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
-                self.active_tab = self.tabs.len() - 1;
             }
             self.set_toast("Session kept running in background");
             self.poll_sessions_now();
@@ -646,35 +555,12 @@ impl OxiditeApp {
                 let _ = h.kill().await;
             });
         }
-        if let Some(tab) = self.tabs.get_mut(tab_idx) {
-            let tree = std::mem::replace(&mut tab.tree, SplitNode::Leaf(0));
-            let (_, maybe_new_tree) = tree.remove_leaf(pane_id);
-            if let Some(new_tree) = maybe_new_tree {
-                tab.tree = new_tree;
-                if tab.focused_pane == pane_id {
-                    tab.focused_pane = tab.tree.first_leaf();
-                }
-                self.poll_sessions_now();
-                return;
-            }
-        }
-        if tab_idx < self.tabs.len() {
-            self.tabs.remove(tab_idx);
-            if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
-                self.active_tab = self.tabs.len() - 1;
-            }
-        }
+        self.core.close_pane_in_tab(tab_idx, pane_id);
         self.poll_sessions_now();
     }
 
     fn close_tab(&mut self, tab_idx: usize) {
-        if tab_idx >= self.tabs.len() {
-            return;
-        }
-        let tab = self.tabs.remove(tab_idx);
-        let mut leaves = Vec::new();
-        tab.tree.collect_leaves(&mut leaves);
-        for pid in leaves {
+        for pid in self.core.remove_tab_collecting_leaves(tab_idx) {
             if let Some(p) = self.panes.remove(&pid)
                 && let Some(h) = p.handle
             {
@@ -683,24 +569,11 @@ impl OxiditeApp {
                 });
             }
         }
-        if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
-            self.active_tab = self.tabs.len() - 1;
-        }
         self.poll_sessions_now();
     }
 
     fn focus_next_pane(&mut self) {
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
-            return;
-        };
-        let mut leaves = Vec::new();
-        tab.tree.collect_leaves(&mut leaves);
-        if leaves.len() <= 1 {
-            return;
-        }
-        if let Some(pos) = leaves.iter().position(|id| *id == tab.focused_pane) {
-            tab.focused_pane = leaves[(pos + 1) % leaves.len()];
-        }
+        self.core.focus_next_pane();
     }
 
     fn spawn_project_scan_for_pane(&mut self, pane_id: PaneId) {
@@ -758,12 +631,12 @@ impl OxiditeApp {
         let Ok(sid) = Uuid::parse_str(&rec.id) else {
             return;
         };
-        for (t_idx, tab) in self.tabs.iter_mut().enumerate() {
+        for (t_idx, tab) in self.core.tabs.iter_mut().enumerate() {
             let mut leaves = Vec::new();
             tab.tree.collect_leaves(&mut leaves);
             for pid in leaves {
                 if self.panes.get(&pid).and_then(|p| p.session_id) == Some(sid) {
-                    self.active_tab = t_idx;
+                    self.core.active_tab = t_idx;
                     tab.focused_pane = pid;
                     return;
                 }
@@ -881,7 +754,7 @@ impl OxiditeApp {
                     self.bootstrap = Some(boot);
                     self.last_status_msg = "Gateway connected".to_string();
                     self.push_activity(None, "gateway", "Connected", "Running");
-                    if self.tabs.is_empty() {
+                    if self.core.tabs.is_empty() {
                         self.pending_initial_spawn = true;
                     }
                     self.poll_sessions_now();
@@ -968,7 +841,7 @@ impl OxiditeApp {
                     }
                     if let Some(new_sid) = created_sid {
                         self.poll_sessions_now();
-                        if (self.show_git_dock || self.left_rail == LeftRailTab::Worktree)
+                        if (self.core.show_git_dock || self.core.left_rail == LeftRailTab::Worktree)
                             && active_sid.as_deref() == Some(new_sid.as_str())
                             && let Some(ref r) = self.rest
                         {
@@ -1181,9 +1054,14 @@ impl OxiditeApp {
                 }
             }
             AppAction::PasteClipboard => {
-                let active_is_raw = self.active_pane().is_some_and(|pane| {
-                    pane.raw_override || pane.canvas.alt_screen() || pane.active_agent.is_some()
-                }) || !self.composer.visible;
+                let active_is_raw = self.active_pane().is_none_or(|pane| {
+                    core_state::is_pane_raw(
+                        pane.raw_override,
+                        pane.canvas.alt_screen(),
+                        pane.active_agent.is_some(),
+                        self.composer.visible,
+                    )
+                });
                 if !active_is_raw
                     && !self.find_bar.open
                     && !self.git_dock.commit_msg_focused
@@ -1202,28 +1080,22 @@ impl OxiditeApp {
                 self.new_modal.open_local(cwd.as_deref());
             }
             AppAction::CloseTab => {
-                if let Some(tab) = self.tabs.get(self.active_tab) {
-                    let pid = tab.focused_pane;
-                    self.close_pane(self.active_tab, pid);
+                if let Some(pid) = self.core.active_pane_id() {
+                    self.close_pane(self.core.active_tab, pid);
                 }
             }
             AppAction::SplitHorizontal => self.split_active_pane(SplitAxis::Horizontal),
             AppAction::SplitVertical => self.split_active_pane(SplitAxis::Vertical),
-            AppAction::ToggleZoomPane => {
-                self.focus_mode = !self.focus_mode;
-                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                    tab.zoomed = self.focus_mode;
-                }
-            }
+            AppAction::ToggleZoomPane => self.core.toggle_focus_mode(),
             AppAction::NextPane => self.focus_next_pane(),
             AppAction::ToggleCommandPalette => self.palette.toggle(),
-            AppAction::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
+            AppAction::ToggleSidebar => self.core.show_sidebar = !self.core.show_sidebar,
             AppAction::ToggleDiffPane => {
-                self.show_diff_pane = !self.show_diff_pane;
+                self.core.show_diff_pane = !self.core.show_diff_pane;
             }
             AppAction::ToggleGitPanel => {
-                self.show_git_dock = !self.show_git_dock;
-                if self.show_git_dock
+                self.core.show_git_dock = !self.core.show_git_dock;
+                if self.core.show_git_dock
                     && let (Some(sid), Some(r)) = (
                         self.active_pane()
                             .and_then(|p| p.session_id.map(|id| id.to_string())),
@@ -1243,10 +1115,12 @@ impl OxiditeApp {
                 if let Some(pid) = self.active_pane_id()
                     && let Some(pane) = self.panes.get_mut(&pid)
                 {
-                    let currently_raw = pane.raw_override
-                        || pane.canvas.alt_screen()
-                        || pane.active_agent.is_some()
-                        || !self.composer.visible;
+                    let currently_raw = core_state::is_pane_raw(
+                        pane.raw_override,
+                        pane.canvas.alt_screen(),
+                        pane.active_agent.is_some(),
+                        self.composer.visible,
+                    );
                     if currently_raw {
                         pane.raw_override = false;
                         self.composer.visible = true;
@@ -1368,9 +1242,14 @@ impl OxiditeApp {
             return;
         }
 
-        let active_is_raw = self.active_pane().is_some_and(|pane| {
-            pane.raw_override || pane.canvas.alt_screen() || pane.active_agent.is_some()
-        }) || !self.composer.visible;
+        let active_is_raw = self.active_pane().is_none_or(|pane| {
+            core_state::is_pane_raw(
+                pane.raw_override,
+                pane.canvas.alt_screen(),
+                pane.active_agent.is_some(),
+                self.composer.visible,
+            )
+        });
         if !active_is_raw {
             // In Blocks mode only the Composer accepts normal typing; never leak stray keys to the raw PTY.
             let typed_for_composer = !had_action
@@ -1817,7 +1696,7 @@ impl eframe::App for OxiditeApp {
             if !pane.is_ssh && cur_cwd.is_some() && pane.last_scanned_cwd != cur_cwd {
                 self.spawn_project_scan_for_pane(pid);
             }
-            if (self.show_git_dock || self.left_rail == LeftRailTab::Worktree)
+            if (self.core.show_git_dock || self.core.left_rail == LeftRailTab::Worktree)
                 && let (Some(sid), Some(r)) = (sid_opt, self.rest.as_ref())
             {
                 self.git_dock.spawn_refresh_if_cwd_changed(
@@ -1981,8 +1860,8 @@ impl eframe::App for OxiditeApp {
         // 3. Left Sidebar (#side): Workspaces/Worktree + #act Activity (starts directly below top bar)
         let screen_w = ctx.screen_rect().width().max(640.0);
         let min_term_w = (screen_w * 0.24).clamp(180.0, 260.0);
-        if self.show_sidebar && !self.focus_mode {
-            let chg_reserve = if self.show_git_dock {
+        if self.core.show_sidebar && !self.core.focus_mode {
+            let chg_reserve = if self.core.show_git_dock {
                 self.chg_w_last.min(screen_w * 0.34).max(170.0)
             } else {
                 0.0
@@ -2023,7 +1902,7 @@ impl eframe::App for OxiditeApp {
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
-                            match self.left_rail {
+                            match self.core.left_rail {
                                 LeftRailTab::Workspaces => {
                                     self.show_workspaces_sidebar(ui, p, active_sid.as_deref());
                                 }
@@ -2040,7 +1919,7 @@ impl eframe::App for OxiditeApp {
                                             ctx,
                                         )
                                     {
-                                        self.show_diff_pane = true;
+                                        self.core.show_diff_pane = true;
                                     }
                                 }
                             }
@@ -2057,10 +1936,10 @@ impl eframe::App for OxiditeApp {
         let active_sid = self
             .active_pane()
             .and_then(|pane| pane.session_id.map(|id| id.to_string()));
-        if self.show_git_dock && !self.focus_mode {
+        if self.core.show_git_dock && !self.core.focus_mode {
             let g_tx = self.git_tx.clone();
             let mut dock_action = None;
-            let side_used = if self.show_sidebar {
+            let side_used = if self.core.show_sidebar {
                 self.side_w_last
             } else {
                 0.0
@@ -2102,18 +1981,18 @@ impl eframe::App for OxiditeApp {
             self.chg_w_last = chg_resp.response.rect.width().max(chg_min);
             self.text_input_focused |= self.git_dock.commit_msg_focused;
             if let Some(GitDockAction::EnsureDiffVisible) = dock_action {
-                self.show_diff_pane = true;
+                self.core.show_diff_pane = true;
             }
         }
 
         // 4. Center-Right Diff & File Viewer (#diffpane / #filepane)
-        if (self.show_diff_pane || self.git_dock.file_viewer.open) && !self.focus_mode {
-            let side_used = if self.show_sidebar {
+        if (self.core.show_diff_pane || self.git_dock.file_viewer.open) && !self.core.focus_mode {
+            let side_used = if self.core.show_sidebar {
                 self.side_w_last
             } else {
                 0.0
             };
-            let chg_used = if self.show_git_dock {
+            let chg_used = if self.core.show_git_dock {
                 self.chg_w_last
             } else {
                 0.0
@@ -2171,7 +2050,7 @@ impl eframe::App for OxiditeApp {
             if let Some(act) = center_action {
                 match act {
                     DiffPaneAction::CloseDiff | DiffPaneAction::CloseFile => {
-                        self.show_diff_pane = false;
+                        self.core.show_diff_pane = false;
                     }
                     DiffPaneAction::OpenUrl(url) => {
                         let _ = host_control::open_url_in_default_browser(&url);
@@ -2207,7 +2086,12 @@ impl eframe::App for OxiditeApp {
 
                 // Split remaining vertical space STRICTLY into non-overlapping top stage_rect + bottom comp_rect.
                 let is_raw = self.active_pane().is_some_and(|pane| {
-                    pane.raw_override || pane.canvas.alt_screen() || pane.active_agent.is_some()
+                    core_state::is_pane_raw(
+                        pane.raw_override,
+                        pane.canvas.alt_screen(),
+                        pane.active_agent.is_some(),
+                        true,
+                    )
                 });
                 let show_comp = self.composer.visible && !is_raw && self.active_pane().is_some();
                 let rem_rect = ui.available_rect_before_wrap();
@@ -2310,7 +2194,7 @@ impl eframe::App for OxiditeApp {
                         self.send_to_active(bytes);
                     }
                     if comp_out.open_changes {
-                        self.show_git_dock = true;
+                        self.core.show_git_dock = true;
                         self.git_dock.active_tab = crate::git_dock::DockTab::Changes;
                     }
                 }
@@ -2416,7 +2300,7 @@ impl eframe::App for OxiditeApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let handles: Vec<SessionClientHandle> =
             self.panes.drain().filter_map(|(_, p)| p.handle).collect();
-        self.tabs.clear();
+        self.core.tabs.clear();
         if !handles.is_empty() {
             self.rt.block_on(async {
                 let _ = tokio::time::timeout(Duration::from_millis(500), async {
@@ -2702,10 +2586,10 @@ impl OxiditeApp {
                             .font(crate::theme_sync::font_bold(14.0))
                             .color(p.fg32()),
                     );
-                    if !self.activity_log.is_empty() {
+                    if !self.core.activity_log.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
-                                RichText::new(format!("{} events", self.activity_log.len()))
+                                RichText::new(format!("{} events", self.core.activity_log.len()))
                                     .monospace()
                                     .size(10.5)
                                     .color(p.mute32()),
@@ -2721,7 +2605,7 @@ impl OxiditeApp {
             .id_salt("oxidite-act-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if self.activity_log.is_empty() {
+                if self.core.activity_log.is_empty() {
                     Frame::new()
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
@@ -2733,7 +2617,7 @@ impl OxiditeApp {
                         });
                     return;
                 }
-                for item in self.activity_log.iter().rev() {
+                for item in self.core.activity_log.iter().rev() {
                     let dot_col = match item.state_kind.as_str() {
                         "Running" => p.addbar32(),
                         "Reconnecting" | "Degraded" => p.warn32(),
@@ -2807,7 +2691,7 @@ impl OxiditeApp {
                     }
 
                     // Left rail controls aligned flush over #side when visible
-                    let rail_w = if self.show_sidebar && !self.focus_mode {
+                    let rail_w = if self.core.show_sidebar && !self.core.focus_mode {
                         let reserve = if cfg!(target_os = "macos") { 68.0 } else { 0.0 };
                         (self.side_w_last - reserve).max(168.0)
                     } else {
@@ -2828,32 +2712,32 @@ impl OxiditeApp {
                         |ui| {
                             ui.horizontal_centered(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                if self.show_sidebar && !self.focus_mode {
+                                if self.core.show_sidebar && !self.core.focus_mode {
                                     if icons::icon_button(
                                         ui,
                                         IconName::Sessions,
                                         Vec2::splat(28.0),
                                         15.0,
-                                        self.left_rail == LeftRailTab::Workspaces,
+                                        self.core.left_rail == LeftRailTab::Workspaces,
                                         p,
                                         "Workspaces",
                                     )
                                     .clicked()
                                     {
-                                        self.left_rail = LeftRailTab::Workspaces;
+                                        self.core.left_rail = LeftRailTab::Workspaces;
                                     }
                                     if icons::icon_button(
                                         ui,
                                         IconName::Folder,
                                         Vec2::splat(28.0),
                                         15.0,
-                                        self.left_rail == LeftRailTab::Worktree,
+                                        self.core.left_rail == LeftRailTab::Worktree,
                                         p,
                                         "Files / Worktree",
                                     )
                                     .clicked()
                                     {
-                                        self.left_rail = LeftRailTab::Worktree;
+                                        self.core.left_rail = LeftRailTab::Worktree;
                                     }
                                     if icons::icon_button(
                                         ui,
@@ -2963,7 +2847,7 @@ impl OxiditeApp {
                         ui.painter(),
                         Rect::from_center_size(sb_alloc.0.center(), Vec2::splat(16.0)),
                         IconName::SidebarLeft,
-                        if self.show_sidebar && !self.focus_mode {
+                        if self.core.show_sidebar && !self.core.focus_mode {
                             p.fg32()
                         } else {
                             p.mute32()
@@ -2973,12 +2857,7 @@ impl OxiditeApp {
                         .on_hover_text("Toggle sidebar (Ctrl+Shift+B)")
                         .clicked()
                     {
-                        if self.focus_mode {
-                            self.focus_mode = false;
-                            self.show_sidebar = true;
-                        } else {
-                            self.show_sidebar = !self.show_sidebar;
-                        }
+                        self.core.toggle_sidebar_preserving_focus();
                     }
 
                     // Reserve right-hand OS caption controls (Windows/Linux)
@@ -3027,10 +2906,10 @@ impl OxiditeApp {
                     |ui| {
                         ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        if self.prefs.always_show_tabs || self.tabs.len() > 1 {
+                        if self.prefs.always_show_tabs || self.core.tabs.len() > 1 {
                             let mut switch_to = None;
                             let mut close_idx = None;
-                            let n_tabs = self.tabs.len().max(1) as f32;
+                            let n_tabs = self.core.tabs.len().max(1) as f32;
                             let tab_w = (tabs_scroll_max / n_tabs).clamp(92.0, 195.0);
                             let total_tabs_w = (tab_w * n_tabs).min(tabs_scroll_max);
                             ui.allocate_ui_with_layout(
@@ -3046,8 +2925,9 @@ impl OxiditeApp {
                                         .show(ui, |ui| {
                                             ui.horizontal_centered(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 0.0;
-                                                for (idx, tab) in self.tabs.iter().enumerate() {
-                                                    let is_active = idx == self.active_tab;
+                                                for (idx, tab) in self.core.tabs.iter().enumerate()
+                                                {
+                                                    let is_active = idx == self.core.active_tab;
                                                     let fp = self.panes.get(&tab.focused_pane);
                                                     let title = if self.prefs.use_active_title {
                                                         fp.map_or("shell", |pane| {
@@ -3257,7 +3137,7 @@ impl OxiditeApp {
                                 },
                             );
                             if let Some(i) = switch_to {
-                                self.active_tab = i;
+                                self.core.active_tab = i;
                             }
                             if let Some(i) = close_idx {
                                 self.close_tab(i);
@@ -3314,7 +3194,7 @@ impl OxiditeApp {
                         IconName::Expand,
                         Vec2::splat(28.0),
                         15.0,
-                        self.focus_mode,
+                        self.core.focus_mode,
                         p,
                         "Focus mode (Ctrl+Shift+Z)",
                     )
@@ -3361,15 +3241,15 @@ impl OxiditeApp {
                         IconName::SidebarRight,
                         Vec2::splat(28.0),
                         15.0,
-                        self.show_git_dock && !self.focus_mode,
+                        self.core.show_git_dock && !self.core.focus_mode,
                         p,
                         "Toggle changes pane (Ctrl+Shift+G)",
                     )
                     .clicked()
                     {
-                        if self.focus_mode {
-                            self.focus_mode = false;
-                            self.show_git_dock = true;
+                        if self.core.focus_mode {
+                            self.core.focus_mode = false;
+                            self.core.show_git_dock = true;
                         } else {
                             self.execute_action(AppAction::ToggleGitPanel, ui.ctx());
                         }
@@ -3380,23 +3260,24 @@ impl OxiditeApp {
                         IconName::Diff,
                         Vec2::splat(28.0),
                         15.0,
-                        self.show_diff_pane && !self.focus_mode,
+                        self.core.show_diff_pane && !self.core.focus_mode,
                         p,
                         "Toggle diff pane",
                     )
                     .clicked()
                     {
-                        if self.focus_mode {
-                            self.focus_mode = false;
-                            self.show_diff_pane = true;
+                        if self.core.focus_mode {
+                            self.core.focus_mode = false;
+                            self.core.show_diff_pane = true;
                         } else {
-                            self.show_diff_pane = !self.show_diff_pane;
+                            self.core.show_diff_pane = !self.core.show_diff_pane;
                         }
                     }
 
                     let is_split = self
+                        .core
                         .tabs
-                        .get(self.active_tab)
+                        .get(self.core.active_tab)
                         .is_some_and(|t| t.tree.leaf_count() > 1);
                     if icons::icon_button(
                         ui,
@@ -3658,8 +3539,8 @@ impl OxiditeApp {
             return;
         }
 
-        let tab_idx = self.active_tab;
-        let Some(tab) = self.tabs.get(tab_idx) else {
+        let tab_idx = self.core.active_tab;
+        let Some(tab) = self.core.tabs.get(tab_idx) else {
             let empty_rect = ui.available_rect_before_wrap();
             ui.allocate_rect(empty_rect, Sense::hover());
             design_system::paint_dotted_stage(ui.painter(), empty_rect, &self.dot_grid_tex, p);
@@ -3730,7 +3611,7 @@ impl OxiditeApp {
             );
         }
         if let Some((path_id, ratio)) = divider_update
-            && let Some(tab_mut) = self.tabs.get_mut(tab_idx)
+            && let Some(tab_mut) = self.core.tabs.get_mut(tab_idx)
         {
             tab_mut.tree.set_ratio_at_path(1, path_id, ratio);
         }
@@ -3819,10 +3700,12 @@ impl OxiditeApp {
                     });
             }
 
-            let pane_raw = pane.raw_override
-                || pane.canvas.alt_screen()
-                || pane.active_agent.is_some()
-                || !self.composer.visible;
+            let pane_raw = core_state::is_pane_raw(
+                pane.raw_override,
+                pane.canvas.alt_screen(),
+                pane.active_agent.is_some(),
+                self.composer.visible,
+            );
 
             if pane_raw {
                 let out = pane.canvas.show(
@@ -3918,7 +3801,7 @@ impl OxiditeApp {
         }
 
         if let Some(pid) = new_focused
-            && let Some(tab_mut) = self.tabs.get_mut(tab_idx)
+            && let Some(tab_mut) = self.core.tabs.get_mut(tab_idx)
         {
             tab_mut.focused_pane = pid;
         }
@@ -3940,8 +3823,8 @@ impl OxiditeApp {
                     self.execute_action(AppAction::OpenNewSessionModal, ctx)
                 }
                 BannerAction::BrowseFiles => {
-                    self.show_sidebar = true;
-                    self.left_rail = LeftRailTab::Worktree;
+                    self.core.show_sidebar = true;
+                    self.core.left_rail = LeftRailTab::Worktree;
                 }
                 BannerAction::GitPull => {
                     if let (Some(sid), Some(r)) = (
