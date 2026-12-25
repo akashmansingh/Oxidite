@@ -101,6 +101,10 @@ pub fn encode_paste(text: &str, bracketed_paste: bool) -> Vec<u8> {
 }
 
 /// Encodes one `egui::Event` into VT bytes for the active session, returning `None` if unhandled.
+///
+/// Note: `egui-winit` intercepts `Ctrl+C` (`Event::Copy`) and `Ctrl+X` (`Event::Cut`) before
+/// emitting `Event::Key`, so callers handling shell input should translate `Event::Copy` /
+/// `Event::Cut` (when `Shift` is not held) into `0x03` / `0x18`.
 #[must_use]
 pub fn encode_egui_event(
     event: &Event,
@@ -110,6 +114,8 @@ pub fn encode_egui_event(
     match event {
         Event::Text(text) => Some(text.as_bytes().to_vec()),
         Event::Paste(text) => Some(encode_paste(text, bracketed_paste)),
+        Event::Copy => Some(vec![0x03]),
+        Event::Cut => Some(vec![0x18]),
         Event::Key {
             key,
             pressed: true,
@@ -315,6 +321,14 @@ mod tests {
         assert_eq!(
             encode_key(Key::C, Modifiers::CTRL, false).unwrap(),
             vec![0x03]
+        );
+        assert_eq!(
+            encode_egui_event(&Event::Copy, false, false),
+            Some(vec![0x03])
+        );
+        assert_eq!(
+            encode_egui_event(&Event::Cut, false, false),
+            Some(vec![0x18])
         );
     }
 

@@ -1257,10 +1257,18 @@ impl OxiditeApp {
             || self.settings.open
             || self.share_modal.open
             || self.help_open;
-        let events = ctx.input(|i| i.events.clone());
+        let (events, cur_modifiers) = ctx.input(|i| (i.events.clone(), i.modifiers));
 
         let mut actions = Vec::new();
         for ev in &events {
+            if let egui::Event::Copy = ev
+                && cur_modifiers.shift
+            {
+                if !any_modal_open {
+                    actions.push(AppAction::CopySelection);
+                }
+                continue;
+            }
             if let egui::Event::Key {
                 key,
                 pressed: true,
@@ -1309,9 +1317,36 @@ impl OxiditeApp {
             )
         });
 
+        let has_key_c = events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: Key::C,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        let has_key_x = events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: Key::X,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+
         let mut out_bytes = Vec::new();
         for ev in &events {
             if plain_ctrl_v && matches!(ev, egui::Event::Paste(_)) {
+                continue;
+            }
+            if matches!(ev, egui::Event::Copy) && (cur_modifiers.shift || has_key_c) {
+                continue;
+            }
+            if matches!(ev, egui::Event::Cut) && (cur_modifiers.shift || has_key_x) {
                 continue;
             }
             if had_action
@@ -2190,11 +2225,10 @@ impl eframe::App for OxiditeApp {
                         folder: self
                             .active_pane()
                             .and_then(|pane| pane.canvas.terminal.cwd.as_ref())
-                            .and_then(|cwd| {
-                                cwd.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .map(str::to_string)
-                                    .or_else(|| Some(cwd.display().to_string()))
+                            .map(|cwd| {
+                                crate::project_banner::abbreviate_home_path(
+                                    &cwd.display().to_string(),
+                                )
                             }),
                         branch: (!self.git_dock.changes.branch.is_empty())
                             .then(|| self.git_dock.changes.branch.clone()),
@@ -3469,7 +3503,7 @@ impl OxiditeApp {
                     .cwd
                     .as_ref()
                     .map(|c| c.display().to_string());
-                let max_bh = (inner_rect.height() * 0.44).clamp(110.0, 290.0);
+                let max_bh = (inner_rect.height() * 0.56).clamp(140.0, 390.0);
                 ScrollArea::vertical()
                     .id_salt(("oxidite-proj-banner", pane_id))
                     .max_height(max_bh)

@@ -221,8 +221,9 @@ pub fn render_wordmark_fitted(raw_name: &str, container_width_px: f32) -> Fitted
         .bytes()
         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'));
     let avail_px = container_width_px.max(140.0);
-    const CHAR_RATIO: f32 = 0.63;
-    const MAX_FONT: f32 = 11.0;
+    // Monospace character advance ratio (~0.62em including safety margin for subpixel rounding)
+    const CHAR_RATIO: f32 = 0.62;
+    const MAX_FONT: f32 = 12.5;
     const MIN_ART_FONT: f32 = 5.5;
 
     if !is_ascii_supported {
@@ -342,7 +343,14 @@ pub fn show_project_banner(
     ssh_label: &str,
 ) -> Option<BannerAction> {
     let mut action = None;
-    let accent = palette.acc32();
+    let is_light =
+        u16::from(palette.bg.r) + u16::from(palette.bg.g) + u16::from(palette.bg.b) > 384;
+    // Exact Oxidite brand teal matching `web/src/project-banner.css` (`--ox-accent`)
+    let accent = if is_light {
+        Color32::from_rgb(0x0f, 0x76, 0x6e)
+    } else {
+        Color32::from_rgb(0x20, 0xd6, 0xc2)
+    };
     let fg = palette.fg32();
     let mute = palette.mute32();
     let dim = palette.line32();
@@ -352,8 +360,8 @@ pub fn show_project_banner(
         ((u16::from(palette.line.b) + u16::from(palette.mute.b)) / 2) as u8,
     );
 
-    let full_w = ui.available_width().clamp(260.0, 900.0);
-    let stacked = full_w < 600.0;
+    let full_w = ui.available_width().clamp(260.0, 920.0);
+    let stacked = full_w < 620.0;
 
     let raw_name = if is_ssh {
         ssh_label
@@ -415,22 +423,22 @@ pub fn show_project_banner(
 
     Frame::new()
         .inner_margin(Margin {
-            left: 12,
-            right: 12,
-            top: 2,
-            bottom: 8,
+            left: 16,
+            right: 16,
+            top: 6,
+            bottom: 12,
         })
         .show(ui, |ui| {
             ui.set_max_width(full_w);
 
             // Open-top U-frame (left, bottom, right borders + rounded bottom corners)
             let inner_resp = Frame::new()
-                .inner_margin(Margin::symmetric(if stacked { 12 } else { 18 }, 12))
+                .inner_margin(Margin::symmetric(if stacked { 14 } else { 22 }, 16))
                 .show(ui, |ui| {
-                    ui.set_width((full_w - 24.0).max(200.0));
+                    ui.set_width((full_w - 32.0).max(200.0));
                     let render_left = |ui: &mut egui::Ui| {
                         ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 8.0;
+                            ui.spacing_mut().item_spacing.y = 14.0;
                             let font = if wm.is_art {
                                 FontId::monospace(wm.font_size_px())
                             } else {
@@ -444,21 +452,22 @@ pub fn show_project_banner(
                                         egui::TextWrapMode::Wrap
                                     }),
                             );
+                            ui.add_space(4.0);
                             ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(RichText::new(&meta_1).monospace().size(11.5).color(mute));
-                                ui.label(RichText::new(&meta_2).monospace().size(11.5).color(mute));
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.label(RichText::new(&meta_1).monospace().size(12.0).color(mute));
+                                ui.label(RichText::new(&meta_2).monospace().size(12.0).color(mute));
                             });
                         });
                     };
 
                     let mut render_right = |ui: &mut egui::Ui| {
                         ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.spacing_mut().item_spacing.y = 6.0;
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Commands")
-                                        .font(theme_sync::font_bold(12.5))
+                                        .font(theme_sync::font_bold(13.0))
                                         .color(accent),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -485,9 +494,9 @@ pub fn show_project_banner(
                             });
 
                             let list_resp = ui.horizontal(|ui| {
-                                ui.add_space(10.0);
+                                ui.add_space(12.0);
                                 ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.spacing_mut().item_spacing.y = 4.5;
                                     let cmds = [
                                         (
                                             "new",
@@ -517,12 +526,12 @@ pub fn show_project_banner(
                                     ];
                                     for (name, desc, act) in cmds {
                                         let row = ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            ui.spacing_mut().item_spacing.x = 12.0;
                                             let r_name = ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(format!("{name:<8}"))
+                                                    RichText::new(format!("{name:<9}"))
                                                         .monospace()
-                                                        .size(11.5)
+                                                        .size(12.0)
                                                         .color(mute),
                                                 )
                                                 .sense(Sense::click()),
@@ -531,7 +540,7 @@ pub fn show_project_banner(
                                                 egui::Label::new(
                                                     RichText::new(desc)
                                                         .monospace()
-                                                        .size(11.5)
+                                                        .size(12.0)
                                                         .color(Color32::from_rgba_unmultiplied(
                                                             mute.r(),
                                                             mute.g(),
@@ -552,11 +561,11 @@ pub fn show_project_banner(
                                         });
                                         let _ = row;
                                     }
-                                    ui.add_space(3.0);
+                                    ui.add_space(5.0);
                                     ui.label(
                                         RichText::new("tab autocomplete · ctrl+shift+l composer")
                                             .monospace()
-                                            .size(11.0)
+                                            .size(11.5)
                                             .color(Color32::from_rgba_unmultiplied(
                                                 mute.r(),
                                                 mute.g(),
@@ -630,20 +639,20 @@ pub fn show_project_banner(
                 st,
             );
 
-            ui.add_space(8.0);
-            ui.label(RichText::new(&status_text).monospace().size(12.0).color(fg));
+            ui.add_space(12.0);
+            ui.label(RichText::new(&status_text).monospace().size(12.5).color(fg));
 
             if let Some(r) = report
                 && !is_ssh
             {
-                ui.add_space(8.0);
-                let rule_w = (full_w - 28.0).clamp(240.0, 540.0);
+                ui.add_space(12.0);
+                let rule_w = (full_w - 32.0).clamp(240.0, 560.0);
                 ui.label(
                     RichText::new("Oxidite Project Report")
-                        .font(theme_sync::font_bold(12.5))
+                        .font(theme_sync::font_bold(13.0))
                         .color(accent),
                 );
-                let (hr1, _) = ui.allocate_exact_size(Vec2::new(rule_w, 6.0), Sense::hover());
+                let (hr1, _) = ui.allocate_exact_size(Vec2::new(rule_w, 8.0), Sense::hover());
                 ui.painter().line_segment(
                     [
                         Pos2::new(hr1.left(), hr1.center().y),
@@ -651,13 +660,13 @@ pub fn show_project_banner(
                     ],
                     Stroke::new(1.0_f32, dim),
                 );
-                ui.add_space(2.0);
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new("Project")
-                        .font(theme_sync::font_bold(12.0))
+                        .font(theme_sync::font_bold(12.5))
                         .color(accent),
                 );
-                let (hr2, _) = ui.allocate_exact_size(Vec2::new(rule_w, 6.0), Sense::hover());
+                let (hr2, _) = ui.allocate_exact_size(Vec2::new(rule_w, 8.0), Sense::hover());
                 ui.painter().line_segment(
                     [
                         Pos2::new(hr2.left(), hr2.center().y),
@@ -665,24 +674,25 @@ pub fn show_project_banner(
                     ],
                     Stroke::new(1.0_f32, dim),
                 );
+                ui.add_space(4.0);
 
                 egui::Grid::new("oxidite-proj-report-kv")
                     .num_columns(2)
-                    .spacing([14.0, 2.0])
+                    .spacing([22.0, 5.0])
                     .show(ui, |ui| {
                         let kv = |ui: &mut egui::Ui, label: &str, val: &str, bold: bool| {
                             ui.label(
-                                RichText::new(format!("  {label}"))
+                                RichText::new(format!("  {label:<18}"))
                                     .monospace()
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(mute),
                             );
                             let rt = if bold {
                                 RichText::new(val)
-                                    .font(theme_sync::font_bold(11.5))
+                                    .font(theme_sync::font_bold(12.0))
                                     .color(fg)
                             } else {
-                                RichText::new(val).monospace().size(11.5).color(fg)
+                                RichText::new(val).monospace().size(12.0).color(fg)
                             };
                             ui.add(egui::Label::new(rt).wrap());
                             ui.end_row();

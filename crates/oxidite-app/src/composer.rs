@@ -36,7 +36,6 @@ pub struct ComposerOutput {
     pub has_focus: bool,
 }
 
-#[derive(Default)]
 pub struct ComposerState {
     pub visible: bool,
     pub buffer: String,
@@ -47,6 +46,22 @@ pub struct ComposerState {
     pub replace_end: usize,
     pub selected_idx: usize,
     pub req_seq: u64,
+}
+
+impl Default for ComposerState {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            buffer: String::new(),
+            history: VecDeque::new(),
+            history_cursor: None,
+            completions: Vec::new(),
+            replace_start: 0,
+            replace_end: 0,
+            selected_idx: 0,
+            req_seq: 0,
+        }
+    }
 }
 
 impl ComposerState {
@@ -207,21 +222,17 @@ impl ComposerState {
                             if let Some(ref branch) = context.branch {
                                 draw_chip(ui, palette, IconName::Branch, branch, true, false);
                             }
-                            if context.branch.is_some() || context.files > 0 {
-                                let label = if context.files == 0 {
-                                    "0 files".to_string()
-                                } else {
-                                    let noun = if context.files == 1 { "file" } else { "files" };
-                                    format!(
-                                        "{} {noun}  +{}  -{}",
-                                        context.files, context.add, context.del
-                                    )
-                                };
-                                if draw_chip(ui, palette, IconName::File, &label, false, true)
-                                    .clicked()
-                                {
-                                    out.open_changes = true;
-                                }
+                            if (context.branch.is_some() || context.files > 0)
+                                && draw_changes_chip(
+                                    ui,
+                                    palette,
+                                    context.files,
+                                    context.add,
+                                    context.del,
+                                )
+                                .clicked()
+                            {
+                                out.open_changes = true;
                             }
                         });
                     }
@@ -271,17 +282,25 @@ impl ComposerState {
 
                         if resp.has_focus() {
                             out.has_focus = true;
-                            let (enter, shift, tab, right_accept, up, down) = ui.input(|i| {
+                            let (enter, shift, tab, esc, right_accept, up, down) = ui.input(|i| {
                                 (
                                     i.key_pressed(Key::Enter),
                                     i.modifiers.shift,
                                     i.key_pressed(Key::Tab),
+                                    i.key_pressed(Key::Escape),
                                     i.key_pressed(Key::ArrowRight),
                                     i.key_pressed(Key::ArrowUp),
                                     i.key_pressed(Key::ArrowDown),
                                 )
                             });
-                            if enter && !shift {
+                            if esc {
+                                if !self.completions.is_empty() {
+                                    self.completions.clear();
+                                } else {
+                                    resp.surrender_focus();
+                                    out.has_focus = false;
+                                }
+                            } else if enter && !shift {
                                 while self.buffer.ends_with('\n') || self.buffer.ends_with('\r') {
                                     self.buffer.pop();
                                 }
@@ -359,7 +378,7 @@ impl ComposerState {
 
                     // .hint line
                     ui.label(
-                        RichText::new("tab autocomplete  ·  enter run  ·  shift+enter new line")
+                        RichText::new("tab autocomplete · enter run · shift+enter new line")
                             .monospace()
                             .size(11.0)
                             .color(egui::Color32::from_rgba_unmultiplied(
@@ -448,4 +467,82 @@ fn draw_chip(
     } else {
         resp
     }
+}
+
+fn draw_changes_chip(
+    ui: &mut egui::Ui,
+    palette: &UiPalette,
+    files: usize,
+    add: u32,
+    del: u32,
+) -> egui::Response {
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::FontId::monospace(11.0);
+    job.append(
+        &format!("{files} "),
+        0.0,
+        egui::TextFormat {
+            font_id: font.clone(),
+            color: palette.fg32(),
+            ..Default::default()
+        },
+    );
+    job.append(
+        "· ",
+        0.0,
+        egui::TextFormat {
+            font_id: font.clone(),
+            color: palette.mute32(),
+            ..Default::default()
+        },
+    );
+    job.append(
+        &format!("+{add} "),
+        0.0,
+        egui::TextFormat {
+            font_id: font.clone(),
+            color: palette.addbar32(),
+            ..Default::default()
+        },
+    );
+    job.append(
+        &format!("-{del}"),
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color: palette.delbar32(),
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    let w = (galley.size().x + 28.0).min(ui.available_width().max(80.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(5), palette.bg3_32());
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(
+            1.0_f32,
+            if resp.hovered() {
+                palette.mute32()
+            } else {
+                palette.line32()
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let ico_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 11.0, rect.center().y),
+        Vec2::splat(11.0),
+    );
+    icons::draw_icon(ui.painter(), ico_rect, IconName::File, palette.mute32());
+    ui.painter()
+        .with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)))
+        .galley(
+            Pos2::new(rect.left() + 21.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            palette.fg32(),
+        );
+    resp.on_hover_text("Show changes")
 }
