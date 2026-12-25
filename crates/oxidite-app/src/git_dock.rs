@@ -1030,11 +1030,11 @@ impl GitDockState {
                         for c in &self.history {
                             let short_hash: String = c.hash.chars().take(7).collect();
                             let row_resp = Frame::new()
-                                .inner_margin(Margin::symmetric(12, 8))
+                                .inner_margin(Margin::symmetric(12, 9))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 3.0;
+                                        ui.spacing_mut().item_spacing.y = 4.0;
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(&c.subject)

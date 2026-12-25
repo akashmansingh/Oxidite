@@ -420,7 +420,7 @@ fn draw_chip(
                 palette.line32()
             },
         ),
-        egui::StrokeKind::Middle,
+        egui::StrokeKind::Inside,
     );
     let ico_rect = Rect::from_center_size(
         Pos2::new(rect.left() + 11.0, rect.center().y),

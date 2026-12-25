@@ -234,7 +234,12 @@ pub fn font_bold(size: f32) -> egui::FontId {
 
 #[cfg(target_os = "linux")]
 fn linux_fallback_regular() -> Option<Vec<u8>> {
-    fc_match_font("sans-serif:style=Regular")
+    fc_match_font("Bricolage Grotesque:style=Medium")
+        .or_else(|| fc_match_font("Bricolage Grotesque"))
+        .or_else(|| fc_match_font("Inter"))
+        .or_else(|| fc_match_font("Ubuntu"))
+        .or_else(|| fc_match_font("Cantarell"))
+        .or_else(|| fc_match_font("sans-serif:style=Regular"))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -244,9 +249,12 @@ fn linux_fallback_regular() -> Option<Vec<u8>> {
 
 #[cfg(target_os = "linux")]
 fn linux_fallback_bold() -> Option<Vec<u8>> {
-    fc_match_font("sans-serif:style=Bold")
-        .or_else(|| fc_match_font("sans-serif:style=SemiBold"))
+    fc_match_font("Bricolage Grotesque:style=Bold")
+        .or_else(|| fc_match_font("Inter:style=Bold"))
         .or_else(|| fc_match_font("Ubuntu:style=Bold"))
+        .or_else(|| fc_match_font("Cantarell:style=Bold"))
+        .or_else(|| fc_match_font("sans-serif:style=Bold"))
+        .or_else(|| fc_match_font("sans-serif:style=SemiBold"))
         .or_else(|| fc_match_font("DejaVu Sans:style=Bold"))
 }
 
@@ -257,8 +265,10 @@ fn linux_fallback_bold() -> Option<Vec<u8>> {
 
 #[cfg(target_os = "linux")]
 fn linux_fallback_mono() -> Option<Vec<u8>> {
-    fc_match_font("JetBrains Mono")
+    fc_match_font("Sometype Mono")
+        .or_else(|| fc_match_font("JetBrains Mono"))
         .or_else(|| fc_match_font("Cascadia Mono"))
+        .or_else(|| fc_match_font("Fira Code"))
         .or_else(|| fc_match_font("Ubuntu Mono"))
         .or_else(|| fc_match_font("DejaVu Sans Mono"))
         .or_else(|| fc_match_font("monospace:style=Regular"))
@@ -276,6 +286,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     let regular = first_readable(&[
         r"C:\Windows\Fonts\segoeui.ttf",
         "/System/Library/Fonts/SFNS.ttf",
+        "/usr/share/fonts/truetype/bricolage-grotesque/BricolageGrotesque-Medium.ttf",
         "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
         "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
         "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
@@ -288,6 +299,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         r"C:\Windows\Fonts\segoeuib.ttf",
         r"C:\Windows\Fonts\seguisb.ttf",
         "/System/Library/Fonts/SFNS.ttf",
+        "/usr/share/fonts/truetype/bricolage-grotesque/BricolageGrotesque-Bold.ttf",
         "/usr/share/fonts/truetype/inter/Inter-Bold.ttf",
         "/usr/share/fonts/opentype/inter/Inter-Bold.otf",
         "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
@@ -301,6 +313,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         r"C:\Windows\Fonts\consola.ttf",
         "/System/Library/Fonts/SFNSMono.ttf",
         "/System/Library/Fonts/Menlo.ttc",
+        "/usr/share/fonts/truetype/sometype-mono/SometypeMono-Regular.ttf",
         "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
         "/usr/share/fonts/truetype/cascadia-code/CascadiaMono.ttf",
         "/usr/share/fonts/truetype/fira-code/FiraCode-Regular.ttf",
@@ -412,10 +425,13 @@ pub fn apply_web_palette_visuals(ctx: &egui::Context, p: &UiPalette) {
 
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
+        s.interaction.tooltip_delay = 0.25;
         s.spacing.item_spacing = Vec2::new(6.0, 4.0);
         s.spacing.button_padding = Vec2::new(8.0, 4.0);
         s.spacing.scroll.bar_width = 7.0;
         s.spacing.scroll.floating = true;
+        s.spacing.scroll.handle_min_length = 24.0;
+        s.spacing.scroll.foreground_color = true;
         s.text_styles.insert(
             egui::TextStyle::Body,
             egui::FontId::new(13.5, FontFamily::Proportional),
@@ -423,6 +439,10 @@ pub fn apply_web_palette_visuals(ctx: &egui::Context, p: &UiPalette) {
         s.text_styles.insert(
             egui::TextStyle::Button,
             egui::FontId::new(12.5, FontFamily::Proportional),
+        );
+        s.text_styles.insert(
+            egui::TextStyle::Small,
+            egui::FontId::new(11.5, FontFamily::Proportional),
         );
         s.text_styles
             .insert(egui::TextStyle::Heading, font_bold(16.0));
