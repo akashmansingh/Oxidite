@@ -1,8 +1,16 @@
-//! Unified New Session modal (`#newdlg`): local shell, System PowerShell, optional CWD &
-//! isolated Git worktree creation, and remote SSH connections with secret zeroing on close.
+//! Unified New Session & SSH Connect modal (`#newdlg`).
+//!
+//! Includes segmented mode switching (`Local Shell`, `PowerShell`, `SSH Remote`), fast-launch
+//! coding agent chips with official brand icons, optional isolated Git worktree creation, and
+//! clean SSH authentication fields with secret clearing on close.
 
+use crate::icons::{self, IconAtlas, IconName};
+use crate::theme_sync;
 use crate::web_themes::UiPalette;
-use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke, TextEdit};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Order, Pos2, Rect, RichText,
+    Sense, Stroke, TextEdit, Vec2,
+};
 use oxidite_proto::{AuthSpec, BackendSpec, Multiplexer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,6 +32,7 @@ pub struct NewSessionRequest {
     pub backend: BackendSpec,
     pub label: String,
     pub worktree_branch: Option<String>,
+    pub startup_command: Option<String>,
 }
 
 pub struct NewSessionModalState {
@@ -68,6 +77,88 @@ impl Default for NewSessionModalState {
     }
 }
 
+fn seg_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    p: &UiPalette,
+    width: f32,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    let bg = if selected {
+        p.bg3_32()
+    } else if enabled && resp.hovered() {
+        p.bg2_32()
+    } else {
+        Color32::TRANSPARENT
+    };
+    let border = if selected {
+        p.acc32()
+    } else if enabled && resp.hovered() {
+        p.mute32()
+    } else {
+        p.line32()
+    };
+    let fg = if !enabled {
+        Color32::from_rgba_unmultiplied(p.mute.r, p.mute.g, p.mute.b, 110)
+    } else if selected {
+        p.fg32()
+    } else {
+        p.mute32()
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let font = if selected {
+        theme_sync::font_bold(12.5)
+    } else {
+        FontId::proportional(12.5)
+    };
+    ui.painter()
+        .text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+    enabled && resp.clicked()
+}
+
+fn agent_chip(ui: &mut egui::Ui, atlas: &IconAtlas, id: &str, label: &str, p: &UiPalette) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(104.0, 32.0), Sense::click());
+    let bg = if resp.hovered() {
+        p.bg3_32()
+    } else {
+        p.bg2_32()
+    };
+    let border = if resp.hovered() {
+        p.acc32()
+    } else {
+        p.line32()
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let ico_r = Rect::from_center_size(
+        Pos2::new(rect.left() + 16.0, rect.center().y),
+        Vec2::splat(16.0),
+    );
+    icons::draw_agent_badge(ui.painter(), ico_r, atlas, Some(id), None, false, p);
+    ui.painter().text(
+        Pos2::new(ico_r.right() + 7.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.0),
+        if resp.hovered() { p.fg32() } else { p.mute32() },
+    );
+    resp.on_hover_text(format!("Fast-launch {label} in this folder"))
+        .clicked()
+}
+
 impl NewSessionModalState {
     pub fn open_local(&mut self, default_cwd: Option<&str>) {
         self.open = true;
@@ -92,7 +183,12 @@ impl NewSessionModalState {
         self.error = None;
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, p: &UiPalette) -> Option<NewSessionRequest> {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        p: &UiPalette,
+        atlas: &IconAtlas,
+    ) -> Option<NewSessionRequest> {
         if !self.open {
             return None;
         }
@@ -102,191 +198,182 @@ impl NewSessionModalState {
             return None;
         }
 
+        let sr = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("oxidite-new-session-backdrop"))
+            .order(Order::Middle)
+            .fixed_pos(sr.min)
+            .show(ctx, |ui| {
+                let (bg_r, resp) = ui.allocate_exact_size(sr.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(bg_r, 0, Color32::from_rgba_unmultiplied(0, 0, 0, 150));
+                if resp.clicked() {
+                    self.open = false;
+                    self.reset_secrets();
+                }
+            });
+        if !self.open {
+            return None;
+        }
+
         let mut result = None;
         let mut close = false;
-        let sr = ctx.screen_rect();
-        let mod_w = (sr.width() - 32.0).clamp(340.0, 460.0);
-        let mod_h = (sr.height() - 36.0).clamp(300.0, 440.0);
+        let mod_w = (sr.width() - 32.0).clamp(380.0, 520.0);
+        let mod_h = (sr.height() - 40.0).clamp(340.0, 520.0);
 
         egui::Window::new("New session")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
+            .order(Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .fixed_size([mod_w, mod_h])
             .frame(
                 Frame::window(&ctx.style())
                     .fill(p.bg32())
-                    .stroke(Stroke::new(1.0_f32, p.mute32()))
-                    .corner_radius(CornerRadius::same(0))
-                    .inner_margin(Margin::same(20)),
+                    .stroke(Stroke::new(1.0_f32, p.line32()))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(22)),
             )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("oxidite-new-session-scroll")
-                    .max_height((mod_h - 44.0).max(240.0))
-                    .show(ui, |ui| {
+                // Header
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(
                             RichText::new("New session")
-                                .strong()
-                                .size(19.0)
+                                .font(theme_sync::font_bold(18.0))
                                 .color(p.fg32()),
                         );
-                        ui.add_space(10.0);
-
-                        ui.add_enabled_ui(self.local_available, |ui| {
-                            ui.radio_value(
-                                &mut self.kind,
-                                SessionKindChoice::LocalShell,
-                                RichText::new("Shell on gateway").color(p.fg32()),
-                            );
-                        });
-                        if self.powershell_available {
-                            ui.radio_value(
-                                &mut self.kind,
-                                SessionKindChoice::SystemPowerShell,
-                                RichText::new("System PowerShell").color(p.fg32()),
-                            );
+                        ui.label(
+                            RichText::new(
+                                "Start a local shell, fast-launch an agent, or connect over SSH.",
+                            )
+                            .size(12.0)
+                            .color(p.mute32()),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                        if icons::icon_button(
+                            ui,
+                            IconName::Close,
+                            Vec2::splat(26.0),
+                            13.0,
+                            false,
+                            p,
+                            "Close (Esc)",
+                        )
+                        .clicked()
+                        {
+                            close = true;
                         }
+                    });
+                });
+                ui.add_space(12.0);
 
+                // Segmented session type bar
+                let n_tabs = if self.powershell_available { 3.0 } else { 2.0 };
+                let pill_w = ((ui.available_width() - 8.0 * (n_tabs - 1.0)) / n_tabs).max(90.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if seg_pill(
+                        ui,
+                        "Local Shell",
+                        self.kind == SessionKindChoice::LocalShell,
+                        self.local_available,
+                        p,
+                        pill_w,
+                    ) {
+                        self.kind = SessionKindChoice::LocalShell;
+                        self.error = None;
+                    }
+                    if self.powershell_available
+                        && seg_pill(
+                            ui,
+                            "PowerShell",
+                            self.kind == SessionKindChoice::SystemPowerShell,
+                            true,
+                            p,
+                            pill_w,
+                        )
+                    {
+                        self.kind = SessionKindChoice::SystemPowerShell;
+                        self.error = None;
+                    }
+                    if seg_pill(
+                        ui,
+                        "SSH Remote",
+                        self.kind == SessionKindChoice::Ssh,
+                        true,
+                        p,
+                        pill_w,
+                    ) {
+                        self.kind = SessionKindChoice::Ssh;
+                        self.error = None;
+                    }
+                });
+                ui.add_space(14.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("oxidite-new-session-scroll")
+                    .max_height((mod_h - 190.0).max(160.0))
+                    .show(ui, |ui| {
                         if matches!(
                             self.kind,
                             SessionKindChoice::LocalShell | SessionKindChoice::SystemPowerShell
                         ) {
-                            ui.add_space(8.0);
                             ui.label(
-                                RichText::new("Folder on gateway (optional)")
-                                    .strong()
-                                    .size(13.0)
+                                RichText::new("Working folder")
+                                    .font(theme_sync::font_bold(12.5))
                                     .color(p.fg32()),
                             );
+                            ui.add_space(4.0);
                             ui.add(
                                 TextEdit::singleline(&mut self.cwd)
                                     .desired_width(f32::INFINITY)
+                                    .margin(Margin::symmetric(10, 7))
                                     .hint_text("Leave blank for home folder"),
                             );
-                            ui.add_space(6.0);
-                            ui.checkbox(
-                                &mut self.create_worktree,
-                                "Create isolated Git worktree branch first",
-                            );
-                            if self.create_worktree {
-                                ui.add(
-                                    TextEdit::singleline(&mut self.worktree_branch)
-                                        .desired_width(f32::INFINITY)
-                                        .hint_text("feat/task-name"),
-                                );
-                            }
-                        }
+                            ui.add_space(10.0);
 
-                        ui.add_space(6.0);
-                        ui.radio_value(
-                            &mut self.kind,
-                            SessionKindChoice::Ssh,
-                            RichText::new("Connect over SSH").color(p.fg32()),
-                        );
-
-                        if self.kind == SessionKindChoice::Ssh {
-                            ui.add_space(6.0);
-                            egui::Grid::new("ssh-modal-grid")
-                                .num_columns(2)
-                                .spacing([12.0, 8.0])
+                            Frame::new()
+                                .fill(p.bg2_32())
+                                .stroke(Stroke::new(1.0_f32, p.line32()))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(10))
                                 .show(ui, |ui| {
-                                    ui.label("Host:");
-                                    ui.add(
-                                        TextEdit::singleline(&mut self.host)
-                                            .desired_width(280.0)
-                                            .hint_text("192.168.1.20 or host"),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("Port:");
-                                    ui.add(
-                                        TextEdit::singleline(&mut self.port_text)
-                                            .desired_width(80.0),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("User:");
-                                    ui.add(
-                                        TextEdit::singleline(&mut self.user)
-                                            .desired_width(280.0)
-                                            .hint_text("ubuntu"),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("Login:");
-                                    ui.horizontal(|ui| {
-                                        ui.selectable_value(
-                                            &mut self.auth_choice,
-                                            SshAuthChoice::Password,
-                                            "Password",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.auth_choice,
-                                            SshAuthChoice::PublicKey,
-                                            "SSH key",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.auth_choice,
-                                            SshAuthChoice::Interactive,
-                                            "Interactive (2FA)",
-                                        );
-                                    });
-                                    ui.end_row();
-
-                                    match self.auth_choice {
-                                        SshAuthChoice::Password => {
-                                            ui.label("Password:");
-                                            ui.add(
-                                                TextEdit::singleline(&mut self.password)
-                                                    .desired_width(280.0)
-                                                    .password(true),
-                                            );
-                                            ui.end_row();
-                                        }
-                                        SshAuthChoice::PublicKey => {
-                                            ui.label("Key path:");
-                                            ui.add(
-                                                TextEdit::singleline(&mut self.key_path)
-                                                    .desired_width(280.0),
-                                            );
-                                            ui.end_row();
-                                            ui.label("Passphrase:");
-                                            ui.add(
-                                                TextEdit::singleline(&mut self.passphrase)
-                                                    .desired_width(280.0)
-                                                    .password(true),
-                                            );
-                                            ui.end_row();
-                                        }
-                                        SshAuthChoice::Interactive => {}
-                                    }
-
-                                    ui.label("Tmux:");
                                     ui.checkbox(
-                                        &mut self.use_tmux,
-                                        "Keep shell alive if connection drops",
+                                        &mut self.create_worktree,
+                                        RichText::new("Create isolated Git worktree branch")
+                                            .color(p.fg32()),
                                     );
-                                    ui.end_row();
+                                    if self.create_worktree {
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            TextEdit::singleline(&mut self.worktree_branch)
+                                                .desired_width(f32::INFINITY)
+                                                .margin(Margin::symmetric(10, 6))
+                                                .hint_text("feat/task-name"),
+                                        );
+                                    }
                                 });
-                        }
 
-                        if let Some(ref err) = self.error {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(err).color(p.delbar32()));
-                        }
-
-                        ui.add_space(14.0);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let start_btn = egui::Button::new(
-                                RichText::new("Start session").strong().color(p.bg32()),
-                            )
-                            .fill(p.fg32());
-                            if ui.add(start_btn).clicked() {
-                                match self.kind {
-                                    SessionKindChoice::LocalShell
-                                    | SessionKindChoice::SystemPowerShell => {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("Quick launch coding agent")
+                                    .font(theme_sync::font_bold(12.5))
+                                    .color(p.fg32()),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                for (id, label, cmd) in [
+                                    ("claude", "Claude", "claude"),
+                                    ("codex", "Codex", "codex"),
+                                    ("antigravity", "Antigravity", "agy"),
+                                    ("devin", "Devin", "devin"),
+                                    ("cursor", "Cursor", "cursor-agent"),
+                                ] {
+                                    if agent_chip(ui, atlas, id, label, p) {
                                         let is_ps =
                                             self.kind == SessionKindChoice::SystemPowerShell;
                                         let cwd_opt = (!self.cwd.trim().is_empty())
@@ -304,77 +391,295 @@ impl NewSessionModalState {
                                         } else {
                                             None
                                         };
-                                        let label = cwd_opt
-                                            .as_deref()
-                                            .and_then(|c| {
-                                                c.rsplit(['/', '\\'])
-                                                    .find(|seg| !seg.is_empty())
-                                                    .map(str::to_string)
-                                            })
-                                            .unwrap_or_else(|| {
-                                                if is_ps {
-                                                    "powershell".to_string()
-                                                } else {
-                                                    "shell".to_string()
-                                                }
-                                            });
                                         result = Some(NewSessionRequest {
                                             backend: BackendSpec::LocalPty {
                                                 shell: is_ps
                                                     .then(|| "SystemPowerShell".to_string()),
                                                 cwd: cwd_opt,
                                             },
-                                            label,
+                                            label: label.to_string(),
                                             worktree_branch: wt,
+                                            startup_command: Some(format!("{cmd}\r")),
                                         });
                                         close = true;
                                     }
-                                    SessionKindChoice::Ssh => {
-                                        let host = self.host.trim();
-                                        let user = self.user.trim();
-                                        let port =
-                                            self.port_text.trim().parse::<u16>().unwrap_or(0);
-                                        if host.is_empty() || user.is_empty() || port == 0 {
-                                            self.error = Some(
-                                                "Enter valid host, port, and user.".to_string(),
+                                }
+                            });
+                        } else {
+                            // SSH Remote connect card
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width((ui.available_width() - 92.0).max(160.0));
+                                    ui.label(
+                                        RichText::new("Host or IP")
+                                            .font(theme_sync::font_bold(12.0))
+                                            .color(p.fg32()),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        TextEdit::singleline(&mut self.host)
+                                            .desired_width(f32::INFINITY)
+                                            .margin(Margin::symmetric(10, 6))
+                                            .hint_text("192.168.1.20 or server.ts.net"),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                                ui.vertical(|ui| {
+                                    ui.set_width(78.0);
+                                    ui.label(
+                                        RichText::new("Port")
+                                            .font(theme_sync::font_bold(12.0))
+                                            .color(p.fg32()),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        TextEdit::singleline(&mut self.port_text)
+                                            .desired_width(f32::INFINITY)
+                                            .margin(Margin::symmetric(10, 6)),
+                                    );
+                                });
+                            });
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Username")
+                                    .font(theme_sync::font_bold(12.0))
+                                    .color(p.fg32()),
+                            );
+                            ui.add_space(3.0);
+                            ui.add(
+                                TextEdit::singleline(&mut self.user)
+                                    .desired_width(f32::INFINITY)
+                                    .margin(Margin::symmetric(10, 6))
+                                    .hint_text("ubuntu"),
+                            );
+                            ui.add_space(10.0);
+
+                            ui.label(
+                                RichText::new("Authentication")
+                                    .font(theme_sync::font_bold(12.0))
+                                    .color(p.fg32()),
+                            );
+                            ui.add_space(4.0);
+                            let apw = ((ui.available_width() - 12.0) / 3.0).max(80.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if seg_pill(
+                                    ui,
+                                    "Password",
+                                    self.auth_choice == SshAuthChoice::Password,
+                                    true,
+                                    p,
+                                    apw,
+                                ) {
+                                    self.auth_choice = SshAuthChoice::Password;
+                                }
+                                if seg_pill(
+                                    ui,
+                                    "SSH Key",
+                                    self.auth_choice == SshAuthChoice::PublicKey,
+                                    true,
+                                    p,
+                                    apw,
+                                ) {
+                                    self.auth_choice = SshAuthChoice::PublicKey;
+                                }
+                                if seg_pill(
+                                    ui,
+                                    "2FA / Prompt",
+                                    self.auth_choice == SshAuthChoice::Interactive,
+                                    true,
+                                    p,
+                                    apw,
+                                ) {
+                                    self.auth_choice = SshAuthChoice::Interactive;
+                                }
+                            });
+                            ui.add_space(8.0);
+
+                            match self.auth_choice {
+                                SshAuthChoice::Password => {
+                                    ui.label(
+                                        RichText::new("Password")
+                                            .size(12.0)
+                                            .color(p.mute32()),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        TextEdit::singleline(&mut self.password)
+                                            .desired_width(f32::INFINITY)
+                                            .margin(Margin::symmetric(10, 6))
+                                            .password(true),
+                                    );
+                                }
+                                SshAuthChoice::PublicKey => {
+                                    ui.label(
+                                        RichText::new("Private key path")
+                                            .size(12.0)
+                                            .color(p.mute32()),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        TextEdit::singleline(&mut self.key_path)
+                                            .desired_width(f32::INFINITY)
+                                            .margin(Margin::symmetric(10, 6)),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("Key passphrase (optional)")
+                                            .size(12.0)
+                                            .color(p.mute32()),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        TextEdit::singleline(&mut self.passphrase)
+                                            .desired_width(f32::INFINITY)
+                                            .margin(Margin::symmetric(10, 6))
+                                            .password(true),
+                                    );
+                                }
+                                SshAuthChoice::Interactive => {
+                                    Frame::new()
+                                        .fill(p.bg2_32())
+                                        .stroke(Stroke::new(1.0_f32, p.line32()))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Prompts from the remote host (passwords, OTP, 2FA) will be shown securely inside the session pane.",
+                                                )
+                                                .size(12.0)
+                                                .color(p.mute32()),
                                             );
-                                        } else {
-                                            let auth = match self.auth_choice {
-                                                SshAuthChoice::Password => {
-                                                    AuthSpec::Password(self.password.clone())
-                                                }
-                                                SshAuthChoice::PublicKey => AuthSpec::PublicKey {
-                                                    key_path: self.key_path.trim().to_string(),
-                                                    passphrase: (!self.passphrase.is_empty())
-                                                        .then(|| self.passphrase.clone()),
-                                                },
-                                                SshAuthChoice::Interactive => AuthSpec::Interactive,
-                                            };
-                                            result = Some(NewSessionRequest {
-                                                backend: BackendSpec::Ssh {
-                                                    host: host.to_string(),
-                                                    port,
-                                                    user: user.to_string(),
-                                                    auth,
-                                                    multiplexer: if self.use_tmux {
-                                                        Multiplexer::Tmux
-                                                    } else {
-                                                        Multiplexer::None
-                                                    },
-                                                },
-                                                label: format!("{user}@{host}"),
-                                                worktree_branch: None,
-                                            });
-                                            close = true;
-                                        }
-                                    }
+                                        });
                                 }
                             }
-                            if ui.button("Cancel").clicked() {
+                            ui.add_space(10.0);
+                            ui.checkbox(
+                                &mut self.use_tmux,
+                                RichText::new("Keep shell alive with tmux if connection drops")
+                                    .size(12.5)
+                                    .color(p.fg32()),
+                            );
+                        }
+                    });
+
+                if let Some(ref err) = self.error {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(err).size(12.0).color(p.delbar32()));
+                }
+
+                ui.add_space(14.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let start_lbl = if self.kind == SessionKindChoice::Ssh {
+                        "Connect SSH"
+                    } else {
+                        "Start session"
+                    };
+                    let start_btn = egui::Button::new(
+                        RichText::new(start_lbl)
+                            .font(theme_sync::font_bold(12.5))
+                            .color(p.bg32()),
+                    )
+                    .fill(p.fg32())
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(112.0, 32.0));
+                    if ui.add(start_btn).clicked() {
+                        match self.kind {
+                            SessionKindChoice::LocalShell
+                            | SessionKindChoice::SystemPowerShell => {
+                                let is_ps = self.kind == SessionKindChoice::SystemPowerShell;
+                                let cwd_opt = (!self.cwd.trim().is_empty())
+                                    .then(|| self.cwd.trim().to_string());
+                                let wt = if self.create_worktree {
+                                    let b = self.worktree_branch.trim();
+                                    if b.is_empty() {
+                                        self.error = Some(
+                                            "Enter a branch name for the new Git worktree."
+                                                .to_string(),
+                                        );
+                                        return;
+                                    }
+                                    Some(b.to_string())
+                                } else {
+                                    None
+                                };
+                                let label = cwd_opt
+                                    .as_deref()
+                                    .and_then(|c| {
+                                        c.rsplit(['/', '\\'])
+                                            .find(|seg| !seg.is_empty())
+                                            .map(str::to_string)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        if is_ps {
+                                            "powershell".to_string()
+                                        } else {
+                                            "shell".to_string()
+                                        }
+                                    });
+                                result = Some(NewSessionRequest {
+                                    backend: BackendSpec::LocalPty {
+                                        shell: is_ps.then(|| "SystemPowerShell".to_string()),
+                                        cwd: cwd_opt,
+                                    },
+                                    label,
+                                    worktree_branch: wt,
+                                    startup_command: None,
+                                });
                                 close = true;
                             }
-                        });
-                    });
+                            SessionKindChoice::Ssh => {
+                                let host = self.host.trim();
+                                let user = self.user.trim();
+                                let port = self.port_text.trim().parse::<u16>().unwrap_or(0);
+                                if host.is_empty() || user.is_empty() || port == 0 {
+                                    self.error =
+                                        Some("Enter valid host, port, and user.".to_string());
+                                } else {
+                                    let auth = match self.auth_choice {
+                                        SshAuthChoice::Password => {
+                                            AuthSpec::Password(self.password.clone())
+                                        }
+                                        SshAuthChoice::PublicKey => AuthSpec::PublicKey {
+                                            key_path: self.key_path.trim().to_string(),
+                                            passphrase: (!self.passphrase.is_empty())
+                                                .then(|| self.passphrase.clone()),
+                                        },
+                                        SshAuthChoice::Interactive => AuthSpec::Interactive,
+                                    };
+                                    result = Some(NewSessionRequest {
+                                        backend: BackendSpec::Ssh {
+                                            host: host.to_string(),
+                                            port,
+                                            user: user.to_string(),
+                                            auth,
+                                            multiplexer: if self.use_tmux {
+                                                Multiplexer::Tmux
+                                            } else {
+                                                Multiplexer::None
+                                            },
+                                        },
+                                        label: format!("{user}@{host}"),
+                                        worktree_branch: None,
+                                        startup_command: None,
+                                    });
+                                    close = true;
+                                }
+                            }
+                        }
+                    }
+                    let cancel_btn = egui::Button::new(
+                        RichText::new("Cancel").size(12.5).color(p.fg32()),
+                    )
+                    .fill(p.bg2_32())
+                    .stroke(Stroke::new(1.0_f32, p.line32()))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(78.0, 32.0));
+                    if ui.add(cancel_btn).clicked() {
+                        close = true;
+                    }
+                });
             });
 
         if close {

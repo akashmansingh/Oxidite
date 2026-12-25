@@ -2,8 +2,97 @@
 
 use crate::web_themes::UiPalette;
 use eframe::egui::{
-    self, Color32, CornerRadius, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Vec2,
+    self, Color32, ColorImage, CornerRadius, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
+    TextureHandle, TextureOptions, Vec2,
 };
+
+/// Embedded high-DPI icon textures generated from official SVG/PNG brand and UI assets.
+#[derive(Clone)]
+pub struct IconAtlas {
+    pub claude: TextureHandle,
+    pub codex: TextureHandle,
+    pub antigravity: TextureHandle,
+    pub devin: TextureHandle,
+    pub cursor: TextureHandle,
+    pub powershell: TextureHandle,
+    pub play: TextureHandle,
+    pub pause: TextureHandle,
+    pub jump_top: TextureHandle,
+    pub jump_bottom: TextureHandle,
+}
+
+fn load_rgba_tex(ctx: &egui::Context, name: &str, size: usize, bytes: &[u8]) -> TextureHandle {
+    let img = ColorImage::from_rgba_unmultiplied([size, size], bytes);
+    ctx.load_texture(name, img, TextureOptions::LINEAR)
+}
+
+impl IconAtlas {
+    #[must_use]
+    pub fn load(ctx: &egui::Context) -> Self {
+        Self {
+            claude: load_rgba_tex(
+                ctx,
+                "oxidite-agent-claude",
+                48,
+                include_bytes!("../icons/agent-claude.rgba"),
+            ),
+            codex: load_rgba_tex(
+                ctx,
+                "oxidite-agent-codex",
+                48,
+                include_bytes!("../icons/agent-codex.rgba"),
+            ),
+            antigravity: load_rgba_tex(
+                ctx,
+                "oxidite-agent-antigravity",
+                48,
+                include_bytes!("../icons/agent-antigravity.rgba"),
+            ),
+            devin: load_rgba_tex(
+                ctx,
+                "oxidite-agent-devin",
+                48,
+                include_bytes!("../icons/agent-devin.rgba"),
+            ),
+            cursor: load_rgba_tex(
+                ctx,
+                "oxidite-agent-cursor",
+                48,
+                include_bytes!("../icons/agent-cursor.rgba"),
+            ),
+            powershell: load_rgba_tex(
+                ctx,
+                "oxidite-agent-powershell",
+                48,
+                include_bytes!("../icons/agent-powershell.rgba"),
+            ),
+            play: load_rgba_tex(
+                ctx,
+                "oxidite-ico-play",
+                32,
+                include_bytes!("../icons/ico-play.rgba"),
+            ),
+            pause: load_rgba_tex(
+                ctx,
+                "oxidite-ico-pause",
+                32,
+                include_bytes!("../icons/ico-pause.rgba"),
+            ),
+            jump_top: load_rgba_tex(
+                ctx,
+                "oxidite-ico-jump-top",
+                32,
+                include_bytes!("../icons/ico-jump-top.rgba"),
+            ),
+            jump_bottom: load_rgba_tex(
+                ctx,
+                "oxidite-ico-jump-bottom",
+                32,
+                include_bytes!("../icons/ico-jump-bottom.rgba"),
+            ),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconName {
@@ -12,8 +101,6 @@ pub enum IconName {
     SidebarLeft,
     SidebarRight,
     GitDiff,
-    JumpTop,
-    JumpBottom,
     Expand,
     Devices,
     Sessions,
@@ -26,8 +113,6 @@ pub enum IconName {
     ChevronRight,
     Close,
     ResizeDiag,
-    Play,
-    Pause,
 }
 
 fn pt(rect: Rect, grid: f32, x: f32, y: f32) -> Pos2 {
@@ -131,42 +216,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) 
             let rad = 1.6 * (rect.width() / 24.0);
             painter.circle_filled(p24(6.75, 5.25), rad, color);
             painter.circle_filled(p24(17.25, 18.75), rad, color);
-        }
-        IconName::JumpTop => {
-            painter.rect_filled(Rect::from_min_max(p24(4.0, 3.0), p24(20.0, 5.0)), 0, color);
-            painter.add(Shape::convex_polygon(
-                vec![
-                    p24(12.0, 7.0),
-                    p24(16.5, 11.5),
-                    p24(13.2, 11.5),
-                    p24(13.2, 21.0),
-                    p24(10.8, 21.0),
-                    p24(10.8, 11.5),
-                    p24(7.5, 11.5),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        IconName::JumpBottom => {
-            painter.add(Shape::convex_polygon(
-                vec![
-                    p24(10.8, 3.0),
-                    p24(13.2, 3.0),
-                    p24(13.2, 12.5),
-                    p24(16.5, 12.5),
-                    p24(12.0, 17.0),
-                    p24(7.5, 12.5),
-                    p24(10.8, 12.5),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-            painter.rect_filled(
-                Rect::from_min_max(p24(4.0, 19.0), p24(20.0, 21.0)),
-                0,
-                color,
-            );
         }
         IconName::Expand => {
             painter.add(Shape::line(
@@ -291,17 +340,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) 
             ));
             painter.line_segment([p16(12.5, 3.5), p16(9.0, 7.0)], stroke);
             painter.line_segment([p16(3.5, 12.5), p16(7.0, 9.0)], stroke);
-        }
-        IconName::Play => {
-            painter.add(Shape::convex_polygon(
-                vec![p16(5.0, 3.5), p16(13.0, 8.0), p16(5.0, 12.5)],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        IconName::Pause => {
-            painter.line_segment([p16(5.5, 3.5), p16(5.5, 12.5)], stroke);
-            painter.line_segment([p16(10.5, 3.5), p16(10.5, 12.5)], stroke);
         }
     }
 }
@@ -464,10 +502,22 @@ pub fn bordered_plus_button(
     }
 }
 
-/// Paints a crisp 16x16 agent or shell badge icon in tab headers and session cards.
+/// Draws a pre-rendered texture icon centered inside `rect` with full UV range.
+pub fn draw_tex_icon(painter: &Painter, rect: Rect, tex: &TextureHandle, tint: Color32) {
+    painter.image(
+        tex.id(),
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        tint,
+    );
+}
+
+/// Paints a crisp agent or shell logo texture inside `rect` (falling back to vector icons for
+/// generic local shells and SSH sessions).
 pub fn draw_agent_badge(
     painter: &Painter,
     rect: Rect,
+    atlas: &IconAtlas,
     agent_id: Option<&str>,
     shell_kind: Option<&str>,
     is_ssh: bool,
@@ -475,76 +525,27 @@ pub fn draw_agent_badge(
 ) {
     let key = agent_id.unwrap_or("").to_ascii_lowercase();
     let fg = palette.fg32();
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.44;
-    let sw = (r * 0.22).max(1.2);
-    let s = Stroke::new(sw, fg);
-
-    if key.contains("codex") || key.contains("openai") {
-        // Stylized OpenAI/Codex knot ring + diagonal inner facets
-        painter.circle_stroke(c, r * 0.86, Stroke::new(sw * 1.15, fg));
-        for i in 0..6 {
-            let a = (i as f32) * std::f32::consts::FRAC_PI_3;
-            let p1 = Pos2::new(c.x + r * 0.34 * a.cos(), c.y + r * 0.34 * a.sin());
-            let p2 = Pos2::new(
-                c.x + r * 0.82 * (a + 0.55).cos(),
-                c.y + r * 0.82 * (a + 0.55).sin(),
-            );
-            painter.line_segment([p1, p2], Stroke::new(sw * 0.9, fg));
-        }
-        return;
-    }
-
-    if key.contains("antigravity") || key.contains("agy") || key.contains("gemini") {
-        // Vibrant Antigravity triangular A mark matching the screenshot logo
-        let top = Pos2::new(c.x, c.y - r * 0.85);
-        let bl = Pos2::new(c.x - r * 0.78, c.y + r * 0.78);
-        let br = Pos2::new(c.x + r * 0.78, c.y + r * 0.78);
-        let arch_l = Pos2::new(c.x - r * 0.32, c.y + r * 0.22);
-        let arch_r = Pos2::new(c.x + r * 0.32, c.y + r * 0.22);
-        painter.line_segment([bl, top], Stroke::new(sw * 1.35, palette.acc2_32()));
-        painter.line_segment([top, br], Stroke::new(sw * 1.35, palette.acc32()));
-        painter.line_segment([arch_l, arch_r], Stroke::new(sw * 1.2, palette.addbar32()));
-        return;
-    }
 
     if key.contains("claude") {
-        // Claude starburst mark matching `web/public/logos/claude.svg`
-        let col = Color32::from_rgb(0xd9, 0x77, 0x57);
-        painter.circle_filled(c, r * 0.25, col);
-        for i in 0..12 {
-            let a = (i as f32) * (std::f32::consts::TAU / 12.0) + 0.14;
-            let outer = if i % 2 == 0 { 0.92 } else { 0.72 };
-            painter.line_segment(
-                [
-                    Pos2::new(c.x + r * 0.24 * a.cos(), c.y + r * 0.24 * a.sin()),
-                    Pos2::new(c.x + r * outer * a.cos(), c.y + r * outer * a.sin()),
-                ],
-                Stroke::new((sw * 0.9).max(1.1), col),
-            );
-        }
+        draw_tex_icon(painter, rect, &atlas.claude, Color32::WHITE);
         return;
     }
-
-    if key.contains("cursor") || key.contains("devin") {
-        let letter = if key.contains("cursor") { "Cu" } else { "Dv" };
-        painter.rect_filled(rect.shrink(1.0), CornerRadius::same(4), palette.bg3_32());
-        painter.rect_stroke(
-            rect.shrink(1.0),
-            CornerRadius::same(4),
-            Stroke::new(1.0_f32, palette.acc32()),
-            egui::StrokeKind::Middle,
-        );
-        painter.text(
-            c,
-            egui::Align2::CENTER_CENTER,
-            letter,
-            egui::FontId::proportional(rect.height() * 0.56),
-            palette.fg32(),
-        );
+    if key.contains("codex") || key.contains("openai") {
+        draw_tex_icon(painter, rect, &atlas.codex, fg);
         return;
     }
-
+    if key.contains("antigravity") || key.contains("agy") || key.contains("gemini") {
+        draw_tex_icon(painter, rect, &atlas.antigravity, Color32::WHITE);
+        return;
+    }
+    if key.contains("devin") {
+        draw_tex_icon(painter, rect, &atlas.devin, fg);
+        return;
+    }
+    if key.contains("cursor") {
+        draw_tex_icon(painter, rect, &atlas.cursor, Color32::WHITE);
+        return;
+    }
     if is_ssh {
         draw_icon(
             painter,
@@ -554,25 +555,11 @@ pub fn draw_agent_badge(
         );
         return;
     }
-
     if shell_kind.is_some_and(|k| k.eq_ignore_ascii_case("powershell")) {
-        painter.rect_filled(
-            rect.shrink(1.0),
-            CornerRadius::same(3),
-            Color32::from_rgb(0x1b, 0x4b, 0x8a),
-        );
-        painter.add(Shape::line(
-            vec![
-                Pos2::new(c.x - r * 0.35, c.y - r * 0.35),
-                Pos2::new(c.x + r * 0.25, c.y),
-                Pos2::new(c.x - r * 0.35, c.y + r * 0.35),
-            ],
-            Stroke::new(sw, Color32::WHITE),
-        ));
+        draw_tex_icon(painter, rect, &atlas.powershell, Color32::WHITE);
         return;
     }
 
-    let _ = s;
     draw_icon(
         painter,
         rect.shrink(1.0),

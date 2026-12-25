@@ -7,9 +7,10 @@ use crate::diff_pane::{self, DiffPaneAction};
 use crate::gateway::{self, GatewayBootstrap};
 use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
 use crate::host_control;
-use crate::icons::{self, IconName};
+use crate::icons::{self, IconAtlas, IconName};
 use crate::input::{self, AppAction};
 use crate::palette::{PaletteCommand, PaletteEntry, PaletteState};
+use crate::project_banner::{self, BannerAction};
 use crate::settings_view::{SettingsBgEvent, SettingsSection, SettingsViewState};
 use crate::split_tree::{DividerRect, PaneId, SplitAxis, SplitNode};
 use crate::ssh_modal::{NewSessionModalState, NewSessionRequest};
@@ -17,12 +18,13 @@ use crate::terminal_view::{TerminalCanvas, TerminalRenderOpts};
 use crate::theme_sync::{self, DesktopPrefs};
 use crate::web_themes::{self, ALL_PALETTES, UiPalette};
 use eframe::egui::{
-    self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Pos2,
-    Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Vec2,
+    self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Order,
+    Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Vec2,
 };
 use oxidite_client::{
-    AttachmentUploadResponse, CreateShareResponse, LinkState, RestClient, SessionClientConfig,
-    SessionClientHandle, SessionEvent, SessionRecord, SessionTarget, TlsPolicy,
+    AttachmentUploadResponse, CreateShareResponse, LinkState, ProjectReport, RestClient,
+    SessionClientConfig, SessionClientHandle, SessionEvent, SessionRecord, SessionTarget,
+    TlsPolicy,
 };
 use oxidite_proto::{AttachMode, BackendSpec, SessionId, SessionState, TermSize};
 use oxidite_theme::Theme;
@@ -65,6 +67,11 @@ struct PaneState {
     is_ssh: bool,
     shell_kind: Option<String>,
     active_agent: Option<String>,
+    project_report: Option<ProjectReport>,
+    project_scan_loading: bool,
+    last_scanned_cwd: Option<String>,
+    banner_dismissed: bool,
+    pending_startup_cmd: Option<String>,
 }
 
 struct TabWorkspace {
@@ -113,6 +120,7 @@ enum AppMsg {
     ShareRevoked(Result<String, String>),
     FilesChosenForAttach(Vec<PathBuf>),
     AttachmentUploaded(PaneId, Result<AttachmentUploadResponse, String>),
+    ProjectScanned(PaneId, Option<String>, Result<ProjectReport, String>),
 }
 
 fn spawn_bridge<T: Send + 'static>(
@@ -143,6 +151,7 @@ pub struct OxiditeApp {
     ctx: egui::Context,
     logo_tex: TextureHandle,
     setting_tex: TextureHandle,
+    icon_atlas: IconAtlas,
     rib_more_open: bool,
     text_input_focused: bool,
     side_w_last: f32,
@@ -205,6 +214,7 @@ impl OxiditeApp {
         let setting_tex =
             cc.egui_ctx
                 .load_texture("oxidite-setting-icon", setting_img, TextureOptions::LINEAR);
+        let icon_atlas = IconAtlas::load(&cc.egui_ctx);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -235,6 +245,7 @@ impl OxiditeApp {
             ctx: cc.egui_ctx.clone(),
             logo_tex,
             setting_tex,
+            icon_atlas,
             rib_more_open: false,
             text_input_focused: false,
             side_w_last: 240.0,
@@ -404,12 +415,26 @@ impl OxiditeApp {
                 is_ssh,
                 shell_kind,
                 active_agent: None,
+                project_report: None,
+                project_scan_loading: false,
+                last_scanned_cwd: None,
+                banner_dismissed: false,
+                pending_startup_cmd: None,
             },
         );
         Some(pane_id)
     }
 
     fn spawn_new_tab_target(&mut self, target: SessionTarget, label: &str) {
+        self.spawn_new_tab_target_with_cmd(target, label, None);
+    }
+
+    fn spawn_new_tab_target_with_cmd(
+        &mut self,
+        target: SessionTarget,
+        label: &str,
+        startup_cmd: Option<String>,
+    ) {
         let size = match &target {
             SessionTarget::Create { size, .. } => *size,
             SessionTarget::Attach { .. } => self.initial_pane_size(),
@@ -417,6 +442,12 @@ impl OxiditeApp {
         let Some(pane_id) = self.spawn_pane(target, label, size) else {
             return;
         };
+        if let Some(cmd) = startup_cmd
+            && let Some(pane) = self.panes.get_mut(&pane_id)
+        {
+            pane.pending_startup_cmd = Some(cmd);
+            pane.banner_dismissed = true;
+        }
         let new_tab = TabWorkspace {
             tree: SplitNode::Leaf(pane_id),
             focused_pane: pane_id,
@@ -482,12 +513,13 @@ impl OxiditeApp {
         }
 
         let size = self.initial_pane_size();
-        self.spawn_new_tab_target(
+        self.spawn_new_tab_target_with_cmd(
             SessionTarget::Create {
                 backend: req.backend,
                 size,
             },
             &req.label,
+            req.startup_command,
         );
     }
 
@@ -632,6 +664,42 @@ impl OxiditeApp {
         if let Some(pos) = leaves.iter().position(|id| *id == tab.focused_pane) {
             tab.focused_pane = leaves[(pos + 1) % leaves.len()];
         }
+    }
+
+    fn spawn_project_scan_for_pane(&mut self, pane_id: PaneId) {
+        let Some(rest) = self.rest.clone() else {
+            return;
+        };
+        let (sid, cwd_key, is_ssh) = {
+            let Some(pane) = self.panes.get_mut(&pane_id) else {
+                return;
+            };
+            let Some(sid) = pane.session_id.map(|id| id.to_string()) else {
+                return;
+            };
+            let cwd_key = pane
+                .canvas
+                .terminal
+                .cwd
+                .as_ref()
+                .map(|c| c.display().to_string());
+            if pane.is_ssh {
+                return;
+            }
+            pane.project_scan_loading = true;
+            pane.last_scanned_cwd = cwd_key.clone();
+            (sid, cwd_key, pane.is_ssh)
+        };
+        if is_ssh {
+            return;
+        }
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let res = rest.project_scan(&sid).await.map_err(|e| e.to_string());
+            let _ = tx.send(AppMsg::ProjectScanned(pane_id, cwd_key, res));
+            ctx.request_repaint();
+        });
     }
 
     fn poll_sessions_now(&mut self) {
@@ -789,6 +857,9 @@ impl OxiditeApp {
                 AppMsg::Session(pane_id, event) => {
                     let mut activity_entry: Option<(Option<String>, String, String, String)> = None;
                     let mut created_sid = None;
+                    let mut startup_dispatch: Option<(SessionClientHandle, TermSize, String)> =
+                        None;
+                    let mut trigger_scan = false;
                     if let Some(pane) = self.panes.get_mut(&pane_id) {
                         let pane_sid_str = pane.session_id.map(|id| id.to_string());
                         match &event {
@@ -810,6 +881,20 @@ impl OxiditeApp {
                             }
                             SessionEvent::Created(id) => {
                                 created_sid = Some(id.to_string());
+                                trigger_scan = !pane.is_ssh;
+                                if let (Some(cmd), Some(h)) =
+                                    (pane.pending_startup_cmd.take(), pane.handle.clone())
+                                {
+                                    startup_dispatch = Some((h, pane.canvas.current_size(), cmd));
+                                }
+                            }
+                            SessionEvent::Attached { .. } => {
+                                trigger_scan = !pane.is_ssh && pane.project_report.is_none();
+                                if let (Some(cmd), Some(h)) =
+                                    (pane.pending_startup_cmd.take(), pane.handle.clone())
+                                {
+                                    startup_dispatch = Some((h, pane.canvas.current_size(), cmd));
+                                }
                             }
                             SessionEvent::Error { message, .. } => {
                                 activity_entry = Some((
@@ -831,6 +916,16 @@ impl OxiditeApp {
                         }
                         apply_session_event(pane, event);
                     }
+                    if let Some((handle, sz, cmd)) = startup_dispatch {
+                        self.rt.spawn(async move {
+                            let _ = handle.resize(sz).await;
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            let _ = handle.input(cmd.into_bytes()).await;
+                        });
+                    }
+                    if trigger_scan {
+                        self.spawn_project_scan_for_pane(pane_id);
+                    }
                     if let Some((sid_o, title, det, kind)) = activity_entry {
                         self.push_activity(sid_o, title, det, kind);
                     }
@@ -851,13 +946,23 @@ impl OxiditeApp {
                     }
                 }
                 AppMsg::RemoteSessions(Ok(list)) => {
+                    let mut panes_to_rescan: Vec<PaneId> = Vec::new();
+                    let mut agent_resizes: Vec<(SessionClientHandle, TermSize)> = Vec::new();
                     for s in &list {
                         let Ok(uid) = Uuid::parse_str(&s.id) else {
                             continue;
                         };
-                        for pane in self.panes.values_mut() {
+                        for (&pid, pane) in &mut self.panes {
                             if pane.session_id == Some(uid) {
+                                let was_agent = pane.active_agent.is_some();
                                 pane.active_agent = s.active_agent.clone();
+                                if !was_agent
+                                    && pane.active_agent.is_some()
+                                    && let Some(ref h) = pane.handle
+                                {
+                                    // Immediately sync exact viewport size when a coding agent starts.
+                                    agent_resizes.push((h.clone(), pane.canvas.current_size()));
+                                }
                                 pane.shell_kind = s.shell_kind.clone();
                                 if let Some(ref ag_lbl) = s.agent_label {
                                     pane.title = ag_lbl.clone();
@@ -866,8 +971,32 @@ impl OxiditeApp {
                                 {
                                     pane.title = lbl.clone();
                                 }
+                                if let Some(ref srv_cwd) = s.cwd
+                                    && !srv_cwd.trim().is_empty()
+                                {
+                                    let prev = pane
+                                        .canvas
+                                        .terminal
+                                        .cwd
+                                        .as_ref()
+                                        .map(|c| c.display().to_string());
+                                    if prev.as_deref() != Some(srv_cwd.as_str()) {
+                                        pane.canvas.terminal.cwd = Some(PathBuf::from(srv_cwd));
+                                        if !pane.is_ssh {
+                                            panes_to_rescan.push(pid);
+                                        }
+                                    }
+                                }
                             }
                         }
+                    }
+                    for (handle, sz) in agent_resizes {
+                        self.rt.spawn(async move {
+                            let _ = handle.resize(sz).await;
+                        });
+                    }
+                    for pid in panes_to_rescan {
+                        self.spawn_project_scan_for_pane(pid);
                     }
                     self.remote_sessions = list;
                 }
@@ -985,6 +1114,16 @@ impl OxiditeApp {
                 }
                 AppMsg::AttachmentUploaded(_, Err(e)) => {
                     self.set_toast(format!("Attach failed: {e}"));
+                }
+                AppMsg::ProjectScanned(pid, cwd_key, res) => {
+                    if let Some(pane) = self.panes.get_mut(&pid)
+                        && pane.last_scanned_cwd == cwd_key
+                    {
+                        pane.project_scan_loading = false;
+                        if let Ok(report) = res {
+                            pane.project_report = Some(report);
+                        }
+                    }
                 }
             }
             if processed >= MAX_MSGS_PER_FRAME || started.elapsed() >= MAX_DRAIN_TIME {
@@ -1507,8 +1646,34 @@ impl eframe::App for OxiditeApp {
         // Reset after shortcut/input checks so widgets rendered this frame recompute focus cleanly.
         self.text_input_focused = false;
 
-        if self.last_sessions_poll.elapsed() >= Duration::from_secs(5) {
+        if self.last_sessions_poll.elapsed() >= Duration::from_secs(2) {
             self.poll_sessions_now();
+        }
+        if let Some(pid) = self.active_pane_id()
+            && let Some(pane) = self.panes.get(&pid)
+        {
+            let cur_cwd = pane
+                .canvas
+                .terminal
+                .cwd
+                .as_ref()
+                .map(|c| c.display().to_string());
+            let sid_opt = pane.session_id.map(|id| id.to_string());
+            if !pane.is_ssh && cur_cwd.is_some() && pane.last_scanned_cwd != cur_cwd {
+                self.spawn_project_scan_for_pane(pid);
+            }
+            if (self.show_git_dock || self.left_rail == LeftRailTab::Worktree)
+                && let (Some(sid), Some(r)) = (sid_opt, self.rest.as_ref())
+            {
+                self.git_dock.spawn_refresh_if_cwd_changed(
+                    &self.rt,
+                    r.clone(),
+                    sid,
+                    cur_cwd,
+                    self.git_tx.clone(),
+                    ctx.clone(),
+                );
+            }
         }
         if let Some((_, exp)) = self.toast
             && Instant::now() >= exp
@@ -1824,17 +1989,6 @@ impl eframe::App for OxiditeApp {
             .active_pane()
             .and_then(|pane| pane.session_id.map(|id| id.to_string()));
         if self.show_git_dock && !self.focus_mode {
-            if self.git_dock.loaded_session != active_sid
-                && let (Some(sid), Some(r)) = (active_sid.clone(), self.rest.as_ref())
-            {
-                self.git_dock.spawn_refresh(
-                    &self.rt,
-                    r.clone(),
-                    sid,
-                    self.git_tx.clone(),
-                    ctx.clone(),
-                );
-            }
             let g_tx = self.git_tx.clone();
             let mut dock_action = None;
             let side_used = if self.show_sidebar {
@@ -2075,7 +2229,7 @@ impl eframe::App for OxiditeApp {
             });
 
         // Modals
-        if let Some(req) = self.new_modal.show(ctx, p) {
+        if let Some(req) = self.new_modal.show(ctx, p, &self.icon_atlas) {
             self.start_requested_session(req);
         }
 
@@ -2358,11 +2512,19 @@ impl OxiditeApp {
                         if act_resp.hovered() {
                             ui.painter().rect_filled(act_r, CornerRadius::same(5), p.bg3_32());
                         }
-                        icons::draw_icon(
+                        icons::draw_tex_icon(
                             ui.painter(),
                             Rect::from_center_size(act_r.center(), Vec2::splat(13.0)),
-                            if is_open { IconName::Pause } else { IconName::Play },
-                            if act_resp.hovered() { p.fg32() } else { p.mute32() },
+                            if is_open {
+                                &self.icon_atlas.pause
+                            } else {
+                                &self.icon_atlas.play
+                            },
+                            if act_resp.hovered() {
+                                p.fg32()
+                            } else {
+                                p.mute32()
+                            },
                         );
                         if act_resp
                             .on_hover_text(if is_open {
@@ -2676,6 +2838,7 @@ impl OxiditeApp {
                                                     icons::draw_agent_badge(
                                                         ui.painter(),
                                                         badge_r,
+                                                        &self.icon_atlas,
                                                         fp.and_then(|pane| {
                                                             pane.active_agent.as_deref()
                                                         }),
@@ -3216,6 +3379,7 @@ impl OxiditeApp {
         let mut pending_hostkey: Option<(PaneId, bool)> = None;
         let mut pending_auth: Option<(PaneId, Vec<String>)> = None;
         let mut pending_copy = None;
+        let mut pending_banner_act: Option<BannerAction> = None;
         let mut zoom_steps = 0_i8;
         let mut open_url = None;
         let search_q = if self.find_bar.open {
@@ -3292,6 +3456,37 @@ impl OxiditeApp {
                     });
             }
 
+            let mut banner_action = None;
+            let show_banner = is_active_pane
+                && !pane.banner_dismissed
+                && pane.active_agent.is_none()
+                && !pane.canvas.alt_screen()
+                && inner_rect.height() >= 220.0;
+            if show_banner {
+                let cwd_hint = pane
+                    .canvas
+                    .terminal
+                    .cwd
+                    .as_ref()
+                    .map(|c| c.display().to_string());
+                let max_bh = (inner_rect.height() * 0.44).clamp(110.0, 290.0);
+                ScrollArea::vertical()
+                    .id_salt(("oxidite-proj-banner", pane_id))
+                    .max_height(max_bh)
+                    .auto_shrink([false, true])
+                    .show(&mut pane_ui, |ui| {
+                        banner_action = project_banner::show_project_banner(
+                            ui,
+                            p,
+                            pane.project_report.as_ref(),
+                            pane.project_scan_loading,
+                            cwd_hint.as_deref(),
+                            pane.is_ssh,
+                            &pane.title,
+                        );
+                    });
+            }
+
             let out = pane.canvas.show(
                 &mut pane_ui,
                 &self.vt_theme,
@@ -3309,8 +3504,15 @@ impl OxiditeApp {
                     detect_urls: self.prefs.detect_urls,
                     search_query: &search_q,
                     palette: p,
+                    atlas: &self.icon_atlas,
                 },
             );
+            if let Some(act) = banner_action {
+                match act {
+                    BannerAction::Dismiss => pane.banner_dismissed = true,
+                    other => pending_banner_act = Some(other),
+                }
+            }
             if out.clicked && !is_active_pane {
                 new_focused = Some(pane_id);
             }
@@ -3352,6 +3554,61 @@ impl OxiditeApp {
         if let Some(url) = open_url {
             let _ = host_control::open_url_in_default_browser(&url);
         }
+        if let Some(act) = pending_banner_act {
+            match act {
+                BannerAction::NewSession => {
+                    self.execute_action(AppAction::OpenNewSessionModal, ctx)
+                }
+                BannerAction::BrowseFiles => {
+                    self.show_sidebar = true;
+                    self.left_rail = LeftRailTab::Worktree;
+                }
+                BannerAction::GitPull => {
+                    if let (Some(sid), Some(r)) = (
+                        self.active_pane()
+                            .and_then(|pane| pane.session_id.map(|id| id.to_string())),
+                        self.rest.as_ref(),
+                    ) {
+                        self.git_dock.spawn_git_net_op(
+                            &self.rt,
+                            r.clone(),
+                            sid,
+                            1,
+                            "Pulling",
+                            self.git_tx.clone(),
+                            ctx.clone(),
+                        );
+                    }
+                }
+                BannerAction::GitPush => {
+                    if let (Some(sid), Some(r)) = (
+                        self.active_pane()
+                            .and_then(|pane| pane.session_id.map(|id| id.to_string())),
+                        self.rest.as_ref(),
+                    ) {
+                        self.git_dock.spawn_git_net_op(
+                            &self.rt,
+                            r.clone(),
+                            sid,
+                            2,
+                            "Pushing",
+                            self.git_tx.clone(),
+                            ctx.clone(),
+                        );
+                    }
+                }
+                BannerAction::ManageDevices => {
+                    self.settings.open_section(
+                        SettingsSection::Devices,
+                        &self.rt,
+                        self.rest.as_ref(),
+                        &self.settings_tx,
+                        ctx,
+                    );
+                }
+                BannerAction::Dismiss => {}
+            }
+        }
         if let Some((pid, accept)) = pending_hostkey
             && let Some(pane) = self.panes.get_mut(&pid)
         {
@@ -3392,20 +3649,35 @@ impl OxiditeApp {
         let mut revoke_tok: Option<String> = None;
 
         let sr = ctx.screen_rect();
-        let share_w = (sr.width() - 32.0).clamp(320.0, 440.0);
-        let share_h = (sr.height() - 36.0).clamp(260.0, 340.0);
+        egui::Area::new(egui::Id::new("oxidite-share-backdrop"))
+            .order(Order::Middle)
+            .fixed_pos(sr.min)
+            .show(ctx, |ui| {
+                let (bg_r, resp) = ui.allocate_exact_size(sr.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(bg_r, 0, Color32::from_rgba_unmultiplied(0, 0, 0, 150));
+                if resp.clicked() {
+                    self.share_modal.open = false;
+                }
+            });
+        if !self.share_modal.open {
+            return;
+        }
+        let share_w = (sr.width() - 32.0).clamp(340.0, 460.0);
+        let share_h = (sr.height() - 36.0).clamp(280.0, 360.0);
         egui::Window::new("Share session")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
+            .order(Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .fixed_size([share_w, share_h])
             .frame(
                 Frame::window(&ctx.style())
                     .fill(p.bg32())
-                    .stroke(Stroke::new(1.0_f32, p.mute32()))
-                    .corner_radius(CornerRadius::same(0))
-                    .inner_margin(Margin::same(20)),
+                    .stroke(Stroke::new(1.0_f32, p.line32()))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(22)),
             )
             .show(ctx, |ui| {
                 ui.label(

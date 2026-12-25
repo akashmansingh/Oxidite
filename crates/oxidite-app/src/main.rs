@@ -10,6 +10,7 @@ mod icons;
 mod input;
 mod linux_desktop;
 mod palette;
+mod project_banner;
 mod qr;
 mod settings_view;
 mod split_tree;

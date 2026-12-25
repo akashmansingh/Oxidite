@@ -1136,15 +1136,40 @@ impl SettingsViewState {
                             }
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                if !qr_state.disabled && ui.button("Copy Pairing Link").clicked() {
-                                    ctx.copy_text(qr_state.pair_url.clone());
-                                    self.status_banner =
-                                        Some((true, "Copied pairing link.".into()));
+                                if !qr_state.disabled {
+                                    let copy_btn = egui::Button::new(
+                                        RichText::new("Copy Pairing Link")
+                                            .strong()
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(0x0b, 0x0f, 0x14)),
+                                    )
+                                    .fill(accent)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(132.0, 28.0));
+                                    if ui.add(copy_btn).clicked() {
+                                        ctx.copy_text(qr_state.pair_url.clone());
+                                        self.status_banner =
+                                            Some((true, "Copied pairing link.".into()));
+                                    }
                                 }
-                                if ui.button("New QR Code").clicked() {
+                                let fresh_btn = egui::Button::new(
+                                    RichText::new("New QR Code").size(12.0).color(fg),
+                                )
+                                .fill(card_bg)
+                                .stroke(Stroke::new(1.0_f32, border))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(98.0, 28.0));
+                                if ui.add(fresh_btn).clicked() {
                                     issue_fresh = true;
                                 }
-                                if ui.button("Close QR").clicked() {
+                                let close_btn = egui::Button::new(
+                                    RichText::new("Close QR").size(12.0).color(fg_muted),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0_f32, border))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(78.0, 28.0));
+                                if ui.add(close_btn).clicked() {
                                     keep_qr = false;
                                     if !qr_state.disabled
                                         && let Some(r) = rest
@@ -1300,12 +1325,17 @@ impl SettingsViewState {
                     ("Oxidite Gateway running", st.gateway_running),
                 ] {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if ok { "[OK]" } else { "[..]" })
-                                .monospace()
-                                .color(if ok { ok_col } else { warn_col }),
+                        let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        ui.painter().circle_filled(
+                            dot_r.center(),
+                            4.0,
+                            if ok { ok_col } else { warn_col },
                         );
-                        ui.label(name);
+                        ui.label(RichText::new(name).size(12.5).color(if ok {
+                            ui.visuals().text_color()
+                        } else {
+                            fg_muted
+                        }));
                     });
                 }
                 if let Some(ref url) = st.tailscale_serve_url {

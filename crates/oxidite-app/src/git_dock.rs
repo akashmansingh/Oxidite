@@ -104,6 +104,7 @@ pub struct GitDockState {
     pub commit_menu_open: bool,
     pub commit_msg_focused: bool,
     pub loaded_session: Option<String>,
+    pub loaded_cwd: Option<String>,
     pub busy: bool,
     pub fetch_label: Option<&'static str>,
     pub changes: GitChangesResponse,
@@ -125,6 +126,7 @@ impl GitDockState {
     pub fn clear_for_session(&mut self, sid: Option<String>) {
         if self.loaded_session != sid {
             self.loaded_session = sid;
+            self.loaded_cwd = None;
             self.changes = GitChangesResponse::default();
             self.branches = GitBranchesResponse::default();
             self.history.clear();
@@ -137,6 +139,31 @@ impl GitDockState {
             self.selected_file_path = None;
             self.file_viewer.close();
             self.status_banner = None;
+        }
+    }
+
+    pub fn spawn_refresh_if_cwd_changed(
+        &mut self,
+        rt: &Runtime,
+        rest: RestClient,
+        session_id: String,
+        cwd: Option<String>,
+        tx: std_mpsc::Sender<GitDockEvent>,
+        ctx: egui::Context,
+    ) {
+        let session_changed = self.loaded_session.as_deref() != Some(session_id.as_str());
+        let cwd_changed = cwd.is_some() && self.loaded_cwd != cwd;
+        let tree_missing = self.fs_root.is_empty() && !self.busy;
+        if session_changed || cwd_changed || tree_missing {
+            if cwd_changed {
+                self.expanded_dirs.clear();
+                self.dir_children.clear();
+                self.loading_dirs.clear();
+                self.selected_diff_path = None;
+                self.diff_rows.clear();
+            }
+            self.loaded_cwd = cwd;
+            self.spawn_refresh(rt, rest, session_id, tx, ctx);
         }
     }
 
@@ -257,7 +284,13 @@ impl GitDockState {
                     self.history = l;
                 }
                 if let Ok(f) = files {
+                    if self.fs_root != f.root {
+                        self.expanded_dirs.clear();
+                        self.dir_children.clear();
+                        self.loading_dirs.clear();
+                    }
                     self.fs_root = f.root.clone();
+                    self.loaded_cwd = Some(f.root.clone());
                     self.dir_children.insert(f.root, f.entries);
                 }
             }
@@ -427,13 +460,15 @@ impl GitDockState {
             egui::UiBuilder::new().max_rect(rr.shrink2(Vec2::new(10.0, 0.0))),
             |ui| {
                 ui.horizontal_centered(|ui| {
+                    let short_root = crate::project_banner::abbreviate_home_path(&self.fs_root);
                     ui.label(
-                        RichText::new(&self.fs_root)
+                        RichText::new(short_root)
                             .monospace()
                             .strong()
                             .size(11.5)
                             .color(palette.fg32()),
-                    );
+                    )
+                    .on_hover_text(&self.fs_root);
                 });
             },
         );
@@ -1381,7 +1416,7 @@ impl GitDockState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn_git_net_op(
+    pub fn spawn_git_net_op(
         &mut self,
         rt: &Runtime,
         rest: RestClient,

@@ -3,7 +3,7 @@
 //! Renders visible + scrollback cells directly via batched `egui::Shape` primitives, keeping cell
 //! metric measurement cached across frames and syncing dynamic resize dimensions to the server.
 
-use crate::icons::{self, IconName};
+use crate::icons::IconAtlas;
 use crate::theme_sync::{resolve_vt_color, to_color32};
 use crate::web_themes::UiPalette;
 use eframe::egui::{
@@ -67,6 +67,7 @@ pub struct TerminalRenderOpts<'a> {
     pub detect_urls: bool,
     pub search_query: &'a str,
     pub palette: &'a UiPalette,
+    pub atlas: &'a IconAtlas,
 }
 
 #[derive(Debug, Default)]
@@ -746,7 +747,7 @@ impl TerminalCanvas {
 
         // Floating circular jumpTop / jumpBottom controls (.jump-btn in style.css)
         if let (Some(tr), Some(br)) = (top_resp, bot_resp) {
-            let draw_jump = |btn_rect: Rect, hovered: bool, icon_name: IconName| {
+            let draw_jump = |btn_rect: Rect, hovered: bool, tex: &egui::TextureHandle| {
                 let fill = if hovered {
                     opts.palette.bg3_32()
                 } else {
@@ -769,18 +770,18 @@ impl TerminalCanvas {
                 };
                 painter.circle_filled(btn_rect.center(), 15.0, fill);
                 painter.circle_stroke(btn_rect.center(), 15.0, Stroke::new(1.0_f32, stroke_col));
-                icons::draw_icon(
+                crate::icons::draw_tex_icon(
                     &painter,
-                    Rect::from_center_size(btn_rect.center(), Vec2::splat(15.0)),
-                    icon_name,
+                    Rect::from_center_size(btn_rect.center(), Vec2::splat(16.0)),
+                    tex,
                     fg_col,
                 );
             };
             if self.terminal.grid.scrollback_len() > 0 {
-                draw_jump(top_btn_rect, tr.hovered(), IconName::JumpTop);
+                draw_jump(top_btn_rect, tr.hovered(), &opts.atlas.jump_top);
             }
             if self.terminal.grid.display_offset() > 0 {
-                draw_jump(bot_btn_rect, br.hovered(), IconName::JumpBottom);
+                draw_jump(bot_btn_rect, br.hovered(), &opts.atlas.jump_bottom);
             }
         }
 
