@@ -141,11 +141,12 @@ if ($BuildMsi) {
         "build", $WxsPath,
         "-d", "Version=$MsiNumericVersion",
         "-d", "GatewayBinPath=$GatewayBuilt",
+        "-d", "AppBinPath=$AppBuilt",
         "-d", "ConsoleBinPath=$ConsoleBuilt",
         "-o", $MsiOut
     )
 
-    $AppIconPath = Join-Path $RepoRoot "crates\oxidite-console\icons\icon.ico"
+    $AppIconPath = Join-Path $RepoRoot "crates\oxidite-app\icons\icon.ico"
     if (Test-Path $AppIconPath) {
         $WixArgs += @("-d", "IconPath=$AppIconPath")
     }
