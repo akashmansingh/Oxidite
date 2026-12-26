@@ -1,6 +1,5 @@
 //! Standalone top ribbon bar (rail controls, flush sidebar toggle, scrollable tabs, actions, OS caption controls).
 
-use crate::core_state::LeftRailTab;
 use crate::design_system::{self, DesignTokens};
 use crate::icons::{self, IconAtlas, IconName};
 use crate::settings_view::SettingsSection;
@@ -10,7 +9,7 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, ScrollArea, Sense,
     Stroke, TextureHandle, Vec2,
 };
-use oxidite_client::LinkState;
+use oxidite_client::{LinkState, ShellProfileInfo};
 
 pub struct TabChipModel<'a> {
     pub title: &'a str,
@@ -25,13 +24,12 @@ pub struct TabChipModel<'a> {
 pub struct TopRibbonModel<'a> {
     pub show_sidebar: bool,
     pub focus_mode: bool,
-    pub left_rail: LeftRailTab,
-    pub side_w_last: f32,
     pub settings_open: bool,
     pub settings_section: SettingsSection,
     pub new_modal_open: bool,
     pub always_show_tabs: bool,
     pub tabs: &'a [TabChipModel<'a>],
+    pub shell_profiles: &'a [ShellProfileInfo],
     pub show_git_dock: bool,
     pub show_diff_pane: bool,
     pub active_tab_is_split: bool,
@@ -40,23 +38,25 @@ pub struct TopRibbonModel<'a> {
     pub composer_visible: bool,
     pub help_open: bool,
     pub rib_more_open: &'a mut bool,
+    pub profile_menu_open: &'a mut bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TopRibbonAction {
-    SetLeftRail(LeftRailTab),
     OpenSettings(SettingsSection),
     OpenNewSessionModal,
     ToggleSidebar,
     SelectTab(usize),
     CloseTab(usize),
     SpawnLocalTab,
+    SpawnShellProfile { id: String, label: String },
     ToggleFocusMode,
     ToggleHelp,
     ToggleComposer,
     ToggleGitDock,
     ToggleDiffPane,
     SplitHorizontal,
+    SplitVertical,
     OpenShare,
     NativeAttach,
     ToggleFind,
@@ -92,139 +92,8 @@ pub fn show_top_ribbon(
                     draw_macos_traffic_lights(ui, ctx, p, is_max);
                 }
 
-                // Left rail controls aligned flush over #side when visible
-                let rail_w = if model.show_sidebar && !model.focus_mode {
-                    let reserve = if cfg!(target_os = "macos") { 68.0 } else { 0.0 };
-                    (model.side_w_last - reserve).max(176.0)
-                } else {
-                    94.0
-                };
-
-                let (rail_r, _) = ui.allocate_exact_size(
-                    Vec2::new(rail_w, DesignTokens::TOP_RIBBON_H),
-                    Sense::hover(),
-                );
-                design_system::hairline_v(
-                    ui.painter(),
-                    rail_r.right(),
-                    tb_r.top(),
-                    tb_r.bottom(),
-                    p,
-                );
-                let rail_inner = Rect::from_min_max(
-                    Pos2::new(rail_r.left() + 8.0, rail_r.top()),
-                    Pos2::new(
-                        (rail_r.right() - 12.0).max(rail_r.left() + 16.0),
-                        rail_r.bottom(),
-                    ),
-                );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(rail_inner), |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if model.show_sidebar && !model.focus_mode {
-                            if icons::icon_button(
-                                ui,
-                                IconName::Sessions,
-                                Vec2::splat(28.0),
-                                15.0,
-                                model.left_rail == LeftRailTab::Workspaces,
-                                p,
-                                "Workspaces",
-                            )
-                            .clicked()
-                            {
-                                action =
-                                    Some(TopRibbonAction::SetLeftRail(LeftRailTab::Workspaces));
-                            }
-                            if icons::icon_button(
-                                ui,
-                                IconName::Folder,
-                                Vec2::splat(28.0),
-                                15.0,
-                                model.left_rail == LeftRailTab::Worktree,
-                                p,
-                                "Files / Worktree",
-                            )
-                            .clicked()
-                            {
-                                action = Some(TopRibbonAction::SetLeftRail(LeftRailTab::Worktree));
-                            }
-                            if icons::icon_button(
-                                ui,
-                                IconName::Devices,
-                                Vec2::splat(28.0),
-                                15.0,
-                                model.settings_open
-                                    && model.settings_section == SettingsSection::Devices,
-                                p,
-                                "Machines & paired devices",
-                            )
-                            .clicked()
-                            {
-                                action =
-                                    Some(TopRibbonAction::OpenSettings(SettingsSection::Devices));
-                            }
-
-                            // Draggable gap inside left rail
-                            let gap_w = (ui.available_width() - 68.0).max(0.0);
-                            if gap_w > 4.0 {
-                                let (_, drag_r) = ui.allocate_exact_size(
-                                    Vec2::new(gap_w, DesignTokens::TOP_RIBBON_H),
-                                    Sense::click_and_drag(),
-                                );
-                                if drag_r.drag_started() {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                                }
-                                if drag_r.double_clicked() {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
-                                        !is_max,
-                                    ));
-                                }
-                            }
-                        }
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if icons::bordered_plus_button(
-                                ui,
-                                icons::BoxedPlusStyle {
-                                    size: Vec2::splat(28.0),
-                                    fill: Color32::TRANSPARENT,
-                                    border: p.mute32(),
-                                    pressed: model.new_modal_open,
-                                },
-                                p,
-                                "New session (Alt+Shift+N)",
-                            )
-                            .clicked()
-                            {
-                                action = Some(TopRibbonAction::OpenNewSessionModal);
-                            }
-                            if icons::texture_icon_button(
-                                ui,
-                                setting_tex,
-                                icons::TextureIconStyle {
-                                    btn_size: Vec2::splat(28.0),
-                                    icon_px: 16.0,
-                                    pressed: model.settings_open
-                                        && model.settings_section == SettingsSection::Appearance,
-                                    tint_fg: true,
-                                },
-                                p,
-                                "Settings (Ctrl+,)",
-                            )
-                            .clicked()
-                            {
-                                action = Some(TopRibbonAction::OpenSettings(
-                                    SettingsSection::Appearance,
-                                ));
-                            }
-                        });
-                    });
-                });
-
-                // #sb sidebar toggle compartment right of left-rail seam (fills full compartment between hairlines on hover)
-                let sb_w = DesignTokens::SB_TOGGLE_W + 8.0;
+                // #sb sidebar toggle compartment at the very left of the ribbon (fills full cell between hairlines on hover)
+                let sb_w = DesignTokens::SB_TOGGLE_W + 6.0;
                 let (sb_cell, sb_resp) = ui.allocate_exact_size(
                     Vec2::new(sb_w, DesignTokens::TOP_RIBBON_H),
                     Sense::click(),
@@ -270,7 +139,9 @@ pub fn show_top_ribbon(
                     Pos2::new(tab_area_left, tb_r.top()),
                     Pos2::new(tab_area_right, tb_r.bottom()),
                 );
-                if let Some(tab_act) = show_tabbar_contents(ui, rest_rect, p, icon_atlas, model) {
+                if let Some(tab_act) =
+                    show_tabbar_contents(ui, rest_rect, p, icon_atlas, setting_tex, model)
+                {
                     action = Some(tab_act);
                 }
 
@@ -289,21 +160,25 @@ fn show_tabbar_contents(
     rest_rect: Rect,
     p: &UiPalette,
     icon_atlas: &IconAtlas,
+    setting_tex: &TextureHandle,
     model: &mut TopRibbonModel<'_>,
 ) -> Option<TopRibbonAction> {
     let mut action = None;
     let rib_more_id = ui.id().with("rib_more_btn");
+    let prof_menu_id = ui.id().with("shell_profile_dropdown");
     let mut rib_more_rect = Rect::NOTHING;
     let mut rib_more_clicked = false;
-    let compact_rib = rest_rect.width() < 700.0;
-    let rib_w = if compact_rib { 196.0_f32 } else { 356.0_f32 };
+    let mut prof_btn_rect = Rect::NOTHING;
+    let mut prof_btn_clicked = false;
+    let compact_rib = rest_rect.width() < 760.0;
+    let rib_w = if compact_rib { 234.0_f32 } else { 394.0_f32 };
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(rest_rect), |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
 
-            let tabs_w = (rest_rect.width() - rib_w).max(60.0);
-            let addtab_reserve = 36.0_f32;
+            let tabs_w = (rest_rect.width() - rib_w).max(80.0);
+            let addtab_reserve = 62.0_f32;
             let tabs_scroll_max = (tabs_w - addtab_reserve).max(20.0);
 
             ui.allocate_ui_with_layout(
@@ -518,7 +393,7 @@ fn show_tabbar_contents(
                         }
                     }
 
-                    // '+' addtab button (.addtab): square rounded bordered button
+                    // '+' addtab button (.addtab) + chevron profile selector beside it
                     ui.add_space(5.0);
                     if icons::bordered_plus_button(
                         ui,
@@ -534,6 +409,21 @@ fn show_tabbar_contents(
                     .clicked()
                     {
                         action = Some(TopRibbonAction::SpawnLocalTab);
+                    }
+                    ui.add_space(2.0);
+                    let prof_resp = icons::icon_button(
+                        ui,
+                        IconName::ChevronDown,
+                        Vec2::new(22.0, 28.0),
+                        12.0,
+                        *model.profile_menu_open,
+                        p,
+                        "Open shell profile (Ctrl+Alt+1..9) or Agent",
+                    );
+                    prof_btn_rect = prof_resp.rect;
+                    if prof_resp.clicked() {
+                        prof_btn_clicked = true;
+                        *model.profile_menu_open = !*model.profile_menu_open;
                     }
 
                     // Remaining empty space inside tabs_w is draggable titlebar area
@@ -555,10 +445,30 @@ fn show_tabbar_contents(
                 },
             );
 
-            // Right .rib cluster
+            // Right .rib cluster (Settings sits rightmost right beside OS caption controls)
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                ui.add_space(4.0);
+                ui.add_space(6.0);
+
+                if icons::texture_icon_button(
+                    ui,
+                    setting_tex,
+                    icons::TextureIconStyle {
+                        btn_size: Vec2::splat(30.0),
+                        icon_px: 16.0,
+                        pressed: model.settings_open
+                            && model.settings_section == SettingsSection::Appearance,
+                        tint_fg: true,
+                    },
+                    p,
+                    "Settings (Ctrl+,)",
+                )
+                .clicked()
+                {
+                    action = Some(TopRibbonAction::OpenSettings(SettingsSection::Appearance));
+                }
+
+                draw_rib_sep(ui, p);
 
                 if icons::icon_button(
                     ui,
@@ -703,6 +613,138 @@ fn show_tabbar_contents(
             });
         });
     });
+
+    if *model.profile_menu_open && prof_btn_rect != Rect::NOTHING {
+        let mut prof_act = None;
+        let menu_w = 276.0_f32;
+        let close_prof = crate::git_dock::show_shadow_menu(
+            ui.ctx(),
+            prof_menu_id,
+            crate::git_dock::ShadowMenuSpec {
+                anchor: Pos2::new(
+                    (prof_btn_rect.left() - 28.0)
+                        .min(ui.ctx().screen_rect().right() - menu_w - 8.0)
+                        .max(8.0),
+                    prof_btn_rect.bottom() + 4.0,
+                ),
+                width: menu_w,
+                anchor_bottom: false,
+            },
+            p,
+            |ui| {
+                if crate::git_dock::shadow_menu_row(
+                    ui,
+                    p,
+                    "New Session / Agent / SSH…",
+                    "Alt+Shift+N",
+                    model.new_modal_open,
+                ) {
+                    prof_act = Some(TopRibbonAction::OpenNewSessionModal);
+                }
+                if crate::git_dock::shadow_menu_row(
+                    ui,
+                    p,
+                    "New Default Terminal",
+                    "Ctrl+Shift+T",
+                    false,
+                ) {
+                    prof_act = Some(TopRibbonAction::SpawnLocalTab);
+                }
+
+                if !model.shell_profiles.is_empty() {
+                    ui.add_space(4.0);
+                    let sep_r = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover())
+                        .0;
+                    ui.painter()
+                        .rect_filled(sep_r, CornerRadius::ZERO, p.line32());
+                    ui.add_space(4.0);
+                    for prof in model.shell_profiles {
+                        let rw = ui.available_width();
+                        let (row_r, resp) =
+                            ui.allocate_exact_size(Vec2::new(rw, 28.0), Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter()
+                                .rect_filled(row_r, CornerRadius::same(6), p.bg3_32());
+                        }
+                        let ico_r = Rect::from_center_size(
+                            Pos2::new(row_r.left() + 14.0, row_r.center().y),
+                            Vec2::splat(16.0),
+                        );
+                        icons::draw_agent_badge(
+                            ui.painter(),
+                            ico_r,
+                            icon_atlas,
+                            None,
+                            Some(prof.kind.as_str()),
+                            false,
+                            p,
+                        );
+                        let lbl_col = if resp.hovered() {
+                            p.fg32()
+                        } else {
+                            UiPalette::mix(p.fg, p.mute, 0.15)
+                        };
+                        ui.painter().text(
+                            Pos2::new(ico_r.right() + 9.0, row_r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            &prof.label,
+                            egui::FontId::proportional(12.5),
+                            lbl_col,
+                        );
+                        if let Some(ref sc) = prof.shortcut {
+                            ui.painter().text(
+                                Pos2::new(row_r.right() - 8.0, row_r.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                sc,
+                                egui::FontId::monospace(10.5),
+                                p.mute32(),
+                            );
+                        }
+                        if resp.clicked() {
+                            prof_act = Some(TopRibbonAction::SpawnShellProfile {
+                                id: prof.id.clone(),
+                                label: prof.label.clone(),
+                            });
+                        }
+                    }
+                }
+
+                ui.add_space(4.0);
+                let sep_r2 = ui
+                    .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover())
+                    .0;
+                ui.painter()
+                    .rect_filled(sep_r2, CornerRadius::ZERO, p.line32());
+                ui.add_space(4.0);
+                if crate::git_dock::shadow_menu_row(
+                    ui,
+                    p,
+                    "Split Terminal Right",
+                    "Ctrl+Shift+D",
+                    false,
+                ) {
+                    prof_act = Some(TopRibbonAction::SplitHorizontal);
+                }
+                if crate::git_dock::shadow_menu_row(
+                    ui,
+                    p,
+                    "Split Terminal Down",
+                    "Ctrl+Shift+E",
+                    false,
+                ) {
+                    prof_act = Some(TopRibbonAction::SplitVertical);
+                }
+            },
+        );
+        if prof_act.is_some() || (close_prof && !prof_btn_clicked) {
+            *model.profile_menu_open = false;
+        }
+        if let Some(act) = prof_act {
+            action = Some(act);
+        }
+    }
 
     if compact_rib && *model.rib_more_open && rib_more_rect != Rect::NOTHING {
         let mut menu_act = None;

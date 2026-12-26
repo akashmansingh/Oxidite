@@ -6,11 +6,11 @@
 
 use crate::blocks::{BlockMeta, CommandBlockList};
 use crate::composer::{ComposerContext, ComposerEvent, ComposerState};
-use crate::core_state::{ActivityItem, LeftRailTab, ShareModalState};
+use crate::core_state::{ActivityItem, ShareModalState};
 use crate::design_system;
 use crate::diff_pane::{self, FileViewMode, FileViewerState};
 use crate::git_dock::{GitDockEvent, GitDockState};
-use crate::icons::IconAtlas;
+use crate::icons::{self, IconAtlas, IconName};
 use crate::overlays::{self, StatusBarModel};
 use crate::settings_view::SettingsSection;
 use crate::split_tree::{PaneId, SplitAxis, SplitNode};
@@ -24,7 +24,7 @@ use eframe::egui::{
 use image::{ImageBuffer, Rgba, RgbaImage};
 use oxidite_client::{
     CompletionItem, FsReadResponse, GitBranchesResponse, GitChangesResponse, GitCommitSummary,
-    GitFileChange, LinkState, ProjectReport,
+    GitFileChange, LinkState, ProjectReport, ShellProfileInfo,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
@@ -481,16 +481,53 @@ fn draw_sample_left_sidebar(
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let (hr, _) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+                    ui.painter().rect_filled(hr, 0, p.bg2_32());
                     design_system::hairline_h(ui.painter(), hr, hr.bottom(), p);
                     ui.scope_builder(
-                        egui::UiBuilder::new().max_rect(hr.shrink2(Vec2::new(12.0, 0.0))),
+                        egui::UiBuilder::new().max_rect(hr.shrink2(Vec2::new(8.0, 0.0))),
                         |ui| {
                             ui.horizontal_centered(|ui| {
-                                ui.label(
-                                    RichText::new("Workspaces")
-                                        .font(theme_sync::font_bold(14.0))
-                                        .color(p.fg32()),
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let _ = icons::icon_button(
+                                    ui,
+                                    IconName::Sessions,
+                                    Vec2::splat(26.0),
+                                    15.0,
+                                    true,
+                                    p,
+                                    "Workspaces",
                                 );
+                                let _ = icons::icon_button(
+                                    ui,
+                                    IconName::Folder,
+                                    Vec2::splat(26.0),
+                                    15.0,
+                                    false,
+                                    p,
+                                    "Files / Worktree",
+                                );
+                                let _ = icons::icon_button(
+                                    ui,
+                                    IconName::Devices,
+                                    Vec2::splat(26.0),
+                                    15.0,
+                                    false,
+                                    p,
+                                    "Machines & paired devices",
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let _ = icons::bordered_plus_button(
+                                        ui,
+                                        icons::BoxedPlusStyle {
+                                            size: Vec2::splat(26.0),
+                                            fill: Color32::TRANSPARENT,
+                                            border: p.mute32(),
+                                            pressed: false,
+                                        },
+                                        p,
+                                        "New session",
+                                    );
+                                });
                             });
                         },
                     );
@@ -533,8 +570,49 @@ fn encode_test_png_banner() -> Vec<u8> {
     buf.into_inner()
 }
 
+fn sample_shell_profiles() -> Vec<ShellProfileInfo> {
+    vec![
+        ShellProfileInfo {
+            id: "pwsh".into(),
+            label: "PowerShell".into(),
+            kind: "powershell".into(),
+            shortcut: Some("Ctrl+Alt+1".into()),
+            is_default: true,
+        },
+        ShellProfileInfo {
+            id: "cmd".into(),
+            label: "Command Prompt".into(),
+            kind: "cmd".into(),
+            shortcut: Some("Ctrl+Alt+2".into()),
+            is_default: false,
+        },
+        ShellProfileInfo {
+            id: "git-bash".into(),
+            label: "Git Bash".into(),
+            kind: "bash".into(),
+            shortcut: Some("Ctrl+Alt+3".into()),
+            is_default: false,
+        },
+        ShellProfileInfo {
+            id: "wsl:Ubuntu".into(),
+            label: "Ubuntu".into(),
+            kind: "ubuntu".into(),
+            shortcut: Some("Ctrl+Alt+4".into()),
+            is_default: false,
+        },
+        ShellProfileInfo {
+            id: "wsl:kali-linux".into(),
+            label: "kali-linux".into(),
+            kind: "kali".into(),
+            shortcut: Some("Ctrl+Alt+5".into()),
+            is_default: false,
+        },
+    ]
+}
+
 pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
     let activity = sample_activity_log();
+    let sample_profs = sample_shell_profiles();
     let (_comp_tx, _) = std_mpsc::channel::<ComposerEvent>();
     let (comp_tx, _comp_rx) = std_mpsc::channel::<ComposerEvent>();
     let (git_tx, _git_rx) = std_mpsc::channel::<GitDockEvent>();
@@ -544,16 +622,16 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
             let p = web_themes::palette_by_id("onyx");
             Ok(render_headless_ui(p, |ctx, assets| {
                 let mut rib_more = false;
+                let mut prof_menu = false;
                 let mut model = TopRibbonModel {
                     show_sidebar: true,
                     focus_mode: false,
-                    left_rail: LeftRailTab::Workspaces,
-                    side_w_last: 240.0,
                     settings_open: false,
                     settings_section: SettingsSection::Appearance,
                     new_modal_open: false,
                     always_show_tabs: true,
                     tabs: &[],
+                    shell_profiles: &sample_profs,
                     show_git_dock: false,
                     show_diff_pane: false,
                     active_tab_is_split: false,
@@ -562,6 +640,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     composer_visible: true,
                     help_open: false,
                     rib_more_open: &mut rib_more,
+                    profile_menu_open: &mut prof_menu,
                 };
                 let _ = top_ribbon::show_top_ribbon(
                     ctx,
@@ -632,16 +711,16 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         is_ssh: true,
                     },
                 ];
+                let mut prof_menu = false;
                 let mut model = TopRibbonModel {
                     show_sidebar: true,
                     focus_mode: false,
-                    left_rail: LeftRailTab::Workspaces,
-                    side_w_last: 240.0,
                     settings_open: false,
                     settings_section: SettingsSection::Appearance,
                     new_modal_open: false,
                     always_show_tabs: true,
                     tabs: &chips,
+                    shell_profiles: &sample_profs,
                     show_git_dock: true,
                     show_diff_pane: false,
                     active_tab_is_split: false,
@@ -650,6 +729,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     composer_visible: true,
                     help_open: false,
                     rib_more_open: &mut rib_more,
+                    profile_menu_open: &mut prof_menu,
                 };
                 let _ = top_ribbon::show_top_ribbon(
                     ctx,
@@ -787,16 +867,16 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     shell_kind: Some("bash"),
                     is_ssh: false,
                 }];
+                let mut prof_menu = false;
                 let mut model = TopRibbonModel {
                     show_sidebar: false,
                     focus_mode: false,
-                    left_rail: LeftRailTab::Workspaces,
-                    side_w_last: 240.0,
                     settings_open: false,
                     settings_section: SettingsSection::Appearance,
                     new_modal_open: false,
                     always_show_tabs: true,
                     tabs: &chips,
+                    shell_profiles: &sample_profs,
                     show_git_dock: false,
                     show_diff_pane: false,
                     active_tab_is_split: false,
@@ -805,6 +885,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     composer_visible: true,
                     help_open: false,
                     rib_more_open: &mut rib_more,
+                    profile_menu_open: &mut prof_menu,
                 };
                 let _ = top_ribbon::show_top_ribbon(
                     ctx,
@@ -915,6 +996,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     seeded_img = true;
                 }
                 let mut rib_more = false;
+                let mut prof_menu = false;
                 let chips = [TabChipModel {
                     title: "Oxidite",
                     link: LinkState::Connected,
@@ -927,13 +1009,12 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                 let mut model = TopRibbonModel {
                     show_sidebar: false,
                     focus_mode: false,
-                    left_rail: LeftRailTab::Workspaces,
-                    side_w_last: 240.0,
                     settings_open: false,
                     settings_section: SettingsSection::Appearance,
                     new_modal_open: false,
                     always_show_tabs: true,
                     tabs: &chips,
+                    shell_profiles: &sample_profs,
                     show_git_dock: true,
                     show_diff_pane: true,
                     active_tab_is_split: false,
@@ -942,6 +1023,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     composer_visible: true,
                     help_open: false,
                     rib_more_open: &mut rib_more,
+                    profile_menu_open: &mut prof_menu,
                 };
                 let _ = top_ribbon::show_top_ribbon(
                     ctx,
@@ -1044,25 +1126,25 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
             };
             Ok(render_headless_ui(p, |ctx, assets| {
                 let mut rib_more = false;
+                let mut prof_menu = false;
                 let chips = [TabChipModel {
                     title: "Oxidite (split)",
                     link: LinkState::Connected,
                     is_active: true,
                     is_split: true,
                     active_agent: None,
-                    shell_kind: Some("zsh"),
+                    shell_kind: Some("ubuntu"),
                     is_ssh: false,
                 }];
                 let mut model = TopRibbonModel {
                     show_sidebar: false,
                     focus_mode: false,
-                    left_rail: LeftRailTab::Workspaces,
-                    side_w_last: 240.0,
                     settings_open: false,
                     settings_section: SettingsSection::Appearance,
                     new_modal_open: false,
                     always_show_tabs: true,
                     tabs: &chips,
+                    shell_profiles: &sample_profs,
                     show_git_dock: false,
                     show_diff_pane: false,
                     active_tab_is_split: true,
@@ -1071,6 +1153,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     composer_visible: true,
                     help_open: false,
                     rib_more_open: &mut rib_more,
+                    profile_menu_open: &mut prof_menu,
                 };
                 let _ = top_ribbon::show_top_ribbon(
                     ctx,
@@ -1225,16 +1308,16 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
             };
             Ok(render_headless_ui(p, |ctx, assets| {
                 let mut rib_more = false;
+                let mut prof_menu = false;
                 let mut model = TopRibbonModel {
                     show_sidebar: true,
                     focus_mode: false,
-                    left_rail: LeftRailTab::Workspaces,
-                    side_w_last: 240.0,
                     settings_open: false,
                     settings_section: SettingsSection::Appearance,
                     new_modal_open: false,
                     always_show_tabs: true,
                     tabs: &[],
+                    shell_profiles: &sample_profs,
                     show_git_dock: false,
                     show_diff_pane: false,
                     active_tab_is_split: false,
@@ -1243,6 +1326,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     composer_visible: true,
                     help_open: false,
                     rib_more_open: &mut rib_more,
+                    profile_menu_open: &mut prof_menu,
                 };
                 let _ = top_ribbon::show_top_ribbon(
                     ctx,
