@@ -7,6 +7,33 @@ use oxidite_client::LinkState;
 use oxidite_proto::{HostKeyStatus, SessionState};
 use oxidite_vt::{Color, Cursor, CursorShape, Terminal};
 
+/// Physical/overlay transport backing a gateway endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTransport {
+    /// Local loopback on the gateway machine.
+    Loopback,
+    /// Android USB cable via `adb reverse`.
+    UsbAdb,
+    /// USB tethering / RNDIS / Personal Hotspot.
+    UsbTether,
+    /// Same Wi-Fi / LAN.
+    Lan,
+    /// Private Tailscale endpoint.
+    Tailscale,
+}
+
+impl From<oxidite_client::TransportKind> for FfiTransport {
+    fn from(t: oxidite_client::TransportKind) -> Self {
+        match t {
+            oxidite_client::TransportKind::Loopback => Self::Loopback,
+            oxidite_client::TransportKind::UsbAdb => Self::UsbAdb,
+            oxidite_client::TransportKind::UsbTether => Self::UsbTether,
+            oxidite_client::TransportKind::Lan => Self::Lan,
+            oxidite_client::TransportKind::Tailscale => Self::Tailscale,
+        }
+    }
+}
+
 /// Terminal cell foreground/background color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiColor {
