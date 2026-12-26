@@ -2545,7 +2545,6 @@ impl OxiditeApp {
                     title,
                     link: fp.map_or(LinkState::Closed, |pane| pane.link),
                     is_active: idx == self.core.active_tab,
-                    is_split: tab.tree.leaf_count() > 1,
                     active_agent: fp.and_then(|pane| pane.active_agent.as_deref()),
                     shell_kind: fp.and_then(|pane| pane.shell_kind.as_deref()),
                     is_ssh: fp.is_some_and(|pane| pane.is_ssh),

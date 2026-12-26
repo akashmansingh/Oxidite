@@ -15,7 +15,6 @@ pub struct TabChipModel<'a> {
     pub title: &'a str,
     pub link: LinkState,
     pub is_active: bool,
-    pub is_split: bool,
     pub active_agent: Option<&'a str>,
     pub shell_kind: Option<&'a str>,
     pub is_ssh: bool,
@@ -205,7 +204,7 @@ fn show_tabbar_contents(
                                         ui.horizontal_centered(|ui| {
                                             ui.spacing_mut().item_spacing.x = 0.0;
                                             for (idx, tab) in model.tabs.iter().enumerate() {
-                                                let top_col = match tab.link {
+                                                let bar_col = match tab.link {
                                                     LinkState::Connected => p.acc32(),
                                                     LinkState::Retrying { .. }
                                                     | LinkState::Connecting => p.warn32(),
@@ -247,20 +246,6 @@ fn show_tabbar_contents(
                                                     ui.painter().rect_filled(t_rect, 0, p.bg32());
                                                     ui.painter().rect_filled(
                                                         Rect::from_min_size(
-                                                            t_rect.min,
-                                                            Vec2::new(t_rect.width(), 2.0),
-                                                        ),
-                                                        0,
-                                                        top_col,
-                                                    );
-                                                } else if body_resp.hovered()
-                                                    || close_resp.hovered()
-                                                {
-                                                    ui.painter().rect_filled(t_rect, 0, p.bg3_32());
-                                                }
-                                                if tab.is_split {
-                                                    ui.painter().rect_filled(
-                                                        Rect::from_min_size(
                                                             Pos2::new(
                                                                 t_rect.left(),
                                                                 t_rect.bottom() - 2.0,
@@ -268,8 +253,12 @@ fn show_tabbar_contents(
                                                             Vec2::new(t_rect.width(), 2.0),
                                                         ),
                                                         0,
-                                                        p.acc2_32(),
+                                                        bar_col,
                                                     );
+                                                } else if body_resp.hovered()
+                                                    || close_resp.hovered()
+                                                {
+                                                    ui.painter().rect_filled(t_rect, 0, p.bg3_32());
                                                 }
                                                 design_system::hairline_v(
                                                     ui.painter(),
