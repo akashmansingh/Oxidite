@@ -65,8 +65,10 @@ pub fn show_split_pane_chrome(
     atlas: &IconAtlas,
     spec: SplitPaneChromeSpec<'_>,
 ) -> SplitPaneChromeOut {
-    const HDR_H: f32 = 26.0;
-    let card_rect = spec.rect.shrink(3.0);
+    let margin_x = (spec.rect.width() * 0.08).min(3.0);
+    let margin_y = (spec.rect.height() * 0.08).min(3.0);
+    let card_rect = spec.rect.shrink2(Vec2::new(margin_x, margin_y));
+    let hdr_h = 26.0_f32.min((card_rect.height() * 0.4).max(16.0));
     let radius = CornerRadius::same(7);
     let border_col = if spec.is_active {
         p.acc32()
@@ -81,7 +83,7 @@ pub fn show_split_pane_chrome(
         card_rect.min,
         Pos2::new(
             card_rect.right(),
-            (card_rect.top() + HDR_H).min(card_rect.bottom()),
+            (card_rect.top() + hdr_h).min(card_rect.bottom()),
         ),
     );
     let hdr_radius = CornerRadius {
@@ -93,12 +95,16 @@ pub fn show_split_pane_chrome(
     ui.painter().rect_filled(hdr_rect, hdr_radius, p.bg2_32());
     design_system::hairline_h(ui.painter(), hdr_rect, hdr_rect.bottom(), p);
 
+    let inner_bottom = (card_rect.bottom() - 1.5).max(hdr_rect.bottom() + 1.0);
     let mut out = SplitPaneChromeOut {
         inner_rect: Rect::from_min_max(
-            Pos2::new(card_rect.left() + 1.5, hdr_rect.bottom() + 1.0),
             Pos2::new(
-                (card_rect.right() - 1.5).max(card_rect.left() + 20.0),
-                (card_rect.bottom() - 1.5).max(hdr_rect.bottom() + 8.0),
+                (card_rect.left() + 1.5).min(card_rect.right()),
+                hdr_rect.bottom().min(inner_bottom),
+            ),
+            Pos2::new(
+                (card_rect.right() - 1.5).max(card_rect.left()),
+                inner_bottom,
             ),
         ),
         clicked_focus: false,
@@ -662,6 +668,10 @@ pub fn show_help_modal(ctx: &egui::Context, p: &UiPalette, help_open: &mut bool)
             for (keys, desc) in [
                 ("Ctrl+K / Ctrl+Shift+P", "Command palette"),
                 ("Alt+Shift+N / Ctrl+Shift+T", "New session / Quick shell"),
+                (
+                    "Ctrl+Alt+1..9",
+                    "Open shell profile (PowerShell, CMD, WSL…)",
+                ),
                 ("Ctrl+Shift+D / Alt+Shift+D", "Split terminal right"),
                 ("Ctrl+Shift+E / Alt+Shift+S", "Split terminal down"),
                 ("Ctrl+Shift+F", "Search scrollback"),

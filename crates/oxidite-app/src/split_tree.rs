@@ -159,15 +159,17 @@ impl SplitNode {
                 let ratio = ratio.clamp(0.15, 0.85);
                 match axis {
                     SplitAxis::Horizontal => {
-                        let usable = (rect.width() - gap).max(20.0);
-                        let w1 = (usable * ratio).round();
-                        let r1 =
-                            Rect::from_min_max(rect.min, Pos2::new(rect.min.x + w1, rect.max.y));
+                        let eff_gap = gap.min((rect.width() - 2.0).max(0.0));
+                        let usable = (rect.width() - eff_gap).max(0.0);
+                        let w1 = (usable * ratio).round().clamp(0.0, usable);
+                        let div_x1 = (rect.min.x + w1).clamp(rect.min.x, rect.max.x);
+                        let div_x2 = (div_x1 + eff_gap).clamp(div_x1, rect.max.x);
+                        let r1 = Rect::from_min_max(rect.min, Pos2::new(div_x1, rect.max.y));
                         let div = Rect::from_min_max(
-                            Pos2::new(r1.max.x, rect.min.y),
-                            Pos2::new((r1.max.x + gap).min(rect.max.x), rect.max.y),
+                            Pos2::new(div_x1, rect.min.y),
+                            Pos2::new(div_x2, rect.max.y),
                         );
-                        let r2 = Rect::from_min_max(Pos2::new(div.max.x, rect.min.y), rect.max);
+                        let r2 = Rect::from_min_max(Pos2::new(div_x2, rect.min.y), rect.max);
                         dividers_out.push(DividerRect {
                             path_id,
                             axis: *axis,
@@ -175,19 +177,33 @@ impl SplitNode {
                             span_len: rect.width().max(1.0),
                             rect: div,
                         });
-                        first.layout(r1, path_id * 2 + 1, gap, panes_out, dividers_out);
-                        second.layout(r2, path_id * 2 + 2, gap, panes_out, dividers_out);
+                        first.layout(
+                            r1,
+                            path_id.wrapping_mul(2).wrapping_add(1),
+                            gap,
+                            panes_out,
+                            dividers_out,
+                        );
+                        second.layout(
+                            r2,
+                            path_id.wrapping_mul(2).wrapping_add(2),
+                            gap,
+                            panes_out,
+                            dividers_out,
+                        );
                     }
                     SplitAxis::Vertical => {
-                        let usable = (rect.height() - gap).max(20.0);
-                        let h1 = (usable * ratio).round();
-                        let r1 =
-                            Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + h1));
+                        let eff_gap = gap.min((rect.height() - 2.0).max(0.0));
+                        let usable = (rect.height() - eff_gap).max(0.0);
+                        let h1 = (usable * ratio).round().clamp(0.0, usable);
+                        let div_y1 = (rect.min.y + h1).clamp(rect.min.y, rect.max.y);
+                        let div_y2 = (div_y1 + eff_gap).clamp(div_y1, rect.max.y);
+                        let r1 = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, div_y1));
                         let div = Rect::from_min_max(
-                            Pos2::new(rect.min.x, r1.max.y),
-                            Pos2::new(rect.max.x, (r1.max.y + gap).min(rect.max.y)),
+                            Pos2::new(rect.min.x, div_y1),
+                            Pos2::new(rect.max.x, div_y2),
                         );
-                        let r2 = Rect::from_min_max(Pos2::new(rect.min.x, div.max.y), rect.max);
+                        let r2 = Rect::from_min_max(Pos2::new(rect.min.x, div_y2), rect.max);
                         dividers_out.push(DividerRect {
                             path_id,
                             axis: *axis,
@@ -195,8 +211,20 @@ impl SplitNode {
                             span_len: rect.height().max(1.0),
                             rect: div,
                         });
-                        first.layout(r1, path_id * 2 + 1, gap, panes_out, dividers_out);
-                        second.layout(r2, path_id * 2 + 2, gap, panes_out, dividers_out);
+                        first.layout(
+                            r1,
+                            path_id.wrapping_mul(2).wrapping_add(1),
+                            gap,
+                            panes_out,
+                            dividers_out,
+                        );
+                        second.layout(
+                            r2,
+                            path_id.wrapping_mul(2).wrapping_add(2),
+                            gap,
+                            panes_out,
+                            dividers_out,
+                        );
                     }
                 }
             }
@@ -215,8 +243,15 @@ impl SplitNode {
                 *ratio = new_ratio.clamp(0.15, 0.85);
                 return true;
             }
-            return first.set_ratio_at_path(cur_path * 2 + 1, target_path, new_ratio)
-                || second.set_ratio_at_path(cur_path * 2 + 2, target_path, new_ratio);
+            return first.set_ratio_at_path(
+                cur_path.wrapping_mul(2).wrapping_add(1),
+                target_path,
+                new_ratio,
+            ) || second.set_ratio_at_path(
+                cur_path.wrapping_mul(2).wrapping_add(2),
+                target_path,
+                new_ratio,
+            );
         }
         false
     }
@@ -254,5 +289,44 @@ mod tests {
         let mut rem = Vec::new();
         next.collect_leaves(&mut rem);
         assert_eq!(rem, vec![1, 3]);
+    }
+
+    #[test]
+    fn deep_splits_across_displays_never_overflow_or_invert_rects() {
+        let mut root = SplitNode::Leaf(1);
+        for (i, next_id) in (0..80).zip(2_u64..) {
+            let axis = if i % 2 == 0 {
+                SplitAxis::Horizontal
+            } else {
+                SplitAxis::Vertical
+            };
+            assert!(root.split_leaf(next_id - 1, next_id, axis));
+        }
+        assert_eq!(root.leaf_count(), 81);
+        for (w, h) in [(800.0, 480.0), (1366.0, 768.0), (7680.0, 4320.0)] {
+            let mut panes = Vec::new();
+            let mut divs = Vec::new();
+            root.layout(
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(w, h)),
+                1,
+                4.0,
+                &mut panes,
+                &mut divs,
+            );
+            assert_eq!(panes.len(), 81);
+            for (_, r) in panes {
+                assert!(
+                    r.min.x <= r.max.x && r.min.y <= r.max.y,
+                    "inverted pane rect {r:?}"
+                );
+            }
+            for d in divs {
+                assert!(
+                    d.rect.min.x <= d.rect.max.x && d.rect.min.y <= d.rect.max.y,
+                    "inverted divider rect {:?}",
+                    d.rect
+                );
+            }
+        }
     }
 }

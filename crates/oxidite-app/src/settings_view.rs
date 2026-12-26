@@ -1892,6 +1892,14 @@ fn show_appearance_cards(
     changed |= setting_card(
         ui,
         p,
+        "Show project banner",
+        "Display the welcome banner, quick commands, and repo summary inside panes.",
+        96.0,
+        |ui| pill_toggle(ui, p, &mut prefs.show_project_banner),
+    );
+    changed |= setting_card(
+        ui,
+        p,
         "Position of newly created tabs",
         "Specifies where new tabs appear in the tab row.",
         176.0,
@@ -2057,6 +2065,7 @@ fn show_interaction_cards(
 fn show_shortcuts_section(ui: &mut egui::Ui, p: &UiPalette) {
     let items = [
         ("New Session (Local / SSH)", "Ctrl+Shift+T / Alt+Shift+N"),
+        ("Open Shell Profile (1–9)", "Ctrl+Alt+1 .. Ctrl+Alt+9"),
         ("Split Terminal Right", "Ctrl+Shift+D / Alt+Shift+D"),
         ("Split Terminal Down", "Ctrl+Shift+E / Alt+Shift+S"),
         ("Search Scrollback", "Ctrl+Shift+F"),

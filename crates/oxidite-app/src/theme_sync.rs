@@ -40,6 +40,7 @@ pub struct DesktopPrefs {
     pub snap_to_grid: bool,
     pub ctrl_scroll_zoom: bool,
     pub detect_urls: bool,
+    pub show_project_banner: bool,
 }
 
 impl Default for DesktopPrefs {
@@ -68,6 +69,7 @@ impl Default for DesktopPrefs {
             snap_to_grid: true,
             ctrl_scroll_zoom: true,
             detect_urls: true,
+            show_project_banner: false,
         }
     }
 }
@@ -138,6 +140,7 @@ impl DesktopPrefs {
             snap_to_grid: self.snap_to_grid,
             ctrl_scroll_zoom: self.ctrl_scroll_zoom,
             detect_urls: self.detect_urls,
+            show_project_banner: self.show_project_banner,
         }
     }
 
@@ -165,6 +168,7 @@ impl DesktopPrefs {
         self.snap_to_grid = dto.snap_to_grid;
         self.ctrl_scroll_zoom = dto.ctrl_scroll_zoom;
         self.detect_urls = dto.detect_urls;
+        self.show_project_banner = dto.show_project_banner;
         *self = self.clone().sanitized();
     }
 }
