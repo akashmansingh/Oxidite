@@ -10,7 +10,6 @@ pub mod cluster_adoption;
 pub mod complete_api;
 pub mod device_connections;
 pub mod devices;
-pub mod embedded_web;
 pub mod git_api;
 pub mod git_network;
 pub mod lease_keeper;
@@ -302,7 +301,6 @@ pub fn create_app(state: AppState) -> Router {
         .nest("/api/v1", api_routes())
         .nest("/api", api_routes())
         .route("/ws", get(ws::ws_handler))
-        .fallback(embedded_web::serve_embedded_web)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             route_metrics_middleware,

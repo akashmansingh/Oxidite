@@ -88,12 +88,6 @@ async fn console_html_nodes_and_session_suspend_kill_endpoints() {
         axum::serve(listener, create_app(state)).await.unwrap();
     });
 
-    // 1. GET /console serves embedded console.html with no-cache
-    let (status, headers, body) = http_request(addr, "GET", "/console", None).await;
-    assert_eq!(status, 200);
-    assert!(headers.contains("cache-control: no-cache"));
-    assert!(body.contains("Oxidite Console"));
-
     // 2. GET /api/nodes enforces auth and returns self node info
     let (status, _, _) = http_request(addr, "GET", "/api/nodes", None).await;
     assert_eq!(status, 401);
