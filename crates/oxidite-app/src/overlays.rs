@@ -1,6 +1,6 @@
 //! Standalone overlay, status bar, empty stage, activity rail, and modal UI components.
 
-use crate::core_state::{ActivityItem, ShareModalState};
+use crate::core_state::ActivityItem;
 use crate::design_system::{self, DesignTokens};
 use crate::icons::{self, IconAtlas};
 use crate::theme_sync;
@@ -29,12 +29,6 @@ pub struct StatusBarModel<'a> {
 pub enum StatusBarAction {
     ReclaimControl,
     ZoomReset,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ShareModalAction {
-    Create,
-    Revoke(String),
 }
 
 /// Configuration for drawing Waveterminal-style rounded split-pane chrome.
@@ -480,146 +474,6 @@ pub fn show_activity_sidebar(
             }
         });
     focus_sid
-}
-
-/// Renders the Share Session modal dialog and returns any user-triggered async operation.
-pub fn show_share_modal(
-    ctx: &egui::Context,
-    p: &UiPalette,
-    state: &mut ShareModalState,
-    can_generate: bool,
-) -> Option<ShareModalAction> {
-    if !state.open {
-        return None;
-    }
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        state.open = false;
-        return None;
-    }
-    let mut close = false;
-    let mut create_now = false;
-    let mut revoke_tok: Option<String> = None;
-
-    let sr = ctx.screen_rect();
-    egui::Area::new(egui::Id::new("oxidite-share-backdrop"))
-        .order(Order::Middle)
-        .fixed_pos(sr.min)
-        .show(ctx, |ui| {
-            let (bg_r, resp) = ui.allocate_exact_size(sr.size(), Sense::click());
-            ui.painter()
-                .rect_filled(bg_r, 0, Color32::from_rgba_unmultiplied(0, 0, 0, 150));
-            if resp.clicked() {
-                state.open = false;
-            }
-        });
-    if !state.open {
-        return None;
-    }
-    let share_w = (sr.width() - 32.0).clamp(340.0, 460.0);
-    let share_h = (sr.height() - 36.0).clamp(280.0, 360.0);
-    egui::Window::new("Share session")
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .order(Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .fixed_size([share_w, share_h])
-        .frame(
-            Frame::window(&ctx.style())
-                .fill(p.bg32())
-                .stroke(Stroke::new(1.0_f32, p.line32()))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(22)),
-        )
-        .show(ctx, |ui| {
-            ui.label(
-                RichText::new("Share session")
-                    .strong()
-                    .size(19.0)
-                    .color(p.fg32()),
-            );
-            ui.label(
-                RichText::new(
-                    "Generate a scoped, expiring share link. Viewers cannot type or run commands.",
-                )
-                .size(12.5)
-                .color(p.mute32()),
-            );
-            ui.add_space(10.0);
-
-            ui.horizontal(|ui| {
-                ui.label("Permission:");
-                ui.selectable_value(&mut state.mode, "viewer".into(), "Viewer (read-only)");
-                ui.selectable_value(&mut state.mode, "writer".into(), "Writer (interactive)");
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("Expires:");
-                ui.selectable_value(&mut state.ttl_secs, 600, "10 min");
-                ui.selectable_value(&mut state.ttl_secs, 3600, "1 hour");
-                ui.selectable_value(&mut state.ttl_secs, 86400, "24 hours");
-            });
-            ui.add_space(10.0);
-
-            if let Some(ref err) = state.error {
-                ui.label(RichText::new(err).color(p.delbar32()));
-                ui.add_space(6.0);
-            }
-
-            ScrollArea::vertical()
-                .id_salt("share-links-list")
-                .max_height(130.0)
-                .show(ui, |ui| {
-                    for (tok, summary, ttl) in &state.shares {
-                        Frame::new()
-                            .fill(p.bg2_32())
-                            .stroke(Stroke::new(1.0_f32, p.line32()))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{summary} ({ttl}s)"))
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(p.fg32()),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("Revoke").clicked() {
-                                            revoke_tok = Some(tok.clone());
-                                        }
-                                    });
-                                });
-                            });
-                        ui.add_space(4.0);
-                    }
-                });
-
-            ui.add_space(10.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let gen_btn =
-                    egui::Button::new(RichText::new("Generate link").strong().color(p.bg32()))
-                        .fill(p.fg32());
-                if ui
-                    .add_enabled(can_generate && !state.busy, gen_btn)
-                    .clicked()
-                {
-                    create_now = true;
-                }
-                if ui.button("Close").clicked() {
-                    close = true;
-                }
-            });
-        });
-
-    if close {
-        state.open = false;
-    }
-    if create_now {
-        Some(ShareModalAction::Create)
-    } else {
-        revoke_tok.map(ShareModalAction::Revoke)
-    }
 }
 
 /// Renders the Keyboard Shortcuts reference modal.

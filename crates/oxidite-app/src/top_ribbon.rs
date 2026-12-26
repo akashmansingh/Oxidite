@@ -33,7 +33,6 @@ pub struct TopRibbonModel<'a> {
     pub show_git_dock: bool,
     pub show_diff_pane: bool,
     pub active_tab_is_split: bool,
-    pub share_open: bool,
     pub find_open: bool,
     pub composer_visible: bool,
     pub help_open: bool,
@@ -57,7 +56,6 @@ pub enum TopRibbonAction {
     ToggleDiffPane,
     SplitHorizontal,
     SplitVertical,
-    OpenShare,
     NativeAttach,
     ToggleFind,
 }
@@ -490,7 +488,7 @@ fn show_tabbar_contents(
                         p,
                         "•••",
                         *model.rib_more_open,
-                        "More actions (Find, Attach, Share, Composer, Shortcuts)",
+                        "More actions (Find, Attach, Composer, Shortcuts)",
                     );
                     rib_more_rect = more_resp.rect;
                     if more_resp.clicked() {
@@ -561,22 +559,6 @@ fn show_tabbar_contents(
                 if !compact_rib {
                     draw_rib_sep(ui, p);
 
-                    if icons::texture_icon_button(
-                        ui,
-                        &icon_atlas.share,
-                        icons::TextureIconStyle {
-                            btn_size: Vec2::splat(30.0),
-                            icon_px: 18.0,
-                            pressed: model.share_open,
-                            tint_fg: true,
-                        },
-                        p,
-                        "Share live session link",
-                    )
-                    .clicked()
-                    {
-                        action = Some(TopRibbonAction::OpenShare);
-                    }
                     if icons::texture_icon_button(
                         ui,
                         &icon_atlas.attach,
@@ -779,15 +761,6 @@ fn show_tabbar_contents(
                     false,
                 ) {
                     menu_act = Some(TopRibbonAction::NativeAttach);
-                }
-                if crate::git_dock::shadow_menu_row(
-                    ui,
-                    p,
-                    "Share live session",
-                    "Link",
-                    model.share_open,
-                ) {
-                    menu_act = Some(TopRibbonAction::OpenShare);
                 }
                 if crate::git_dock::shadow_menu_row(
                     ui,

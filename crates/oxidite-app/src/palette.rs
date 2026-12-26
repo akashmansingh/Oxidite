@@ -17,7 +17,6 @@ pub enum PaletteCommand {
     ToggleGitDock,
     ToggleComposer,
     SearchScrollback,
-    ShareSession,
     OpenHelp,
     OpenSettings(Option<&'static str>),
     SwitchTheme(String),

@@ -6,7 +6,7 @@
 
 use crate::blocks::{BlockMeta, CommandBlockList};
 use crate::composer::{ComposerContext, ComposerEvent, ComposerState};
-use crate::core_state::{ActivityItem, ShareModalState};
+use crate::core_state::ActivityItem;
 use crate::design_system;
 use crate::diff_pane::{self, FileViewMode, FileViewerState};
 use crate::git_dock::{GitDockEvent, GitDockState};
@@ -655,7 +655,6 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     show_git_dock: false,
                     show_diff_pane: false,
                     active_tab_is_split: false,
-                    share_open: false,
                     find_open: false,
                     composer_visible: true,
                     help_open: false,
@@ -756,7 +755,6 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     show_git_dock: true,
                     show_diff_pane: false,
                     active_tab_is_split: false,
-                    share_open: false,
                     find_open: false,
                     composer_visible: true,
                     help_open: false,
@@ -912,7 +910,6 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     show_git_dock: false,
                     show_diff_pane: false,
                     active_tab_is_split: false,
-                    share_open: false,
                     find_open: false,
                     composer_visible: true,
                     help_open: false,
@@ -1050,7 +1047,6 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     show_git_dock: true,
                     show_diff_pane: true,
                     active_tab_is_split: false,
-                    share_open: false,
                     find_open: false,
                     composer_visible: true,
                     help_open: false,
@@ -1180,7 +1176,6 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     show_git_dock: false,
                     show_diff_pane: false,
                     active_tab_is_split: true,
-                    share_open: false,
                     find_open: false,
                     composer_visible: true,
                     help_open: false,
@@ -1330,14 +1325,6 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
         }
         "06_light_theme_solarized.png" => {
             let p = web_themes::palette_by_id("solarized-light");
-            let mut share = ShareModalState {
-                open: true,
-                mode: "viewer".to_string(),
-                ttl_secs: 3600,
-                busy: false,
-                error: None,
-                shares: vec![("tok_1".to_string(), "Viewer share link".to_string(), 3600)],
-            };
             Ok(render_headless_ui(p, |ctx, assets| {
                 let mut rib_more = false;
                 let mut prof_menu = false;
@@ -1353,7 +1340,6 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     show_git_dock: false,
                     show_diff_pane: false,
                     active_tab_is_split: false,
-                    share_open: share.open,
                     find_open: false,
                     composer_visible: true,
                     help_open: false,
@@ -1388,7 +1374,6 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     .show(ctx, |ui| {
                         overlays::show_empty_stage(ui, p, &assets.dot_grid_tex);
                     });
-                let _ = overlays::show_share_modal(ctx, p, &mut share, true);
             }))
         }
         other => Err(format!("Unknown visual snapshot scene: {other}")),

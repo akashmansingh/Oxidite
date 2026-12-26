@@ -3,9 +3,7 @@
 
 use crate::blocks::{BlockMeta, CommandBlockList};
 use crate::composer::{ComposerContext, ComposerEvent, ComposerState};
-use crate::core_state::{
-    self, FindBarState, LeftRailTab, ShareModalState, TabWorkspace, WorkspaceCore,
-};
+use crate::core_state::{self, FindBarState, LeftRailTab, TabWorkspace, WorkspaceCore};
 use crate::design_system;
 use crate::diff_pane::{self, DiffPaneAction};
 use crate::gateway::{self, GatewayBootstrap};
@@ -13,7 +11,7 @@ use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
 use crate::host_control;
 use crate::icons::{self, IconAtlas, IconName};
 use crate::input::{self, AppAction};
-use crate::overlays::{self, ShareModalAction, StatusBarAction, StatusBarModel};
+use crate::overlays::{self, StatusBarAction, StatusBarModel};
 use crate::palette::{PaletteCommand, PaletteEntry, PaletteState};
 use crate::project_banner::BannerAction;
 use crate::settings_view::{SettingsBgEvent, SettingsSection, SettingsViewState};
@@ -28,9 +26,8 @@ use eframe::egui::{
     Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Vec2,
 };
 use oxidite_client::{
-    AttachmentUploadResponse, CreateShareResponse, LinkState, ProjectReport, RestClient,
-    SessionClientConfig, SessionClientHandle, SessionEvent, SessionRecord, SessionTarget,
-    ShellProfileInfo, TlsPolicy,
+    AttachmentUploadResponse, LinkState, ProjectReport, RestClient, SessionClientConfig,
+    SessionClientHandle, SessionEvent, SessionRecord, SessionTarget, ShellProfileInfo, TlsPolicy,
 };
 use oxidite_proto::{AttachMode, BackendSpec, SessionId, SessionState, TermSize};
 use oxidite_theme::Theme;
@@ -92,8 +89,6 @@ enum AppMsg {
     ShellProfilesLoaded(Vec<ShellProfileInfo>),
     RemoteSettingsLoaded(oxidite_client::UserSettingsDto),
     WorktreeCreated(Result<(String, String, BackendSpec), String>),
-    ShareCreated(Result<CreateShareResponse, String>),
-    ShareRevoked(Result<String, String>),
     FilesChosenForAttach(Vec<PathBuf>),
     AttachmentUploaded(PaneId, Result<AttachmentUploadResponse, String>),
     ProjectScanned(PaneId, Option<String>, Result<ProjectReport, String>),
@@ -155,7 +150,6 @@ pub struct OxiditeApp {
     git_dock: GitDockState,
     new_modal: NewSessionModalState,
     find_bar: FindBarState,
-    share_modal: ShareModalState,
     help_open: bool,
     palette: PaletteState,
     settings: SettingsViewState,
@@ -239,11 +233,6 @@ impl OxiditeApp {
             git_dock: GitDockState::default(),
             new_modal: NewSessionModalState::default(),
             find_bar: FindBarState::default(),
-            share_modal: ShareModalState {
-                mode: "viewer".to_string(),
-                ttl_secs: 3600,
-                ..Default::default()
-            },
             help_open: false,
             palette: PaletteState::default(),
             settings: SettingsViewState {
@@ -1036,37 +1025,6 @@ impl OxiditeApp {
                 AppMsg::WorktreeCreated(Err(e)) => {
                     self.set_toast(format!("Worktree failed: {e}"));
                 }
-                AppMsg::ShareCreated(Ok(resp)) => {
-                    self.share_modal.busy = false;
-                    let base = self
-                        .bootstrap
-                        .as_ref()
-                        .map(|b| b.base_url.as_str().trim_end_matches('/'))
-                        .unwrap_or("http://127.0.0.1:3030");
-                    let sid = active_sid.as_deref().unwrap_or("");
-                    let url = format!("{base}/#token={}&session={sid}", resp.token);
-                    self.ctx.copy_text(url.clone());
-                    self.share_modal.shares.insert(
-                        0,
-                        (
-                            resp.token,
-                            format!("{} | {url}", resp.mode),
-                            resp.expires_in_secs,
-                        ),
-                    );
-                    self.set_toast("Share link generated & copied to clipboard");
-                }
-                AppMsg::ShareCreated(Err(e)) => {
-                    self.share_modal.busy = false;
-                    self.share_modal.error = Some(e);
-                }
-                AppMsg::ShareRevoked(Ok(tok)) => {
-                    self.share_modal.shares.retain(|(t, _, _)| t != &tok);
-                    self.set_toast("Share link revoked");
-                }
-                AppMsg::ShareRevoked(Err(e)) => {
-                    self.share_modal.error = Some(e);
-                }
                 AppMsg::FilesChosenForAttach(paths) => {
                     self.upload_files_to_active(paths);
                 }
@@ -1258,11 +1216,8 @@ impl OxiditeApp {
             self.upload_files_to_active(dropped);
         }
 
-        let any_modal_open = self.palette.open
-            || self.new_modal.open
-            || self.settings.open
-            || self.share_modal.open
-            || self.help_open;
+        let any_modal_open =
+            self.palette.open || self.new_modal.open || self.settings.open || self.help_open;
         let (events, cur_modifiers) = ctx.input(|i| (i.events.clone(), i.modifiers));
 
         let mut actions = Vec::new();
@@ -1467,12 +1422,6 @@ impl OxiditeApp {
                 category: "Action",
                 hint: "Ctrl+Shift+F".into(),
                 command: PaletteCommand::SearchScrollback,
-            },
-            PaletteEntry {
-                title: "Share Live Session Link".into(),
-                category: "Action",
-                hint: "Viewer / Writer".into(),
-                command: PaletteCommand::ShareSession,
             },
             PaletteEntry {
                 title: "Toggle Focus Mode".into(),
@@ -2251,10 +2200,6 @@ impl eframe::App for OxiditeApp {
                 PaletteCommand::SearchScrollback => {
                     self.execute_action(AppAction::SearchScrollback, ctx);
                 }
-                PaletteCommand::ShareSession => {
-                    self.share_modal.open = true;
-                    self.share_modal.error = None;
-                }
                 PaletteCommand::OpenHelp => {
                     self.help_open = true;
                 }
@@ -2282,7 +2227,6 @@ impl eframe::App for OxiditeApp {
             }
         }
 
-        self.show_share_modal(ctx, p);
         overlays::show_help_modal(ctx, p, &mut self.help_open);
 
         let s_tx = self.settings_tx.clone();
@@ -2625,7 +2569,6 @@ impl OxiditeApp {
             show_git_dock: self.core.show_git_dock,
             show_diff_pane: self.core.show_diff_pane,
             active_tab_is_split,
-            share_open: self.share_modal.open,
             find_open: self.find_bar.open,
             composer_visible: self.active_pane().is_none_or(|pane| {
                 !core_state::is_pane_raw(pane.raw_override, pane.composer.visible)
@@ -2688,10 +2631,6 @@ impl OxiditeApp {
             }
             TopRibbonAction::SplitHorizontal => self.split_active_pane(SplitAxis::Horizontal),
             TopRibbonAction::SplitVertical => self.split_active_pane(SplitAxis::Vertical),
-            TopRibbonAction::OpenShare => {
-                self.share_modal.open = true;
-                self.share_modal.error = None;
-            }
             TopRibbonAction::NativeAttach => self.spawn_native_attach_picker(),
             TopRibbonAction::ToggleFind => {
                 self.find_bar.open = !self.find_bar.open;
@@ -3274,50 +3213,6 @@ impl OxiditeApp {
                 self.rt.spawn(async move {
                     let _ = handle.auth_response(answers).await;
                 });
-            }
-        }
-    }
-
-    fn show_share_modal(&mut self, ctx: &egui::Context, p: &UiPalette) {
-        let sid = self
-            .active_pane()
-            .and_then(|pane| pane.session_id.map(|id| id.to_string()));
-        let Some(act) = overlays::show_share_modal(ctx, p, &mut self.share_modal, sid.is_some())
-        else {
-            return;
-        };
-        match act {
-            ShareModalAction::Create => {
-                if let (Some(sid_s), Some(r)) = (sid, self.rest.clone()) {
-                    self.share_modal.busy = true;
-                    let mode = self.share_modal.mode.clone();
-                    let ttl = self.share_modal.ttl_secs;
-                    let tx = self.tx.clone();
-                    let ctx_c = ctx.clone();
-                    self.rt.spawn(async move {
-                        let res = r
-                            .create_share(&sid_s, &mode, ttl)
-                            .await
-                            .map_err(|e| e.to_string());
-                        let _ = tx.send(AppMsg::ShareCreated(res));
-                        ctx_c.request_repaint();
-                    });
-                }
-            }
-            ShareModalAction::Revoke(tok) => {
-                if let Some(r) = self.rest.clone() {
-                    let tx = self.tx.clone();
-                    let ctx_c = ctx.clone();
-                    self.rt.spawn(async move {
-                        let res = r
-                            .revoke_share(&tok)
-                            .await
-                            .map(|()| tok)
-                            .map_err(|e| e.to_string());
-                        let _ = tx.send(AppMsg::ShareRevoked(res));
-                        ctx_c.request_repaint();
-                    });
-                }
             }
         }
     }

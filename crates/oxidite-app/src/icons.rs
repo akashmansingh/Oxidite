@@ -27,7 +27,6 @@ pub struct IconAtlas {
     pub jump_bottom: TextureHandle,
     pub attach: TextureHandle,
     pub search: TextureHandle,
-    pub share: TextureHandle,
     pub pane_max: TextureHandle,
     pub pane_min: TextureHandle,
 }
@@ -148,12 +147,6 @@ impl IconAtlas {
                 "oxidite-ico-search",
                 48,
                 include_bytes!("../icons/ico-search.rgba"),
-            ),
-            share: load_rgba_tex(
-                ctx,
-                "oxidite-ico-share",
-                48,
-                include_bytes!("../icons/ico-share.rgba"),
             ),
             pane_max: load_rgba_tex(
                 ctx,

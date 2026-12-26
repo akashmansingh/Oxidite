@@ -33,16 +33,6 @@ pub struct FindBarState {
     pub focus_input: bool,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ShareModalState {
-    pub open: bool,
-    pub mode: String,
-    pub ttl_secs: u64,
-    pub busy: bool,
-    pub error: Option<String>,
-    pub shares: Vec<(String, String, u64)>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityItem {
     pub session_id: Option<String>,
