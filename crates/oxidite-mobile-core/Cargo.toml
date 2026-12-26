@@ -1,0 +1,22 @@
+[package]
+name = "oxidite-mobile-core"
+version = "0.1.0"
+edition = "2024"
+description = "UniFFI bridge exposing the Oxidite Rust client core and VT engine to the Kotlin/Swift mobile app"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+oxidite-client = { path = "../oxidite-client" }
+oxidite-proto = { path = "../oxidite-proto" }
+oxidite-vt = { path = "../oxidite-vt" }
+uniffi = "0.33"
+tokio = { version = "1.40", features = ["rt-multi-thread", "sync", "time", "macros"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+url = "2.5"
+base64 = "0.22"
+tracing = "0.1"
