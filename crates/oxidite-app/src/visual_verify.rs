@@ -12,10 +12,10 @@ use crate::diff_pane::{self, FileViewMode, FileViewerState};
 use crate::git_dock::{GitDockEvent, GitDockState};
 use crate::icons::{self, IconAtlas, IconName};
 use crate::overlays::{self, StatusBarModel};
-use crate::settings_view::SettingsSection;
+use crate::settings_view::{SettingsSection, SettingsViewState};
 use crate::split_tree::{PaneId, SplitAxis, SplitNode};
 use crate::terminal_view::TerminalCanvas;
-use crate::theme_sync;
+use crate::theme_sync::{self, DesktopPrefs};
 use crate::top_ribbon::{self, TabChipModel, TopRibbonModel};
 use crate::web_themes::{self, UiPalette};
 use eframe::egui::{
@@ -43,6 +43,8 @@ pub const SNAPSHOT_FILES: &[&str] = &[
     "04_markdown_tables_and_image.png",
     "05_split_panes.png",
     "06_light_theme_solarized.png",
+    "07_shell_profile_menu.png",
+    "08_settings_appearance.png",
 ];
 
 #[derive(Clone)]
@@ -279,6 +281,7 @@ fn inside_edge(e: f32, a: Pos2, b: Pos2) -> bool {
 struct Assets {
     dot_grid_tex: TextureHandle,
     setting_tex: TextureHandle,
+    logo_tex: TextureHandle,
     icon_atlas: IconAtlas,
 }
 
@@ -294,6 +297,14 @@ impl Assets {
         Self {
             dot_grid_tex: design_system::create_dot_grid_texture(ctx),
             setting_tex,
+            logo_tex: ctx.load_texture(
+                "oxidite-brand-logo",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [64, 64],
+                    include_bytes!("../icons/icon-64.rgba"),
+                ),
+                egui::TextureOptions::LINEAR,
+            ),
             icon_atlas: IconAtlas::load(ctx),
         }
     }
@@ -618,11 +629,20 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
     let (git_tx, _git_rx) = std_mpsc::channel::<GitDockEvent>();
 
     match name {
-        "01_empty_stage_onyx.png" => {
+        "01_empty_stage_onyx.png" | "07_shell_profile_menu.png" | "08_settings_appearance.png" => {
             let p = web_themes::palette_by_id("onyx");
+            let show_profile_menu = name == "07_shell_profile_menu.png";
+            let show_settings = name == "08_settings_appearance.png";
+            let mut settings = SettingsViewState {
+                open: show_settings,
+                section: SettingsSection::Appearance,
+                ..Default::default()
+            };
+            let mut prefs = DesktopPrefs::default();
+            let (settings_tx, _settings_rx) = std_mpsc::channel();
             Ok(render_headless_ui(p, |ctx, assets| {
                 let mut rib_more = false;
-                let mut prof_menu = false;
+                let mut prof_menu = show_profile_menu;
                 let mut model = TopRibbonModel {
                     show_sidebar: true,
                     focus_mode: false,
@@ -670,6 +690,18 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     .show(ctx, |ui| {
                         overlays::show_empty_stage(ui, p, &assets.dot_grid_tex);
                     });
+                let _ = settings.show(
+                    ctx,
+                    p,
+                    &p.to_theme_tokens(),
+                    &assets.logo_tex,
+                    &mut prefs,
+                    rt,
+                    None,
+                    "http://127.0.0.1:3030",
+                    "",
+                    &settings_tx,
+                );
             }))
         }
         "02_workspace_blocks_composer.png" => {
@@ -1363,7 +1395,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
     }
 }
 
-/// Renders all 6 golden desktop screenshots to `out_dir` as `1280x800` RGBA PNGs.
+/// Renders all 8 golden desktop screenshots to `out_dir` as `1280x800` RGBA PNGs.
 pub fn generate_all_snapshots(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
     let rt = Runtime::new().map_err(|e| format!("tokio runtime init failed: {e}"))?;
@@ -1563,5 +1595,20 @@ mod tests {
             luma(modal_bg_px) > 220,
             "expected bright light-mode modal surface, got {modal_bg_px:?}"
         );
+    }
+
+    #[test]
+    fn profile_menu_and_settings_scenes_draw_over_the_empty_stage() {
+        let rt = Runtime::new().unwrap();
+        let base = render_scene("01_empty_stage_onyx.png", &rt).unwrap();
+        for name in ["07_shell_profile_menu.png", "08_settings_appearance.png"] {
+            let img = render_scene(name, &rt).unwrap();
+            let changed = img
+                .pixels()
+                .zip(base.pixels())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert!(changed > 20_000, "{name}: only {changed} pixels changed");
+        }
     }
 }
