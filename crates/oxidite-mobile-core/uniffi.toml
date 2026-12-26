@@ -1,0 +1,8 @@
+# UniFFI configuration for the mobile bridge crate.
+#
+# The Kotlin package must be a real reverse-DNS namespace so the generated
+# bindings sit next to the hand-written KMP code under
+# `mobile/shared/src/androidMain/kotlin/org/oxidite/mobile/`.
+
+[bindings.kotlin]
+package_name = "org.oxidite.mobile.core"

@@ -35,5 +35,18 @@ kotlin {
         commonTest.dependencies {
             implementation(kotlin("test"))
         }
+        getByName("androidMain").dependencies {
+            // The generated UniFFI bindings (see root buildRustBridge) use JNA.
+            // Declared with `@aar`: the jar packaging carries no Android
+            // libjnidispatch natives, only the AAR does.
+            implementation("net.java.dev.jna:jna:${libs.versions.jna.get()}@aar")
+        }
     }
+}
+
+// Ordering: the UniFFI bindings are generated sources under androidMain, so
+// codegen must run before the Android compilation (and before any downstream
+// assemble) or the generated bridge classes would be missing from the APK.
+tasks.named("compileAndroidMain") {
+    dependsOn(rootProject.tasks.named("generateKotlinBindings"))
 }

@@ -6,6 +6,9 @@ kotlin = "2.5.0"
 composeMultiplatform = "1.13.0"
 activityCompose = "1.13.1"
 securityCrypto = "1.1.0-alpha06"
+# UniFFI's generated Kotlin bindings bind through JNA (not raw JNI); the AAR
+# variant ships libjnidispatch for Android ABIs (the POM packaging is `jar`).
+jna = "5.19.1"
 
 [libraries]
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }

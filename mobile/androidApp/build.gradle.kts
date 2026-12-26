@@ -28,3 +28,9 @@ dependencies {
     implementation(project(":shared"))
     implementation(libs.androidx.activity.compose)
 }
+
+// Native libs are packaged by the app module, so the Rust bridge pipeline
+// must complete before this module pre-builds.
+tasks.named("preBuild") {
+    dependsOn(rootProject.tasks.named("buildRustBridge"))
+}
