@@ -37,6 +37,7 @@ pub struct UserSettings {
     pub snap_to_grid: bool,
     pub ctrl_scroll_zoom: bool,
     pub detect_urls: bool,
+    pub show_project_banner: bool,
 }
 
 impl Default for UserSettings {
@@ -65,6 +66,7 @@ impl Default for UserSettings {
             snap_to_grid: true,
             ctrl_scroll_zoom: true,
             detect_urls: true,
+            show_project_banner: false,
         }
     }
 }

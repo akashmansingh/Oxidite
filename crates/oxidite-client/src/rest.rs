@@ -198,6 +198,7 @@ pub struct UserSettingsDto {
     pub snap_to_grid: bool,
     pub ctrl_scroll_zoom: bool,
     pub detect_urls: bool,
+    pub show_project_banner: bool,
 }
 
 impl Default for UserSettingsDto {
@@ -226,6 +227,7 @@ impl Default for UserSettingsDto {
             snap_to_grid: true,
             ctrl_scroll_zoom: true,
             detect_urls: true,
+            show_project_banner: false,
         }
     }
 }
@@ -555,6 +557,12 @@ impl RestClient {
 
     pub async fn list_shells(&self) -> Result<Vec<ShellRecord>, ClientError> {
         self.get_json("/api/v1/runtime/shells").await
+    }
+
+    pub async fn list_shell_profiles(
+        &self,
+    ) -> Result<Vec<oxidite_proto::ShellProfileInfo>, ClientError> {
+        self.get_json("/api/v1/runtime/shell-profiles").await
     }
 
     pub async fn admin_shutdown(&self) -> Result<(), ClientError> {

@@ -661,7 +661,8 @@ async fn handle_ws(
                                 oxidite_pty::ShellError::ArbitraryPathRejected(_) => {
                                     ErrorCode::InvalidMessage
                                 }
-                                oxidite_pty::ShellError::PowerShellUnavailable => {
+                                oxidite_pty::ShellError::PowerShellUnavailable
+                                | oxidite_pty::ShellError::ProfileUnavailable(_) => {
                                     ErrorCode::BackendError
                                 }
                             };

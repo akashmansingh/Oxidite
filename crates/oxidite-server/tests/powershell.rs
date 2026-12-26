@@ -107,6 +107,31 @@ async fn test_runtime_shells_endpoint_authentication_and_capabilities() {
             "Shell id must not reveal file extensions"
         );
     }
+
+    // 3. Shell profiles endpoint returns safe non-path profile identifiers
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /api/runtime/shell-profiles HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let resp = String::from_utf8_lossy(&buf);
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "Expected 200 on shell-profiles, got: {resp}"
+    );
+    let body = resp.split("\r\n\r\n").nth(1).unwrap();
+    let profiles: Vec<oxidite_proto::ShellProfileInfo> = serde_json::from_str(body.trim()).unwrap();
+    assert!(
+        !profiles.is_empty(),
+        "Expected at least one OS shell profile"
+    );
+    for prof in &profiles {
+        assert!(!prof.id.contains('\\'));
+        assert!(!prof.id.contains('/'));
+        assert!(!prof.id.ends_with(".exe"));
+    }
 }
 
 #[tokio::test]

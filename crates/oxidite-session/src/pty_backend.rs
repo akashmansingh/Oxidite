@@ -27,7 +27,7 @@ impl LocalPtyBackend {
     pub fn spawn(shell: Option<String>, cwd: Option<String>, size: TermSize) -> Result<Self> {
         let cmd = oxidite_pty::resolve_safe_shell(shell.as_deref())
             .map_err(|e| SessionError::Backend(e.to_string()))?;
-        let shell_kind = oxidite_pty::shell_kind_from_program(&cmd.program);
+        let shell_kind = oxidite_pty::shell_kind_from_command(&cmd);
 
         let pty_size = PtySize {
             rows: size.rows,

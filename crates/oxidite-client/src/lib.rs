@@ -14,6 +14,7 @@ pub mod tls;
 use thiserror::Error;
 
 pub use endpoint::{EndpointCandidate, EndpointProfile, SelectedEndpoint, TransportKind};
+pub use oxidite_proto::ShellProfileInfo;
 pub use rest::{
     ApiErrorResponse, AttachmentUploadResponse, CompleteResponse, CompletionItem,
     CreateShareResponse, DeviceRecord, FsEntry, FsListResponse, FsReadResponse,

@@ -267,6 +267,10 @@ pub fn create_app(state: AppState) -> Router {
                 patch(rename_device_handler).delete(revoke_device_handler),
             )
             .route("/runtime/shells", get(runtime_shells_handler))
+            .route(
+                "/runtime/shell-profiles",
+                get(runtime_shell_profiles_handler),
+            )
             .route("/runtime/device-hint", get(runtime_device_hint_handler))
             .route("/runtime/open-console", post(runtime_open_console_handler))
             .route(
@@ -1382,6 +1386,41 @@ async fn runtime_shells_handler(
     ];
 
     Ok(Json(capabilities))
+}
+
+async fn runtime_shell_profiles_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<oxidite_proto::ShellProfileInfo>>, api_error::ApiError> {
+    enforce_peer_rate_limit(
+        &state,
+        peer,
+        &headers,
+        "runtime_shells",
+        "Rate limit exceeded on runtime shells endpoint",
+    )?;
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    authz::authorize(&principal, authz::Action::AccessWorkspace)?;
+
+    if !state.security.is_local_pty_allowed() {
+        return Ok(Json(Vec::new()));
+    }
+    let detected = tokio::task::spawn_blocking(oxidite_pty::detect_shell_profiles)
+        .await
+        .unwrap_or_default();
+    let profiles = detected
+        .into_iter()
+        .enumerate()
+        .map(|(idx, p)| oxidite_proto::ShellProfileInfo {
+            id: p.id,
+            label: p.label,
+            kind: p.kind,
+            shortcut: (idx < 9).then(|| format!("Ctrl+Alt+{}", idx + 1)),
+            is_default: p.is_default,
+        })
+        .collect();
+    Ok(Json(profiles))
 }
 
 #[derive(Deserialize, Default)]
