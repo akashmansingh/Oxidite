@@ -200,6 +200,7 @@ jobs:
           name: macos-release
           path: |
             dist/macos/oxidite-*.dmg
+            dist/macos/oxidite-*.tar.gz
             dist/macos/SHA256SUMS.macos.txt
 
   publish:
