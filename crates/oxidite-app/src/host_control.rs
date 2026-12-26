@@ -1037,7 +1037,7 @@ fn parse_schtasks_status(stdout: &str) -> String {
     "Ready".to_string()
 }
 
-#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1078,7 +1078,7 @@ pub fn query_startup_task_blocking() -> StartupTaskState {
                         if out_s.is_empty() {
                             "disabled".into()
                         } else {
-                            out_s
+                            out_s.clone()
                         }
                     } else {
                         "Not registered".into()
