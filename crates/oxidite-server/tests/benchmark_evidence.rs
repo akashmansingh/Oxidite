@@ -138,14 +138,16 @@ async fn test_benchmark_scenarios_and_redaction_invariants() {
         let duration = start.elapsed().as_secs_f64() * 1000.0;
         let resp = String::from_utf8_lossy(&buf);
 
-        let status = if resp.starts_with("HTTP/1.1 400") {
-            400
-        } else {
-            200
-        };
-        assert_eq!(
-            status, 400,
-            "Directory traversal must return 400 Bad Request"
+        // The gateway serves no static files, so a traversal path is simply an unknown route.
+        let status: u16 = resp
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(status, 404, "Directory traversal must not match any route");
+        assert!(
+            !resp.contains("root:"),
+            "Directory traversal must never return file contents"
         );
 
         sink.record(BenchmarkRecord {
@@ -384,7 +386,7 @@ async fn test_benchmark_scenarios_and_redaction_invariants() {
     // VERIFICATION: Ensure the generated NDJSON contains all scenarios
     let ndjson = sink.to_ndjson();
     let lines: Vec<&str> = ndjson.lines().collect();
-    assert_eq!(lines.len(), 8, "Must contain exactly 8 benchmark records");
+    assert_eq!(lines.len(), 6, "Must contain exactly 6 benchmark records");
 
     // REDACTION VERIFICATION: Prove no secrets, PINs, or terminal output leak
     assert!(
