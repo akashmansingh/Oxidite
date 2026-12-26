@@ -248,9 +248,9 @@ fn show_tabbar_contents(
                                                         Rect::from_min_size(
                                                             Pos2::new(
                                                                 t_rect.left(),
-                                                                t_rect.bottom() - 2.0,
+                                                                t_rect.bottom() - 3.0,
                                                             ),
-                                                            Vec2::new(t_rect.width(), 2.0),
+                                                            Vec2::new(t_rect.width(), 3.0),
                                                         ),
                                                         0,
                                                         bar_col,
