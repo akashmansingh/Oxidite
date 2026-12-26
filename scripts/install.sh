@@ -15,12 +15,14 @@
 #   --dmg               Download & open the macOS .dmg installer (macOS)
 #   --with-systemd      Enable oxidited.service systemd user unit (Linux binary install)
 #   --install-dir <dir> Custom installation directory
-#   --uninstall         Remove the installed oxidited binary
+#   --uninstall         Remove the installed oxidited, oxidite and oxidite-console binaries
 
 set -euo pipefail
 
 REPO="akashmansingh/Oxidite"
 BIN_NAME="oxidited"
+APP_NAME="oxidite"
+CONSOLE_NAME="oxidite-console"
 VERSION="${OXIDITE_VERSION:-latest}"
 INSTALL_DIR="${OXIDITE_INSTALL_DIR:-}"
 UNINSTALL=0
@@ -117,7 +119,7 @@ resolve_install_dir() {
 install_binary() {
     local src="$1"
     local dst_dir="$2"
-    local dst="$dst_dir/$BIN_NAME"
+    local dst="$dst_dir/${3:-$BIN_NAME}"
 
     if [ -d "$dst_dir" ] && [ -w "$dst_dir" ]; then
         install -m 755 "$src" "$dst"
@@ -159,19 +161,21 @@ verify_sha256() {
 
 if [ "$UNINSTALL" -eq 1 ]; then
     TARGET_DIR="$(resolve_install_dir)"
-    TARGET_BIN="$TARGET_DIR/$BIN_NAME"
-    if [ -f "$TARGET_BIN" ]; then
-        if [ -w "$TARGET_DIR" ]; then
-            rm -f "$TARGET_BIN"
-        elif command -v sudo >/dev/null 2>&1; then
-            sudo rm -f "$TARGET_BIN"
+    for name in "$BIN_NAME" "$APP_NAME" "$CONSOLE_NAME"; do
+        TARGET_BIN="$TARGET_DIR/$name"
+        if [ -f "$TARGET_BIN" ]; then
+            if [ -w "$TARGET_DIR" ]; then
+                rm -f "$TARGET_BIN"
+            elif command -v sudo >/dev/null 2>&1; then
+                sudo rm -f "$TARGET_BIN"
+            else
+                die "Cannot remove $TARGET_BIN without write permissions."
+            fi
+            log "Removed $TARGET_BIN"
         else
-            die "Cannot remove $TARGET_BIN without write permissions."
+            log "No installed binary found at $TARGET_BIN"
         fi
-        log "Removed $TARGET_BIN"
-    else
-        log "No installed binary found at $TARGET_BIN"
-    fi
+    done
     exit 0
 fi
 
@@ -280,7 +284,7 @@ if [ "$INSTALL_DEB" -eq 1 ]; then
     else
         sudo dpkg -i "$DEB_PATH"
     fi
-    log "Installed Oxidite ${RELEASE_TAG} (.deb). Launch 'oxidite-console' or run 'oxidited'."
+    log "Installed Oxidite ${RELEASE_TAG} (.deb). Launch 'oxidite' from your application menu or a terminal (the gateway 'oxidited' starts automatically)."
     exit 0
 fi
 
@@ -296,7 +300,7 @@ if [ "$INSTALL_DMG" -eq 1 ]; then
     log "Downloading ${ASSET_NAME} (${RELEASE_TAG}) to ${DMG_PATH}..."
     curl -fSL --progress-bar "$ASSET_URL" -o "$DMG_PATH"
     verify_sha256 "$DMG_PATH" "$ASSET_NAME" "$CHECKSUMS_URL" "$TMP_DIR"
-    log "Opening ${DMG_PATH} — drag 'Oxidite Console.app' into Applications."
+    log "Opening ${DMG_PATH} — drag 'Oxidite.app' (and optionally 'Oxidite Console.app') into Applications."
     open "$DMG_PATH" || true
     exit 0
 fi
@@ -319,8 +323,20 @@ EXTRACTED_BIN="$(find "$TMP_DIR" -type f -name "$BIN_NAME" | head -n1)"
 [ -n "$EXTRACTED_BIN" ] || die "Archive ${ASSET_NAME} did not contain '${BIN_NAME}'."
 
 TARGET_DIR="$(resolve_install_dir)"
-install_binary "$EXTRACTED_BIN" "$TARGET_DIR"
+install_binary "$EXTRACTED_BIN" "$TARGET_DIR" "$BIN_NAME"
 log "Installed ${BIN_NAME} ${RELEASE_TAG} to ${TARGET_DIR}/${BIN_NAME}"
+
+# The desktop app (and, on Linux, the control panel) ship in the same archive. Releases built
+# before the native app existed only contain oxidited, so these two are optional.
+for name in "$APP_NAME" "$CONSOLE_NAME"; do
+    extra_bin="$(find "$TMP_DIR" -type f -name "$name" | head -n1)"
+    if [ -n "$extra_bin" ]; then
+        install_binary "$extra_bin" "$TARGET_DIR" "$name"
+        log "Installed ${name} ${RELEASE_TAG} to ${TARGET_DIR}/${name}"
+    elif [ "$name" = "$APP_NAME" ]; then
+        log "Note: ${ASSET_NAME} does not include the '${APP_NAME}' desktop app (only the gateway was installed)."
+    fi
+done
 
 case ":${PATH}:" in
     *":${TARGET_DIR}:"*) ;;
@@ -366,4 +382,4 @@ if ! command -v tmux >/dev/null 2>&1; then
     log "Tip: Install 'tmux' on remote SSH targets to preserve sessions across network drops."
 fi
 
-log "Run '${BIN_NAME}' to start the gateway on http://127.0.0.1:3030"
+log "Run '${APP_NAME}' to open the desktop app; it starts the local gateway for you. Run '${BIN_NAME}' to start the gateway on its own (127.0.0.1:3030)."
