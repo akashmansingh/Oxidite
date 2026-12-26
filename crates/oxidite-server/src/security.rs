@@ -389,8 +389,8 @@ pub fn is_master_token(presented: &str, configured: &str) -> bool {
 /// Returns `true` when the request carries reverse-proxy or Tailscale Serve forwarding headers.
 ///
 /// Security invariant: Tailscale Serve connects to `oxidited` over `127.0.0.1`, so local-only
-/// privileged endpoints (`POST /api/v1/admin/shutdown`, `GET /metrics`, `device-hint`,
-/// `open-console`) MUST reject or authenticate proxied requests rather than trusting loopback peer IP.
+/// privileged endpoints (`POST /api/v1/admin/shutdown`, `GET /metrics`, `device-hint`) MUST reject or
+/// authenticate proxied requests rather than trusting loopback peer IP.
 #[must_use]
 pub fn is_proxied_request(headers: &axum::http::HeaderMap) -> bool {
     headers.contains_key("x-forwarded-for")
