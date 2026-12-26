@@ -65,7 +65,8 @@ pub fn match_shortcut(key: Key, modifiers: Modifiers) -> Option<AppAction> {
     }
     if ctrl_or_cmd && !modifiers.alt && !modifiers.shift {
         match key {
-            Key::K => return Some(AppAction::ToggleCommandPalette),
+            // Cmd+K only: Ctrl+K belongs to the shell (kill to end of line).
+            Key::K if modifiers.mac_cmd => return Some(AppAction::ToggleCommandPalette),
             Key::Comma => return Some(AppAction::OpenSettings),
             Key::Equals | Key::Plus => return Some(AppAction::ZoomIn),
             Key::Minus => return Some(AppAction::ZoomOut),
@@ -365,10 +366,7 @@ mod tests {
             match_shortcut(Key::C, Modifiers::CTRL | Modifiers::SHIFT),
             Some(AppAction::CopySelection)
         );
-        assert_eq!(
-            match_shortcut(Key::K, Modifiers::CTRL),
-            Some(AppAction::ToggleCommandPalette)
-        );
+        assert_eq!(match_shortcut(Key::K, Modifiers::CTRL), None);
         assert_eq!(
             match_shortcut(Key::D, Modifiers::CTRL | Modifiers::SHIFT),
             Some(AppAction::SplitHorizontal)
