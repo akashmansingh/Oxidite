@@ -1227,6 +1227,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                                     active_agent: if pid == 1 { Some("claude") } else { None },
                                     shell_kind: Some("zsh"),
                                     is_ssh: pid == 2,
+                                    broadcasting: false,
                                 },
                             );
                             let comp_reserve = if pid == 1 {

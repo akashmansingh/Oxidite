@@ -424,6 +424,7 @@ impl OxiditeApp {
             tree: SplitNode::Leaf(pane_id),
             focused_pane: pane_id,
             zoomed: false,
+            broadcast: false,
         };
         self.core.insert_tab(new_tab, &self.prefs.new_tab_position);
         self.poll_sessions_now();
@@ -698,6 +699,13 @@ impl OxiditeApp {
             },
             &label,
         );
+    }
+
+    fn broadcasting(&self) -> bool {
+        self.core
+            .tabs
+            .get(self.core.active_tab)
+            .is_some_and(|tab| tab.broadcast && tab.tree.leaf_count() > 1)
     }
 
     fn send_to_active(&self, bytes: Vec<u8>) {
@@ -1149,6 +1157,22 @@ impl OxiditeApp {
                     }
                 }
             }
+            AppAction::ToggleBroadcast => {
+                let on = self
+                    .core
+                    .tabs
+                    .get_mut(self.core.active_tab)
+                    .filter(|tab| tab.tree.leaf_count() > 1)
+                    .map(|tab| {
+                        tab.broadcast = !tab.broadcast;
+                        tab.broadcast
+                    });
+                self.set_toast(match on {
+                    Some(true) => "Typing into every pane in this tab",
+                    Some(false) => "Typing into the focused pane only",
+                    None => "Split this tab first to type into several panes",
+                });
+            }
             AppAction::SearchScrollback => {
                 self.find_bar.open = !self.find_bar.open;
                 if self.find_bar.open {
@@ -1286,11 +1310,6 @@ impl OxiditeApp {
             return;
         }
 
-        let (app_cursor, bracketed) = self
-            .active_pane()
-            .map(|p| (p.canvas.app_cursor_keys(), p.canvas.bracketed_paste()))
-            .unwrap_or((false, false));
-
         let plain_ctrl_v = events.iter().any(|e| {
             matches!(
                 e,
@@ -1324,45 +1343,57 @@ impl OxiditeApp {
             )
         });
 
-        let mut out_bytes = Vec::new();
-        for ev in &events {
-            if plain_ctrl_v && matches!(ev, egui::Event::Paste(_)) {
+        let trim_paste = self.prefs.trim_paste_whitespace;
+        for pid in self.core.input_targets() {
+            let Some(pane) = self.panes.get_mut(&pid) else {
+                continue;
+            };
+            // Never type into a password or host-key prompt, or a read-only pane.
+            if pane.prompt.is_some() || pane.attach_mode == AttachMode::Viewer {
                 continue;
             }
-            if matches!(ev, egui::Event::Copy) && (cur_modifiers.shift || has_key_c) {
-                continue;
+            let app_cursor = pane.canvas.app_cursor_keys();
+            let bracketed = pane.canvas.bracketed_paste();
+            let mut out_bytes = Vec::new();
+            for ev in &events {
+                if plain_ctrl_v && matches!(ev, egui::Event::Paste(_)) {
+                    continue;
+                }
+                if matches!(ev, egui::Event::Copy) && (cur_modifiers.shift || has_key_c) {
+                    continue;
+                }
+                if matches!(ev, egui::Event::Cut) && (cur_modifiers.shift || has_key_x) {
+                    continue;
+                }
+                if had_action
+                    && let egui::Event::Key { key, modifiers, .. } = ev
+                    && input::match_shortcut(*key, *modifiers).is_some()
+                {
+                    continue;
+                }
+                if had_action && matches!(ev, egui::Event::Text(_)) {
+                    continue;
+                }
+                if let egui::Event::Paste(raw) = ev {
+                    let text = if trim_paste {
+                        raw.trim_end_matches(['\r', '\n', ' ', '\t'])
+                    } else {
+                        raw.as_str()
+                    };
+                    out_bytes.extend_from_slice(&input::encode_paste(text, bracketed));
+                    continue;
+                }
+                if let Some(bytes) = input::encode_egui_event(ev, app_cursor, bracketed) {
+                    out_bytes.extend_from_slice(&bytes);
+                }
             }
-            if matches!(ev, egui::Event::Cut) && (cur_modifiers.shift || has_key_x) {
-                continue;
-            }
-            if had_action
-                && let egui::Event::Key { key, modifiers, .. } = ev
-                && input::match_shortcut(*key, *modifiers).is_some()
-            {
-                continue;
-            }
-            if had_action && matches!(ev, egui::Event::Text(_)) {
-                continue;
-            }
-            if let egui::Event::Paste(raw) = ev {
-                let text = if self.prefs.trim_paste_whitespace {
-                    raw.trim_end_matches(['\r', '\n', ' ', '\t'])
-                } else {
-                    raw.as_str()
-                };
-                out_bytes.extend_from_slice(&input::encode_paste(text, bracketed));
-                continue;
-            }
-            if let Some(bytes) = input::encode_egui_event(ev, app_cursor, bracketed) {
-                out_bytes.extend_from_slice(&bytes);
-            }
-        }
 
-        if !out_bytes.is_empty() {
-            if let Some(pane) = self.active_pane_mut() {
+            if !out_bytes.is_empty() {
                 pane.canvas.scroll_to_bottom();
+                if let Some(ref h) = pane.handle {
+                    let _ = h.try_input(out_bytes);
+                }
             }
-            self.send_to_active(out_bytes);
         }
 
         let has_plain_tab = events.iter().any(|e| {
@@ -1423,6 +1454,12 @@ impl OxiditeApp {
                 category: "Action",
                 hint: "Ctrl+Shift+F".into(),
                 command: PaletteCommand::SearchScrollback,
+            },
+            PaletteEntry {
+                title: "Type Into All Panes".into(),
+                category: "Action",
+                hint: "Ctrl+Shift+I".into(),
+                command: PaletteCommand::ToggleBroadcast,
             },
             PaletteEntry {
                 title: "Toggle Focus Mode".into(),
@@ -1797,6 +1834,8 @@ impl eframe::App for OxiditeApp {
             };
         let msg_txt = if let Some((ref m, _)) = self.toast {
             m.clone()
+        } else if self.broadcasting() {
+            "Typing into all panes (Ctrl+Shift+I to stop)".to_string()
         } else if let Some(pane) = self.active_pane() {
             match &pane.session_state {
                 SessionState::Running => "Running".to_string(),
@@ -2197,6 +2236,9 @@ impl eframe::App for OxiditeApp {
                 }
                 PaletteCommand::ToggleComposer => {
                     self.execute_action(AppAction::ToggleComposer, ctx);
+                }
+                PaletteCommand::ToggleBroadcast => {
+                    self.execute_action(AppAction::ToggleBroadcast, ctx);
                 }
                 PaletteCommand::SearchScrollback => {
                     self.execute_action(AppAction::SearchScrollback, ctx);
@@ -2820,6 +2862,7 @@ impl OxiditeApp {
         let mut pending_copy = None;
         let mut pending_banner_act: Option<BannerAction> = None;
         let mut zoom_steps = 0_i8;
+        let broadcasting = self.broadcasting();
         let mut open_url = None;
         let mut open_path: Option<Result<PathBuf, String>> = None;
         let mut pending_pane_sends: Vec<(PaneId, Vec<u8>)> = Vec::new();
@@ -2854,6 +2897,7 @@ impl OxiditeApp {
                         active_agent: pane.active_agent.as_deref(),
                         shell_kind: pane.shell_kind.as_deref(),
                         is_ssh: pane.is_ssh,
+                        broadcasting,
                     },
                 );
                 if chrome.clicked_focus && !is_active_pane {
@@ -3108,14 +3152,23 @@ impl OxiditeApp {
             }
         }
 
-        for (pid, bytes) in pending_pane_sends {
-            if let Some(pane) = self.panes.get(&pid)
-                && let Some(ref h) = pane.handle
-            {
-                let handle = h.clone();
-                self.rt.spawn(async move {
-                    let _ = handle.input(bytes).await;
-                });
+        for (source, bytes) in pending_pane_sends {
+            let mut targets = self.core.input_targets();
+            if !targets.contains(&source) {
+                targets = vec![source];
+            }
+            for pid in targets {
+                if let Some(pane) = self.panes.get(&pid)
+                    && (pid == source
+                        || (pane.prompt.is_none() && pane.attach_mode != AttachMode::Viewer))
+                    && let Some(ref h) = pane.handle
+                {
+                    let handle = h.clone();
+                    let bytes = bytes.clone();
+                    self.rt.spawn(async move {
+                        let _ = handle.input(bytes).await;
+                    });
+                }
             }
         }
         if pending_open_changes {

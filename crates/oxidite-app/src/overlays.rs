@@ -41,6 +41,7 @@ pub struct SplitPaneChromeSpec<'a> {
     pub active_agent: Option<&'a str>,
     pub shell_kind: Option<&'a str>,
     pub is_ssh: bool,
+    pub broadcasting: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +65,9 @@ pub fn show_split_pane_chrome(
     let card_rect = spec.rect.shrink2(Vec2::new(margin_x, margin_y));
     let hdr_h = 26.0_f32.min((card_rect.height() * 0.4).max(16.0));
     let radius = CornerRadius::same(7);
-    let border_col = if spec.is_active {
+    let border_col = if spec.broadcasting {
+        p.warn32()
+    } else if spec.is_active {
         p.acc32()
     } else {
         UiPalette::mix(p.line, p.mute, 0.25)
@@ -502,7 +505,7 @@ pub fn show_help_modal(ctx: &egui::Context, p: &UiPalette, help_open: &mut bool)
         return;
     }
     let help_w = (sr.width() - 32.0).clamp(320.0, 460.0);
-    let help_h = (sr.height() - 36.0).clamp(260.0, 380.0);
+    let help_h = (sr.height() - 36.0).clamp(260.0, 400.0);
     egui::Window::new("Keyboard shortcuts")
         .title_bar(false)
         .collapsible(false)
@@ -533,6 +536,7 @@ pub fn show_help_modal(ctx: &egui::Context, p: &UiPalette, help_open: &mut bool)
                 ("Ctrl+Shift+B", "Toggle Workspaces sidebar"),
                 ("Ctrl+Shift+G", "Toggle Changes dock"),
                 ("Ctrl+Shift+L", "Toggle Raw terminal / Composer (per pane)"),
+                ("Ctrl+Shift+I", "Type into all panes of the tab"),
                 ("Ctrl+= / Ctrl+- / Ctrl+0", "Zoom in / out / reset to 70%"),
                 ("Ctrl+,", "Settings & Appearance"),
                 ("Ctrl+Shift+C / V", "Copy selection / Paste"),

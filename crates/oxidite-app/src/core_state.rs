@@ -22,6 +22,8 @@ pub struct TabWorkspace {
     pub tree: SplitNode,
     pub focused_pane: PaneId,
     pub zoomed: bool,
+    /// Keystrokes go to every pane in the tab, not only the focused one.
+    pub broadcast: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -92,6 +94,20 @@ impl WorkspaceCore {
             self.tabs.push(tab);
             self.active_tab = self.tabs.len() - 1;
         }
+    }
+
+    /// Panes that receive typed input: all of the active tab's panes while broadcasting.
+    #[must_use]
+    pub fn input_targets(&self) -> Vec<PaneId> {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return Vec::new();
+        };
+        if !tab.broadcast {
+            return vec![tab.focused_pane];
+        }
+        let mut leaves = Vec::new();
+        tab.tree.collect_leaves(&mut leaves);
+        leaves
     }
 
     pub fn clamp_active_tab(&mut self) {
@@ -266,6 +282,7 @@ mod tests {
                 tree: SplitNode::Leaf(p1),
                 focused_pane: p1,
                 zoomed: false,
+                broadcast: false,
             },
             "afterLast",
         );
@@ -274,6 +291,7 @@ mod tests {
                 tree: SplitNode::Leaf(p2),
                 focused_pane: p2,
                 zoomed: false,
+                broadcast: false,
             },
             "afterCurrent",
         );
@@ -289,5 +307,24 @@ mod tests {
         }
         assert_eq!(core.activity_log.len(), MAX_ACTIVITY_ITEMS);
         assert_eq!(core.activity_log.front().unwrap().title, "ev-20");
+    }
+
+    #[test]
+    fn broadcast_reaches_every_pane_in_the_tab_only() {
+        let mut core = WorkspaceCore::default();
+        let mut tree = SplitNode::Leaf(1);
+        tree.split_leaf(1, 2, SplitAxis::Horizontal);
+        core.insert_tab(
+            TabWorkspace {
+                tree,
+                focused_pane: 2,
+                zoomed: false,
+                broadcast: false,
+            },
+            "afterLast",
+        );
+        assert_eq!(core.input_targets(), vec![2]);
+        core.tabs[0].broadcast = true;
+        assert_eq!(core.input_targets(), vec![1, 2]);
     }
 }
