@@ -6,7 +6,7 @@
 
 Sessions live on `oxidited`, survive disconnects and network drops, launch local OS/WSL shells or connect to remote machines over SSH (`russh` + optional `tmux`), and expose session-scoped Git/Diff/Markdown inspection and multi-device pairing over an authenticated, resumable MessagePack WebSocket protocol.
 
-*(We have transitioned away from the browser TypeScript client in `web/` and the standalone `oxidite-console` tray app toward the unified pure-Rust `oxidite` desktop application, with future Kotlin Multiplatform mobile clients sharing `oxidite-client`.)*
+*(The browser TypeScript client has been removed, so there is currently no browser or phone client. The standalone `oxidite-console` tray app is giving way to the unified pure-Rust `oxidite` desktop application, with future Kotlin Multiplatform mobile clients sharing `oxidite-client`.)*
 
 ---
 
@@ -21,7 +21,7 @@ Sessions live on `oxidited`, survive disconnects and network drops, launch local
    - Server-controlled profile discovery via `GET /api/runtime/shell-profiles` with `Ctrl+Alt+1..9` shortcuts and OS-native/distro icons (`PowerShell`, `Windows PowerShell`, `CMD`, `Git Bash`, installed `WSL` distros like Ubuntu/Kali/Debian/Fedora/Arch, Linux `Bash`/`Zsh`/`Fish`/`sh`, macOS `Zsh`/`Bash`).
    - Agent detection & brand badges (`Claude`, `Codex`, `Antigravity`, `Devin`, `Cursor`).
 3. **Resilience, Security & Direct Pairing (`crates/oxidite-client`, `crates/oxidite-server`)**
-   - Auto-managed loopback gateway (`127.0.0.1:3030`) with token file auth (`~/.oxidite/gateway.token`), zero secret/token leakage into child environments or logs, mandatory TLS (`OXIDITE_TLS_CERT` / `OXIDITE_TLS_KEY`) on non-loopback binds, pinned TLS + Tailscale / direct LAN / upcoming USB phone workflows.
+   - Auto-managed loopback gateway (`127.0.0.1:3030`) with token file auth (`~/.oxidite/gateway.token`), zero secret/token leakage into child environments or logs, mandatory TLS (`OXIDITE_TLS_CERT` / `OXIDITE_TLS_KEY`) on non-loopback binds, pinned TLS + Tailscale / direct LAN / upcoming USB mobile-client workflows.
 
 ---
 
@@ -71,7 +71,6 @@ Pure-Rust Client Core (oxidite-client: resumable WS, REST, pinned TLS)
 | `crates/oxidite-directory` | `SessionDirectory` trait, leases, fencing tokens, partition simulation |
 | `crates/oxidite-theme` | Theme presets and color tokens |
 | `crates/oxidite-console` | Legacy standalone gateway control panel (superseded by `oxidite-app` Settings; scheduled for removal) |
-| `web/` | Legacy browser TypeScript/xterm.js client (frozen/retiring once desktop installers are finalized) |
 
 ---
 

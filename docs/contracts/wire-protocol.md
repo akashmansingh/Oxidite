@@ -1,6 +1,6 @@
 # Wire Protocol Specification
 
-This document defines the WebSocket wire protocol between the Oxidite browser client and the `oxidited` session server.
+This document defines the WebSocket wire protocol between Oxidite clients (`oxidite-client`) and the `oxidited` session server.
 
 ## Overview
 
@@ -11,7 +11,7 @@ This document defines the WebSocket wire protocol between the Oxidite browser cl
 
 ## Protocol Handshake
 
-1. Upon opening the WebSocket connection to `/ws`, the browser must send `ClientMsg::Hello`:
+1. Upon opening the WebSocket connection to `/ws`, the client must send `ClientMsg::Hello`:
    ```rust
    ClientMsg::Hello {
        protocol_version: 1,

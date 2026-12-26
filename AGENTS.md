@@ -6,7 +6,7 @@ Build **Oxidite**, a native, cross-platform pure-Rust terminal platform (`oxidit
 
 The native desktop app (`oxidite-app`) and upcoming KMP mobile client share a pure-Rust client core (`oxidite-client`). The server owns the shells. Sessions live on the server, survive disconnects and network drops, connect to local shells (Windows PowerShell, PowerShell 7, Command Prompt, Git Bash, WSL distros, Bash, Zsh, Fish, POSIX sh) or remote machines over SSH (`russh`), keep SSH connections healthy, and can be shared between users and spread across multiple server nodes.
 
-Oxidite started as an early prototype (`oxidite-desktop`, removed), evolved a stateful session server and web UI (`web/`, now being retired), and is now unified around a pure-Rust native desktop experience with Warp-style Blocks + per-pane Composer, Waveterminal-style unlimited split panes, integrated Git/Diff/Markdown inspection, and local/SSH/Tailscale session management.
+Oxidite started as an early prototype (`oxidite-desktop`, removed), evolved a stateful session server and browser UI (since removed), and is now unified around a pure-Rust native desktop experience with Warp-style Blocks + per-pane Composer, Waveterminal-style unlimited split panes, integrated Git/Diff/Markdown inspection, and local/SSH/Tailscale session management.
 
 The system must:
 
@@ -35,15 +35,17 @@ A human will study this code later. Every non-trivial piece must be readable and
 
 ## Current Status
 
+The phase plan below is historical where it mentions `web/`, TypeScript, or a browser: that client has been removed.
+
 |Phases|Scope|State|
 |---|---|---|
 |0 to 8|Initial desktop terminal prototype (removed; VT, PTY, theme crates extracted into shared server engine)|Complete, superseded|
-|9 to 17|Session server (`oxidited`), SSH, resilience, security, sharing, multi-node, durability, web client|Complete (`web/` now legacy)|
-|Native|Pure-Rust desktop application (`oxidite-app` + `oxidite-client`) replacing `web/` and absorbing `oxidite-console`, plus future KMP mobile client|Active|
+|9 to 17|Session server (`oxidited`), SSH, resilience, security, sharing, multi-node, durability, web client|Complete (web client since removed)|
+|Native|Pure-Rust desktop application (`oxidite-app` + `oxidite-client`) replacing the web client and absorbing `oxidite-console`, plus future KMP mobile client|Active|
 
 Rules for legacy targets:
 
-- Do not add new features to `web/` or legacy `oxidite-console` unless strictly required to keep CI green before final removal.
+- Do not add new features to legacy `oxidite-console` unless strictly required to keep CI green before final removal.
 - Implement all new UI, workspace, split-pane, shell-profile, Git/Diff, and settings features directly in `crates/oxidite-app` and `crates/oxidite-client`.
 
 ## Core Pipeline
@@ -126,7 +128,7 @@ External references:
 |---|---|
 |Async runtime|`tokio`|
 |HTTP + WebSocket|`axum`|
-|Wire encoding|MessagePack via `rmp-serde` (chosen because browsers have mature MessagePack libraries)|
+|Wire encoding|MessagePack via `rmp-serde` (compact, and well supported across client languages)|
 |IDs|`uuid`|
 |SSH client|`russh` (enable exactly one crypto backend feature)|
 |Local PTY|`portable-pty` (blocking; bridge to tokio)|
@@ -161,7 +163,7 @@ Any contributor may work anywhere in the repository. Keep changes coherent with 
 - **Server** (`crates/oxidite-server`, binary `oxidited`): axum app, WebSocket handler, auth, TLS, Git/FS/shell-profile REST APIs, routing/proxying, audit log, metrics.
 - **Client Core** (`crates/oxidite-client`): pure-Rust async WebSocket + HTTP/1.1 REST client, pinned TLS, and multi-transport endpoint handling for desktop and future mobile clients.
 - **Native Desktop App** (`crates/oxidite-app`, binary `oxidite`): `eframe`/`egui` cross-platform app implementing the workspace sidebar, top ribbon, unlimited split panes, per-pane Composer & Blocks/Raw modes, Git/Diff/Markdown viewers, OS shell/distro icons, and unified Settings.
-- **Legacy Console / Web** (`crates/oxidite-console`, `web/`): transitional/retiring packages replaced by `oxidite-app`.
+- **Legacy Console** (`crates/oxidite-console`): transitional/retiring package replaced by `oxidite-app`.
 
 Dependency direction (no cycles): `vt, pty, theme, proto` <- `session` <- `ssh, directory` <- `server`; `vt, theme, proto` <- `client` <- `app`.
 
@@ -196,7 +198,6 @@ oxidite/
 │   ├── oxidite-client/
 │   ├── oxidite-app/
 │   └── oxidite-console/          # legacy gateway tray/UI (retiring)
-├── web/                          # legacy browser client (retiring)
 ├── deploy/
 │   ├── Dockerfile
 │   └── docker-compose.yml        # gateway nodes, postgres, test sshd
@@ -303,7 +304,7 @@ Full spec lives in `docs/contracts/wire-protocol.md`. Non-negotiable rules:
 - `Offset` is the cumulative byte offset of the session output stream. Acks and replay are expressed in offsets.
 - Server output frames are coalesced to at most 64 KiB.
 - **Replay buffer:** a per-session ring buffer, default 8 MiB. On `Attach` with a `last_offset` still inside the buffer, replay the missing bytes. Otherwise send a `Snapshot` (repaint bytes generated from `Terminal`) and continue from there.
-- **Snapshots are repaint escape sequences**, so the browser needs no special code path to apply them.
+- **Snapshots are repaint escape sequences**, so clients need no special code path to apply them.
 - **Flow control:** the client sends `Ack { offset }` as it consumes data. The server stops reading from the backend when unacked bytes exceed a high watermark (default 1 MiB) and resumes below a low watermark (default 256 KiB).
 - **Attach is idempotent.** Repeating the same `Attach` produces the same result.
 - **Input is at-most-once.** After a reconnect, unsent input is dropped, never replayed. Replaying keystrokes can run commands the user did not intend.
@@ -315,7 +316,7 @@ Document and test every row. `docs/guarantees.md` must match this table and be b
 
 |Failure|What happens|Recovery|
 |---|---|---|
-|Browser tab closes or network drops|Session keeps running, state `Detached`|Client reattaches with `last_offset`; replay or snapshot|
+|Client closes or network drops|Session keeps running, state `Detached`|Client reattaches with `last_offset`; replay or snapshot|
 |Gateway-to-target TCP drops, **tmux in use**|SSH channel lost, remote shell survives|State `Reconnecting`; reconnect and reattach to tmux; terminal state reset and redrawn|
 |Gateway-to-target TCP drops, **no tmux**|Remote shell receives SIGHUP|State `Failed`; user starts a new session|
 |Gateway node crashes, SSH + tmux|Connection and local state lost; lease expires|Another node adopts the orphan: reconnect, tmux reattach, new snapshot|
@@ -328,18 +329,18 @@ An SSH session cannot be resumed once its TCP connection dies. Surviving that re
 ## SSH Requirements
 
 - Use `russh` for all SSH. Never spawn the system `ssh`.
-- Auth: password, public key, keyboard-interactive (prompts relayed to the browser). Agent forwarding is off by default.
+- Auth: password, public key, keyboard-interactive (prompts relayed to the client). Agent forwarding is off by default.
 - Host keys: strict by default. Unknown host -> send `HostKeyPrompt`, store the fingerprint on acceptance. Changed key -> refuse the connection and report it clearly.
 - Keepalive: send periodic keepalive requests (default every 15 s). After a configurable number of misses (default 3), mark the session `Degraded`, then begin reconnecting.
 - Reconnect: exponential backoff with full jitter (default 1 s to 30 s), configurable max attempts, surfaced to the client as `Reconnecting { attempt }`.
 - Pooling: one SSH connection per (user, host), many channels, like OpenSSH `ControlMaster`.
-- Resize: forward browser resizes as SSH `window-change`.
+- Resize: forward client resizes as SSH `window-change`.
 - tmux: default multiplexer for SSH sessions is `tmux new-session -A -s oxidite-<session-id>`. If tmux is missing, continue without it and surface a clear "no persistence" warning.
 - Credentials: encrypted at rest; held in memory with `secrecy`/`zeroize`; never logged.
 
 ## Security Requirements
 
-A web terminal is a remote-code-execution endpoint. Treat every item as mandatory, and record the reasoning in `docs/threat-model.md`.
+A terminal gateway is a remote-code-execution endpoint. Treat every item as mandatory, and record the reasoning in `docs/threat-model.md`.
 
 - TLS required on any non-loopback bind.
 - Check the `Origin` header on the WebSocket upgrade (prevents cross-site WebSocket hijacking).
@@ -349,7 +350,7 @@ A web terminal is a remote-code-execution endpoint. Treat every item as mandator
 - Rate limit login and WebSocket connects.
 - Resource limits: max sessions per user, max replay buffer, max message size.
 - Audit log: who connected to what, when, from where. Never record keystrokes or output.
-- Security headers and CSP on the web app.
+- Security headers on HTTP responses.
 - Share links (Phase 15) are scoped, read-only by default, expiring, and revocable.
 
 ## Build Phases
@@ -592,7 +593,6 @@ git switch -c feat/session-replay-buffer
 git fetch origin
 git rebase origin/main
 cargo fmt --check && cargo clippy --workspace -- -D warnings && cargo test --workspace
-(cd web && npm run lint && npm test)
 
 git push -u origin feat/session-replay-buffer
 # open a PR; merge with a merge commit (no squash, history is the progress log)
@@ -628,7 +628,6 @@ If unsure, create a backup branch first: `git branch backup/<name>`.
 - Keep modules under about 500 lines; split when they grow.
 - Public items get doc comments. Failure-handling code gets a comment stating which row of the failure table it implements.
 - Protocol and state-machine logic is covered by unit tests; recovery behavior is covered by chaos or integration tests in `tests/chaos/`.
-- Frontend: TypeScript strict mode, no `any` in protocol code, lint and tests must pass.
 
 Platforms: server (`oxidited`) and native desktop (`oxidite`) across Windows, Linux, and macOS (with pure-Rust rendering across HD/FHD/4K/8K displays); SSH backend is cross-platform; future mobile clients share `oxidite-client`.
 
@@ -652,19 +651,19 @@ Performance targets:
 9. Write plain-language phase/design notes (`docs/learn/phase-N.md` when applicable) so a human can study why each design choice was made.
 10. If blocked, record the blocker in `docs/integration.md` and ask. Do not silently work around a contract.
 11. Ask before adding a dependency outside the tech stack table.
-12. Do not add features to retired legacy `web/` UI; implement all UI and client capabilities in pure Rust inside `crates/oxidite-app` and `crates/oxidite-client`.
+12. Do not reintroduce a browser UI without being asked; implement all UI and client capabilities in pure Rust inside `crates/oxidite-app` and `crates/oxidite-client`.
 
 ## Golden Demo
 
 The full definition lives in `docs/runbooks/demo.md`. The project is demo-ready when all of this works from `docker compose up`:
 
-1. Open the web app and log in over TLS.
+1. Open the `oxidite` app and connect to the gateway over TLS.
 2. Create a local session (loopback mode): a bash prompt appears with correct colors; `vim` and `htop` work; resizing reflows.
 3. Create an SSH session to the compose-provided sshd. The first connection shows a host-key prompt; accepting it connects.
 4. Run `seq 1 100000`, close the tab mid-run, reopen: the screen is identical with no gaps or duplicates.
 5. Run the chaos script that drops the SSH connection: the UI shows `Reconnecting`, then resumes inside the same tmux session with state intact.
 6. Repeat step 5 on a session without tmux: the UI shows a clear `Failed` state.
-7. Open the same session in a second browser as a viewer: output mirrors, only the writer can type, and a stalled viewer does not slow the writer.
+7. Open the same session in a second client as a viewer: output mirrors, only the writer can type, and a stalled viewer does not slow the writer.
 8. With two gateway nodes running: kill the node that owns an SSH+tmux session; the other node adopts it and the client resumes.
 9. The metrics endpoint shows active sessions, reconnect counts, and replay lag.
 

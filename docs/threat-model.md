@@ -1,6 +1,6 @@
 # Oxidite Threat Model
 
-A browser-accessible terminal platform is inherently an endpoint capable of executing arbitrary code. Security must be architectural, defense-in-depth, and verified by automated tests.
+A terminal gateway is inherently an endpoint capable of executing arbitrary code. Security must be architectural, defense-in-depth, and verified by automated tests.
 
 ---
 
