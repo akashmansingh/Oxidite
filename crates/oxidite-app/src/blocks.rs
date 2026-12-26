@@ -1,5 +1,4 @@
-//! Warp-style Command Blocks view transcoded from `web/src/blocks.ts` and `web/src/style.css`
-//! (`.blocks`, `.blk`, `.blk-head`, `.blk-cmd`, `.blk-out`).
+//! Warp-style Command Blocks view.
 //!
 //! Displays each command run via the Composer together with its folder/git context, duration, and
 //! live ANSI-colored terminal output extracted cleanly from `oxidite-vt`, keeping bounded memory.

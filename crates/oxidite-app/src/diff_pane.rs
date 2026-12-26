@@ -1,5 +1,4 @@
-//! Side-by-side syntax-tinted Git Diff viewer (`#diffpane`) and File previewer (`#filepane`)
-//! transcoded 1-to-1 from `web/index.html`, `web/src/style.css`, and `web/src/main.ts`.
+//! Side-by-side syntax-tinted Git Diff viewer and File previewer.
 
 use crate::icons::{self, IconName};
 use crate::markdown::{MdImageCache, MdImageEntry};
@@ -28,7 +27,7 @@ pub enum DiffRow {
     Notice(String),
 }
 
-/// Converts unified diff text into paired side-by-side rows matching `renderDiff` in `web/src/main.ts`.
+/// Converts unified diff text into paired side-by-side rows.
 #[must_use]
 pub fn parse_side_by_side_diff(unified: &str) -> Vec<DiffRow> {
     let mut rows: Vec<DiffRow> = Vec::new();
@@ -221,7 +220,7 @@ fn is_keyword(tok: &str) -> bool {
     )
 }
 
-/// Builds a lightweight syntax-highlighted `LayoutJob` matching `hl()` in `web/src/main.ts`.
+/// Builds a lightweight syntax-highlighted `LayoutJob`.
 #[must_use]
 pub fn highlight_code_job(text: &str, font: &FontId, p: &UiPalette) -> LayoutJob {
     let mut job = LayoutJob::default();

@@ -1,4 +1,4 @@
-//! Exact 1-to-1 port of the 12 CSS and xterm.js themes from `web/src/style.css` and `web/src/terminal.ts`.
+//! The 12 built-in UI and terminal palettes.
 
 use eframe::egui::Color32;
 use oxidite_theme::{Rgb, Theme, ThemeTokens};

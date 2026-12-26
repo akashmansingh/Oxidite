@@ -1,6 +1,6 @@
 //! Resumable WebSocket session client implementing Oxidite's wire protocol invariants.
 //!
-//! Guarantees matching `web/src/connection.ts`:
+//! Guarantees:
 //! - First frame is `Hello { protocol_version, token }`.
 //! - Reconnects automatically with exponential backoff + full jitter (`250ms`..=`30s`).
 //! - Tracks cumulative byte offset; resumes via `Attach { last_offset }` for replay or snapshot.

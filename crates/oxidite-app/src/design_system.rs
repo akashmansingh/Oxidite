@@ -88,7 +88,7 @@ pub fn panel_frame(fill: Color32) -> Frame {
         .stroke(Stroke::NONE)
 }
 
-/// Centered modal / dialog surface frame matching `web/#dlg` and `.palette`.
+/// Centered modal / dialog surface frame.
 pub fn modal_frame(p: &UiPalette) -> Frame {
     Frame::new()
         .fill(p.bg32())
@@ -113,7 +113,7 @@ pub fn hairline_v(painter: &egui::Painter, x: f32, top: f32, bottom: f32, p: &Ui
     );
 }
 
-/// Builds the repeatable `18x18` RGBA radial-dot tile texture matching `web/src/style.css`'s `.empty`.
+/// Builds the repeatable `18x18` RGBA radial-dot tile texture.
 pub fn create_dot_grid_texture(ctx: &egui::Context) -> TextureHandle {
     const STEP: usize = 18;
     let mut dot_pixels = vec![Color32::TRANSPARENT; STEP * STEP];

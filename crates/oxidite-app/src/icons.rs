@@ -1,4 +1,4 @@
-//! Resolution-independent vector icons transcoded from `web/src/icons.ts` plus agent logos.
+//! Resolution-independent vector icons plus agent logos.
 
 use crate::web_themes::UiPalette;
 use eframe::egui::{
@@ -217,7 +217,7 @@ fn sample_cubic(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, steps: usize) -> Vec<Pos
         .collect()
 }
 
-/// Paints any vector icon from `web/src/icons.ts` cleanly inside `rect`.
+/// Paints any vector icon cleanly inside `rect`.
 pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) {
     let scale = (rect.width().min(rect.height()) / 16.0).max(0.75);
     let sw = 1.5 * scale;
@@ -435,7 +435,7 @@ pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) 
     }
 }
 
-/// Flat icon button matching `.ib` and `.ib[aria-pressed="true"]` from `web/src/style.css`.
+/// Flat icon button.
 pub fn icon_button(
     ui: &mut egui::Ui,
     icon_name: IconName,
@@ -534,7 +534,7 @@ pub struct BoxedPlusStyle {
     pub pressed: bool,
 }
 
-/// Square rounded-border `+` button matching `#new` and `.addtab` in `web/src/style.css`.
+/// Square rounded-border `+` button.
 pub fn bordered_plus_button(
     ui: &mut egui::Ui,
     style: BoxedPlusStyle,

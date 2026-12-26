@@ -1,6 +1,6 @@
 //! Theme synchronization and OS font loading for Oxidite.
 //!
-//! Translates the 12 exact `web/src/style.css` palettes (`web_themes::UiPalette`) and `oxidite-theme`
+//! Translates the 12 UI palettes (`web_themes::UiPalette`) and `oxidite-theme`
 //! tokens into `egui` colors and visuals, resolving VT 16/256/truecolor cells identically.
 
 use crate::web_themes::{self, UiPalette};
@@ -450,7 +450,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Applies the exact `web/src/style.css` palette to `egui` visuals cleanly.
+/// Applies the UI palette to `egui` visuals cleanly.
 pub fn apply_web_palette_visuals(ctx: &egui::Context, p: &UiPalette) {
     let mut v = if p.is_dark {
         egui::Visuals::dark()

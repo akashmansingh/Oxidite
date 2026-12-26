@@ -1,5 +1,4 @@
-//! Native GFM Markdown renderer transcoded from `web/src/markdown.ts` and `web/src/style.css`
-//! (`.md-view`). Supports headings, fenced code blocks with Copy button, pipe tables with
+//! Native GFM Markdown renderer. Supports headings, fenced code blocks with Copy button, pipe tables with
 //! alignment, blockquotes, unordered/ordered/task lists, horizontal rules, inline code, bold, and
 //! safe http(s) links.
 

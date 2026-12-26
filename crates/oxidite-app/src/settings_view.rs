@@ -1686,7 +1686,7 @@ fn setting_card(
     changed
 }
 
-/// On/Off pill switch matching `.set-toggle` in `web/src/style.css`.
+/// On/Off pill switch.
 fn pill_toggle(ui: &mut egui::Ui, p: &UiPalette, value: &mut bool) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {

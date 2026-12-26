@@ -1,4 +1,4 @@
-//! Quick-jump Command Palette (`Ctrl+K` / `Ctrl+Shift+P`) matching `web/#cmd-dlg`.
+//! Quick-jump Command Palette (`Ctrl+Shift+P`, or `Cmd+K` on macOS).
 
 use crate::web_themes::UiPalette;
 use eframe::egui::{

@@ -1,6 +1,5 @@
-//! Root `eframe::App` for Oxidite: exact 1-to-1 layout & behavior transcode of `web/`
-//! (`#side` | `#term-pane` | `#diffpane`/`#filepane` | `#chg` + `#bar`), working seamlessly across
-//! Windows, Linux, and macOS.
+//! Root `eframe::App` for Oxidite: sidebar, terminal panes, diff/file pane, Git dock and status
+//! bar, on Windows, Linux, and macOS.
 
 use crate::blocks::{BlockMeta, CommandBlockList};
 use crate::composer::{ComposerContext, ComposerEvent, ComposerState};

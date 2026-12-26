@@ -1,5 +1,4 @@
-//! Right-side Git Changes/History dock (`#chg`) and Left-sidebar Worktree browser (`#fsbox`)
-//! transcoded 1-to-1 from `web/index.html`, `web/src/style.css`, and `web/src/main.ts`.
+//! Right-side Git Changes/History dock and left-sidebar Worktree browser.
 
 use crate::diff_pane::{self, DiffRow, FileViewerState};
 use crate::icons::{self, IconName};

@@ -1,4 +1,4 @@
-//! Optional bottom command composer matching `web/src/composer.ts` and `.composer` in CSS:
+//! Optional bottom command composer:
 //! context chips (folder, branch, changes), flat prompt with inline ghost, Tab completion menu,
 //! and monospace keyboard hint.
 

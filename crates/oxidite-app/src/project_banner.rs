@@ -1,7 +1,6 @@
 //! Native egui Project Detection & Codebase Scanner welcome banner.
 //!
-//! Transcoded 1-to-1 from `web/src/wordmark.ts`, `web/src/project-banner.ts`, and
-//! `web/src/project-banner.css`. Renders the open-top U-frame with offset-shadow block ASCII
+//! Renders the open-top U-frame with offset-shadow block ASCII
 //! wordmark, clickable quick commands, and the `Oxidite Project Report` table above a fresh shell.
 
 use crate::theme_sync;
@@ -347,7 +346,7 @@ pub fn show_project_banner(
     let mut action = None;
     let is_light =
         u16::from(palette.bg.r) + u16::from(palette.bg.g) + u16::from(palette.bg.b) > 384;
-    // Exact Oxidite brand teal matching `web/src/project-banner.css` (`--ox-accent`)
+    // Exact Oxidite brand teal (`--ox-accent`)
     let accent = if is_light {
         Color32::from_rgb(0x0f, 0x76, 0x6e)
     } else {
