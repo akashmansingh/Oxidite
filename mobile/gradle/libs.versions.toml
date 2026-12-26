@@ -1,0 +1,23 @@
+[versions]
+# Checked for compatibility: AGP 9.5 requires Gradle >= 9.6 (we pin the wrapper to 9.9.4)
+# and JDK >= 17. Kotlin/Compose pairs are the current stable releases.
+agp = "9.5.3"
+kotlin = "2.5.0"
+composeMultiplatform = "1.13.0"
+activityCompose = "1.13.1"
+securityCrypto = "1.1.0-alpha06"
+
+[libraries]
+androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
+androidx-security-crypto = { module = "androidx.security:security-crypto", version.ref = "securityCrypto" }
+# CMP 1.10+ deprecated the `compose.*` Gradle-plugin aliases; declare directly.
+compose-foundation = { module = "org.jetbrains.compose.foundation:foundation", version.ref = "composeMultiplatform" }
+compose-material3 = { module = "org.jetbrains.compose.material3:material3", version.ref = "composeMultiplatform" }
+compose-ui = { module = "org.jetbrains.compose.ui:ui", version.ref = "composeMultiplatform" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+android-kotlin-multiplatform-library = { id = "com.android.kotlin.multiplatform.library", version.ref = "agp" }
+kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
+compose-multiplatform = { id = "org.jetbrains.compose", version.ref = "composeMultiplatform" }
+compose-compiler = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
