@@ -2,7 +2,7 @@
 .SYNOPSIS
     Starts oxidited and the native Oxidite app together, and cleanly stops oxidited on exit.
     Shares %USERPROFILE%\.oxidite\oxidite.db and gateway.token by default so paired devices
-    and Local Vault PINs work seamlessly across dev runs, oxidited.exe, and oxidite-console.
+    and Local Vault PINs work seamlessly across dev runs, oxidited.exe, and the oxidite app.
 #>
 [CmdletBinding()]
 param(

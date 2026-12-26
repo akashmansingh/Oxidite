@@ -3,8 +3,7 @@
     Builds release artifacts for Oxidite:
       1. oxidited.exe (single-file session gateway)
       2. oxidite.exe (native pure-Rust desktop terminal app)
-      3. oxidite-console.exe (native pure-Rust GPU control panel — zero WebView2)
-      4. SHA256SUMS.txt and per-user WiX .msi bundling all three executables
+      3. SHA256SUMS.txt and per-user WiX .msi bundling both executables
 #>
 [CmdletBinding()]
 param(
@@ -26,8 +25,8 @@ $ChecksumFile = Join-Path $DistDir "SHA256SUMS.txt"
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 if (Test-Path $ChecksumFile) { Remove-Item $ChecksumFile -Force }
 
-# 1. Build release oxidited.exe, oxidite.exe and oxidite-console.exe
-Write-Host "[1/3] Building release oxidited.exe, oxidite.exe and oxidite-console.exe..." -ForegroundColor Cyan
+# 1. Build release oxidited.exe and oxidite.exe
+Write-Host "[1/3] Building release oxidited.exe and oxidite.exe..." -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
     & cargo build --release -p oxidite-server --bin oxidited
@@ -35,21 +34,15 @@ try {
 
     & cargo build --release -p oxidite-app --bin oxidite
     if ($LASTEXITCODE -ne 0) { throw "oxidite build failed (exit $LASTEXITCODE)" }
-
-    & cargo build --release -p oxidite-console --bin oxidite-console
-    if ($LASTEXITCODE -ne 0) { throw "oxidite-console build failed (exit $LASTEXITCODE)" }
 } finally {
     Pop-Location
 }
 
 $GatewayBuilt = Join-Path $RepoRoot "target\release\oxidited.exe"
 $AppBuilt = Join-Path $RepoRoot "target\release\oxidite.exe"
-$ConsoleBuilt = Join-Path $RepoRoot "target\release\oxidite-console.exe"
 if (-not (Test-Path $GatewayBuilt)) { throw "Missing built binary: $GatewayBuilt" }
 if (-not (Test-Path $AppBuilt)) { throw "Missing built binary: $AppBuilt" }
-if (-not (Test-Path $ConsoleBuilt)) { throw "Missing built binary: $ConsoleBuilt" }
 
-# oxidite-console is a standalone pure-Rust native GPU binary (no WebView2Loader.dll needed).
 
 function Invoke-AuthenticodeSign {
     param([string]$FilePath)
@@ -83,16 +76,13 @@ function Invoke-AuthenticodeSign {
 
 Invoke-AuthenticodeSign -FilePath $GatewayBuilt
 Invoke-AuthenticodeSign -FilePath $AppBuilt
-Invoke-AuthenticodeSign -FilePath $ConsoleBuilt
 
 # 2. Copy standalone .exe release artifacts and compute SHA-256 checksums
 Write-Host "[2/3] Packaging standalone executables and checksums..." -ForegroundColor Cyan
 $OutGateway = Join-Path $DistDir "oxidited-windows-x64.exe"
 $OutApp = Join-Path $DistDir "oxidite-windows-x64.exe"
-$OutConsole = Join-Path $DistDir "oxidite-console-windows-x64.exe"
 Copy-Item -Path $GatewayBuilt -Destination $OutGateway -Force
 Copy-Item -Path $AppBuilt -Destination $OutApp -Force
-Copy-Item -Path $ConsoleBuilt -Destination $OutConsole -Force
 
 function Get-Sha256Hex {
     param([string]$FilePath)
@@ -109,7 +99,7 @@ function Get-Sha256Hex {
     }
 }
 
-$DistArtifacts = @($OutGateway, $OutApp, $OutConsole)
+$DistArtifacts = @($OutGateway, $OutApp)
 
 foreach ($artifact in $DistArtifacts) {
     $hash = Get-Sha256Hex -FilePath $artifact
@@ -119,7 +109,7 @@ foreach ($artifact in $DistArtifacts) {
     Write-Host "    $name ($mb MB) — $hash" -ForegroundColor Green
 }
 
-# 3. Optional per-user WiX MSI bundling all three binaries + Start Menu & Desktop shortcuts
+# 3. Optional per-user WiX MSI bundling both binaries + Start Menu & Desktop shortcuts
 if ($BuildMsi) {
     if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
         throw "WiX CLI ('wix') not found. Install via: dotnet tool install --global wix"
@@ -142,7 +132,6 @@ if ($BuildMsi) {
         "-d", "Version=$MsiNumericVersion",
         "-d", "GatewayBinPath=$GatewayBuilt",
         "-d", "AppBinPath=$AppBuilt",
-        "-d", "ConsoleBinPath=$ConsoleBuilt",
         "-o", $MsiOut
     )
 

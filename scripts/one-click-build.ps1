@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    One-click build, test, and package pipeline for Oxidite (oxidite.exe + oxidited.exe + oxidite-console.exe + MSI).
+    One-click build, test, and package pipeline for Oxidite (oxidite.exe + oxidited.exe + MSI).
 .DESCRIPTION
-    Stops any active oxidite/oxidite-console/oxidited processes holding binary file locks, runs the Rust checks,
+    Stops any active oxidite/oxidited processes holding binary file locks, runs the Rust checks,
     builds signed or local release artifacts + per-user MSI via scripts/build-release.ps1, and optionally
     launches oxidite-windows-x64.exe for testing.
 #>
@@ -24,7 +24,7 @@ $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Write-Host "=== Oxidite One-Click Build & Test (v$Version) ===" -ForegroundColor Cyan
 
 # Prevent Windows file-lock errors (os error 32) on target\release\*.exe
-foreach ($procName in @("oxidite", "oxidite-console", "oxidited")) {
+foreach ($procName in @("oxidite", "oxidited")) {
     Get-Process -Name $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 
@@ -41,12 +41,10 @@ try {
         & cargo test --offline --locked --workspace --all-targets
         if ($LASTEXITCODE -ne 0) { throw "cargo test (workspace) failed" }
     } else {
-        & cargo clippy --offline --locked -p oxidite-app -p oxidite-console -p oxidite-server --all-targets -- -D warnings
+        & cargo clippy --offline --locked -p oxidite-app -p oxidite-server --all-targets -- -D warnings
         if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
         & cargo test --offline --locked -p oxidite-app --all-targets
         if ($LASTEXITCODE -ne 0) { throw "oxidite-app tests failed" }
-        & cargo test --offline --locked -p oxidite-console
-        if ($LASTEXITCODE -ne 0) { throw "oxidite-console tests failed" }
         & cargo test --offline --locked -p oxidite-server --test console_api
         if ($LASTEXITCODE -ne 0) { throw "console_api integration test failed" }
     }

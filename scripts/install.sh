@@ -15,14 +15,15 @@
 #   --dmg               Download & open the macOS .dmg installer (macOS)
 #   --with-systemd      Enable oxidited.service systemd user unit (Linux binary install)
 #   --install-dir <dir> Custom installation directory
-#   --uninstall         Remove the installed oxidited, oxidite and oxidite-console binaries
+#   --uninstall         Remove the installed oxidited and oxidite binaries
 
 set -euo pipefail
 
 REPO="akashmansingh/Oxidite"
 BIN_NAME="oxidited"
 APP_NAME="oxidite"
-CONSOLE_NAME="oxidite-console"
+# Shipped by older releases; removed on upgrade and uninstall.
+LEGACY_CONSOLE_NAME="oxidite-console"
 VERSION="${OXIDITE_VERSION:-latest}"
 INSTALL_DIR="${OXIDITE_INSTALL_DIR:-}"
 UNINSTALL=0
@@ -161,7 +162,7 @@ verify_sha256() {
 
 if [ "$UNINSTALL" -eq 1 ]; then
     TARGET_DIR="$(resolve_install_dir)"
-    for name in "$BIN_NAME" "$APP_NAME" "$CONSOLE_NAME"; do
+    for name in "$BIN_NAME" "$APP_NAME" "$LEGACY_CONSOLE_NAME"; do
         TARGET_BIN="$TARGET_DIR/$name"
         if [ -f "$TARGET_BIN" ]; then
             if [ -w "$TARGET_DIR" ]; then
@@ -300,7 +301,7 @@ if [ "$INSTALL_DMG" -eq 1 ]; then
     log "Downloading ${ASSET_NAME} (${RELEASE_TAG}) to ${DMG_PATH}..."
     curl -fSL --progress-bar "$ASSET_URL" -o "$DMG_PATH"
     verify_sha256 "$DMG_PATH" "$ASSET_NAME" "$CHECKSUMS_URL" "$TMP_DIR"
-    log "Opening ${DMG_PATH} — drag 'Oxidite.app' (and optionally 'Oxidite Console.app') into Applications."
+    log "Opening ${DMG_PATH} — drag 'Oxidite.app' into Applications."
     open "$DMG_PATH" || true
     exit 0
 fi
@@ -326,17 +327,21 @@ TARGET_DIR="$(resolve_install_dir)"
 install_binary "$EXTRACTED_BIN" "$TARGET_DIR" "$BIN_NAME"
 log "Installed ${BIN_NAME} ${RELEASE_TAG} to ${TARGET_DIR}/${BIN_NAME}"
 
-# The desktop app (and, on Linux, the control panel) ship in the same archive. Releases built
-# before the native app existed only contain oxidited, so these two are optional.
-for name in "$APP_NAME" "$CONSOLE_NAME"; do
-    extra_bin="$(find "$TMP_DIR" -type f -name "$name" | head -n1)"
-    if [ -n "$extra_bin" ]; then
-        install_binary "$extra_bin" "$TARGET_DIR" "$name"
-        log "Installed ${name} ${RELEASE_TAG} to ${TARGET_DIR}/${name}"
-    elif [ "$name" = "$APP_NAME" ]; then
-        log "Note: ${ASSET_NAME} does not include the '${APP_NAME}' desktop app (only the gateway was installed)."
+# The desktop app ships in the same archive. Releases built before it existed only contain
+# oxidited, so it is optional.
+app_bin="$(find "$TMP_DIR" -type f -name "$APP_NAME" | head -n1)"
+if [ -n "$app_bin" ]; then
+    install_binary "$app_bin" "$TARGET_DIR" "$APP_NAME"
+    log "Installed ${APP_NAME} ${RELEASE_TAG} to ${TARGET_DIR}/${APP_NAME}"
+    # The control panel was folded into the app; drop a copy left by an older install.
+    legacy="${TARGET_DIR}/${LEGACY_CONSOLE_NAME}"
+    if [ -f "$legacy" ]; then
+        if [ -w "$TARGET_DIR" ]; then rm -f "$legacy"; else sudo rm -f "$legacy"; fi
+        log "Removed obsolete ${legacy}"
     fi
-done
+else
+    log "Note: ${ASSET_NAME} does not include the '${APP_NAME}' desktop app (only the gateway was installed)."
+fi
 
 case ":${PATH}:" in
     *":${TARGET_DIR}:"*) ;;

@@ -97,7 +97,6 @@ jobs:
           path: |
             dist/v${{ needs.meta.outputs.version }}/oxidited-windows-x64.exe
             dist/v${{ needs.meta.outputs.version }}/oxidite-windows-x64.exe
-            dist/v${{ needs.meta.outputs.version }}/oxidite-console-windows-x64.exe
             dist/v${{ needs.meta.outputs.version }}/oxidite-${{ needs.meta.outputs.version }}-x64.msi
             dist/v${{ needs.meta.outputs.version }}/SHA256SUMS.windows.txt
 
@@ -120,10 +119,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
 
-      - name: Build oxidited & oxidite-console release binaries
+      - name: Build oxidited & oxidite release binaries
         run: |
           cargo build --release --locked -p oxidite-server --bin oxidited
-          cargo build --release --locked -p oxidite-console --bin oxidite-console
           cargo build --release --locked -p oxidite-app --bin oxidite
 
       - name: Package Debian (.deb) and portable .tar.gz
@@ -157,10 +155,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
 
-      - name: Build oxidited & oxidite-console release binaries (arm64)
+      - name: Build oxidited & oxidite release binaries (arm64)
         run: |
           cargo build --release --locked -p oxidite-server --bin oxidited
-          cargo build --release --locked -p oxidite-console --bin oxidite-console
           cargo build --release --locked -p oxidite-app --bin oxidite
 
       - name: Package Debian (.deb) and portable .tar.gz (arm64)
@@ -186,10 +183,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
 
-      - name: Build oxidited & oxidite-console release binaries
+      - name: Build oxidited & oxidite release binaries
         run: |
           cargo build --release --locked -p oxidite-server --bin oxidited
-          cargo build --release --locked -p oxidite-console --bin oxidite-console
           cargo build --release --locked -p oxidite-app --bin oxidite
 
       - name: Package macOS .app, .dmg & .tar.gz

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds macOS `Oxidite.app` (native desktop terminal) and `Oxidite Console.app` (gateway control
-# panel) bundles, a compressed drag-to-Applications `.dmg` disk image, and a portable `.tar.gz` CLI archive.
+# Builds the macOS `Oxidite.app` bundle, a compressed drag-to-Applications `.dmg` disk image, and a
+# portable `.tar.gz` CLI archive.
 #
 # Usage:
 #   bash packaging/macos/build-dmg.sh <version> [arch] [out_dir]
@@ -16,12 +16,10 @@ OUT_DIR="${3:-dist/macos}"
 
 GATEWAY_BIN="${OXIDITED_BIN:-target/release/oxidited}"
 APP_BIN="${OXIDITE_APP_BIN:-target/release/oxidite}"
-CONSOLE_BIN="${OXIDITE_CONSOLE_BIN:-target/release/oxidite-console}"
 ICON_PNG="crates/oxidite-app/icons/icon-512.png"
 
 [ -f "$GATEWAY_BIN" ] || { echo "Missing gateway binary: $GATEWAY_BIN" >&2; exit 1; }
 [ -f "$APP_BIN" ] || { echo "Missing app binary: $APP_BIN" >&2; exit 1; }
-[ -f "$CONSOLE_BIN" ] || { echo "Missing console binary: $CONSOLE_BIN" >&2; exit 1; }
 
 BUNDLE_SHORT_VER="${VERSION%%-*}"
 STAGE_DIR="$(mktemp -d)"
@@ -30,7 +28,7 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 DMG_ROOT="${STAGE_DIR}/dmg"
 mkdir -p "$DMG_ROOT"
 
-# Generate native macOS .icns icon from icon-512.png using sips + iconutil (shared by both bundles)
+# Generate native macOS .icns icon from icon-512.png using sips + iconutil
 ICNS_FILE=""
 if [ -f "$ICON_PNG" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
     ICONSET_DIR="${STAGE_DIR}/Oxidite.iconset"
@@ -47,12 +45,11 @@ if [ -f "$ICON_PNG" ] && command -v sips >/dev/null 2>&1 && command -v iconutil 
 fi
 
 # make_bundle <bundle dir name> <display name> <main executable> <bundle id>
-# Every bundle carries all three binaries so the app can find `oxidited` next to itself.
+# The bundle carries both binaries so the app can find `oxidited` next to itself.
 make_bundle() {
     local bundle="${DMG_ROOT}/$1" display="$2" exe="$3" bundle_id="$4"
     mkdir -p "${bundle}/Contents/MacOS" "${bundle}/Contents/Resources"
     install -m 0755 "$APP_BIN" "${bundle}/Contents/MacOS/oxidite"
-    install -m 0755 "$CONSOLE_BIN" "${bundle}/Contents/MacOS/oxidite-console"
     install -m 0755 "$GATEWAY_BIN" "${bundle}/Contents/MacOS/oxidited"
 
     local icon_entry=""
@@ -100,7 +97,6 @@ PLIST
 }
 
 make_bundle "Oxidite.app" "Oxidite" "oxidite" "dev.akashmansingh.oxidite"
-make_bundle "Oxidite Console.app" "Oxidite Console" "oxidite-console" "dev.akashmansingh.oxidite.console"
 
 # Standard drag-to-Applications symlink inside the DMG
 ln -s /Applications "${DMG_ROOT}/Applications"

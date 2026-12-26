@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Builds a proper Debian (.deb) package and portable .tar.gz archive for Oxidite on Linux x86_64.
-# Packages `oxidited` (session gateway), `oxidite` (native Rust desktop terminal app) and
-# `oxidite-console` (native Rust GPU control panel), plus desktop entries, hicolor app icons,
-# and a systemd --user service unit.
+# Packages `oxidited` (session gateway) and `oxidite` (native Rust desktop terminal app), plus a
+# desktop entry, hicolor app icons, and a systemd --user service unit.
 #
 # Usage:
 #   bash packaging/linux/build-deb.sh <version> [arch] [out_dir]
@@ -18,14 +17,12 @@ OUT_DIR="${3:-dist/linux}"
 
 GATEWAY_BIN="${OXIDITED_BIN:-target/release/oxidited}"
 APP_BIN="${OXIDITE_APP_BIN:-target/release/oxidite}"
-CONSOLE_BIN="${OXIDITE_CONSOLE_BIN:-target/release/oxidite-console}"
 ICON_512="crates/oxidite-app/icons/icon-512.png"
 ICON_192="crates/oxidite-app/icons/icon-192.png"
 ICON_SVG="crates/oxidite-app/icons/icon.svg"
 
 [ -f "$GATEWAY_BIN" ] || { echo "Missing gateway binary: $GATEWAY_BIN" >&2; exit 1; }
 [ -f "$APP_BIN" ] || { echo "Missing app binary: $APP_BIN" >&2; exit 1; }
-[ -f "$CONSOLE_BIN" ] || { echo "Missing console binary: $CONSOLE_BIN" >&2; exit 1; }
 command -v dpkg-deb >/dev/null 2>&1 || { echo "dpkg-deb is required to build .deb packages" >&2; exit 1; }
 
 # Debian version sorting uses `~` for pre-releases so `0.2.0~beta.1` sorts cleanly BEFORE `0.2.0`.
@@ -47,7 +44,6 @@ mkdir -p \
 
 install -m 0755 "$GATEWAY_BIN" "${PKG_ROOT}/usr/bin/oxidited"
 install -m 0755 "$APP_BIN" "${PKG_ROOT}/usr/bin/oxidite"
-install -m 0755 "$CONSOLE_BIN" "${PKG_ROOT}/usr/bin/oxidite-console"
 [ -f "$ICON_512" ] && install -m 0644 "$ICON_512" "${PKG_ROOT}/usr/share/icons/hicolor/512x512/apps/oxidite.png"
 [ -f "$ICON_192" ] && install -m 0644 "$ICON_192" "${PKG_ROOT}/usr/share/icons/hicolor/192x192/apps/oxidite.png"
 [ -f "$ICON_SVG" ] && install -m 0644 "$ICON_SVG" "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps/oxidite.svg"
@@ -69,21 +65,6 @@ StartupNotify=true
 StartupWMClass=oxidite
 DESKTOP
 chmod 0644 "${PKG_ROOT}/usr/share/applications/oxidite.desktop"
-
-cat > "${PKG_ROOT}/usr/share/applications/oxidite-console.desktop" <<'DESKTOP'
-[Desktop Entry]
-Name=Oxidite Console
-Comment=Oxidite Terminal Session Gateway Control Panel
-Exec=/usr/bin/oxidite-console
-Icon=oxidite
-Terminal=false
-Type=Application
-Categories=Development;System;TerminalEmulator;
-StartupNotify=true
-# Must equal the window app id set by oxidite-console so the dock uses this entry's icon.
-StartupWMClass=oxidite-console
-DESKTOP
-chmod 0644 "${PKG_ROOT}/usr/share/applications/oxidite-console.desktop"
 
 cat > "${PKG_ROOT}/usr/lib/systemd/user/oxidited.service" <<'UNIT'
 [Unit]
@@ -119,8 +100,8 @@ Depends: libc6, libxkbcommon0, libgl1 | libegl1
 Recommends: tmux
 Description: Native terminal app with persistent local and SSH sessions
  Oxidite runs persistent server-owned local PTY and native SSH terminal sessions
- behind a single-file Rust gateway (oxidited). It ships a native Rust desktop
- terminal app (oxidite) and a native Rust GPU control panel (oxidite-console).
+ behind a single-file Rust gateway (oxidited), with a native Rust desktop
+ terminal app (oxidite).
 CONTROL
 chmod 0644 "${PKG_ROOT}/DEBIAN/control"
 
@@ -159,7 +140,6 @@ TAR_STAGE="${STAGE_DIR}/oxidite-v${VERSION}-linux-${TAR_ARCH}"
 mkdir -p "$TAR_STAGE"
 install -m 0755 "$GATEWAY_BIN" "${TAR_STAGE}/oxidited"
 install -m 0755 "$APP_BIN" "${TAR_STAGE}/oxidite"
-install -m 0755 "$CONSOLE_BIN" "${TAR_STAGE}/oxidite-console"
 [ -f "README.md" ] && cp "README.md" "${TAR_STAGE}/"
 [ -f "docs/CHANGELOG.md" ] && cp "docs/CHANGELOG.md" "${TAR_STAGE}/"
 TAR_FILE="${OUT_DIR}/oxidite-v${VERSION}-linux-${TAR_ARCH}.tar.gz"

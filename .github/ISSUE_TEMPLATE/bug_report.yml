@@ -30,7 +30,7 @@ body:
       label: Affected Component
       options:
         - Browser / Mobile Terminal UI
-        - Native Desktop Console (oxidite-console)
+        - Native Desktop App (oxidite)
         - Gateway Server (oxidited)
         - SSH / tmux / Agent Detection
         - Tailscale Serve / QR Pairing
@@ -42,7 +42,7 @@ body:
     attributes:
       label: Steps to Reproduce
       placeholder: |
-        1. Start oxidite-console and flip gateway ON
+        1. Start the oxidite app
         2. Open ...
         3. Observe ...
     validations:

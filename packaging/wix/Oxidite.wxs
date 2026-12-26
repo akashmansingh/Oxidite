@@ -1,9 +1,7 @@
 <!--
-  WiX Toolset v4/v5/v6 per-user MSI packaging oxidited.exe (session gateway), oxidite.exe (native
-  desktop terminal app) and oxidite-console.exe (gateway control panel), plus Start Menu & Desktop
-  shortcuts with the Oxidite app icon (zero UAC elevation required).
-  The Desktop shortcut and the first Start Menu entry launch oxidite.exe; Oxidite Console stays in the
-  Start Menu only.
+  WiX Toolset v4/v5/v6 per-user MSI packaging oxidited.exe (session gateway) and oxidite.exe (native
+  desktop terminal app), plus Start Menu & Desktop shortcuts with the Oxidite app icon (zero UAC
+  elevation required).
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
@@ -56,18 +54,6 @@
       <File Id="OxiditeAppExe" Source="$(var.AppBinPath)" KeyPath="yes" />
     </Component>
 
-    <!-- Native pure-Rust Console binary -->
-    <Component Id="OxiditeConsoleExecutable" Directory="BinFolder" Guid="8E2C4A19-6B7D-41A3-B50F-2D9C41E8A712">
-      <File Id="OxiditeConsoleExe" Source="$(var.ConsoleBinPath)" KeyPath="yes" />
-    </Component>
-
-    <?ifdef var.WebView2LoaderPath ?>
-    <!-- WebView2Loader.dll required alongside oxidite-console.exe on windows-gnu builds -->
-    <Component Id="WebView2LoaderDll" Directory="BinFolder" Guid="A91C4F28-6E3B-4A1D-9C07-4B8E15D2A3F1">
-      <File Id="WebView2LoaderFile" Source="$(var.WebView2LoaderPath)" KeyPath="yes" />
-    </Component>
-    <?endif ?>
-
     <!-- Start Menu shortcut for the app (HKCU RegistryValue KeyPath required for per-user MSI ICE38/ICE43) -->
     <Component Id="AppStartMenuShortcut" Directory="OxiditeStartMenuFolder" Guid="E2F40A6B-1D93-4C78-A5B2-0839D6C1B7E3">
       <?ifdef var.IconPath ?>
@@ -86,38 +72,11 @@
           Target="[#OxiditeAppExe]"
           WorkingDirectory="BinFolder" />
       <?endif ?>
-      <RegistryValue
-          Root="HKCU"
-          Key="Software\AkashMansingh\Oxidite"
-          Name="AppStartMenuShortcutInstalled"
-          Type="integer"
-          Value="1"
-          KeyPath="yes" />
-    </Component>
-
-    <!-- Start Menu shortcut for the gateway control panel -->
-    <Component Id="ConsoleStartMenuShortcut" Directory="OxiditeStartMenuFolder" Guid="5A1D9F30-8C4E-4B21-9D17-6F0A32C8E445">
-      <?ifdef var.IconPath ?>
-      <Shortcut
-          Id="StartMenuOxiditeConsole"
-          Name="Oxidite Console"
-          Description="Oxidite Terminal Gateway Control Panel"
-          Target="[#OxiditeConsoleExe]"
-          WorkingDirectory="BinFolder"
-          Icon="OxiditeAppIcon" />
-      <?else ?>
-      <Shortcut
-          Id="StartMenuOxiditeConsole"
-          Name="Oxidite Console"
-          Description="Oxidite Terminal Gateway Control Panel"
-          Target="[#OxiditeConsoleExe]"
-          WorkingDirectory="BinFolder" />
-      <?endif ?>
       <RemoveFolder Id="RemoveOxiditeStartMenuFolder" On="uninstall" />
       <RegistryValue
           Root="HKCU"
           Key="Software\AkashMansingh\Oxidite"
-          Name="StartMenuShortcutInstalled"
+          Name="AppStartMenuShortcutInstalled"
           Type="integer"
           Value="1"
           KeyPath="yes" />
@@ -150,15 +109,10 @@
           KeyPath="yes" />
     </Component>
 
-    <Feature Id="MainFeature" Title="Oxidite App, Gateway &amp; Console" Level="1">
+    <Feature Id="MainFeature" Title="Oxidite App &amp; Gateway" Level="1">
       <ComponentRef Id="OxiditedExecutable" />
       <ComponentRef Id="OxiditeAppExecutable" />
-      <ComponentRef Id="OxiditeConsoleExecutable" />
-      <?ifdef var.WebView2LoaderPath ?>
-      <ComponentRef Id="WebView2LoaderDll" />
-      <?endif ?>
       <ComponentRef Id="AppStartMenuShortcut" />
-      <ComponentRef Id="ConsoleStartMenuShortcut" />
       <ComponentRef Id="AppDesktopShortcut" />
     </Feature>
   </Package>
