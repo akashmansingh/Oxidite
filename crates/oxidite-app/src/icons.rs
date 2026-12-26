@@ -15,6 +15,12 @@ pub struct IconAtlas {
     pub devin: TextureHandle,
     pub cursor: TextureHandle,
     pub powershell: TextureHandle,
+    pub shell_bash: TextureHandle,
+    pub shell_ubuntu: TextureHandle,
+    pub shell_fedora: TextureHandle,
+    pub shell_debian: TextureHandle,
+    pub shell_kali: TextureHandle,
+    pub shell_arch: TextureHandle,
     pub play: TextureHandle,
     pub pause: TextureHandle,
     pub jump_top: TextureHandle,
@@ -70,6 +76,42 @@ impl IconAtlas {
                 "oxidite-agent-powershell",
                 48,
                 include_bytes!("../icons/agent-powershell.rgba"),
+            ),
+            shell_bash: load_rgba_tex(
+                ctx,
+                "oxidite-shell-bash",
+                48,
+                include_bytes!("../icons/shell-bash.rgba"),
+            ),
+            shell_ubuntu: load_rgba_tex(
+                ctx,
+                "oxidite-shell-ubuntu",
+                48,
+                include_bytes!("../icons/shell-ubuntu.rgba"),
+            ),
+            shell_fedora: load_rgba_tex(
+                ctx,
+                "oxidite-shell-fedora",
+                48,
+                include_bytes!("../icons/shell-fedora.rgba"),
+            ),
+            shell_debian: load_rgba_tex(
+                ctx,
+                "oxidite-shell-debian",
+                48,
+                include_bytes!("../icons/shell-debian.rgba"),
+            ),
+            shell_kali: load_rgba_tex(
+                ctx,
+                "oxidite-shell-kali",
+                48,
+                include_bytes!("../icons/shell-kali.rgba"),
+            ),
+            shell_arch: load_rgba_tex(
+                ctx,
+                "oxidite-shell-arch",
+                48,
+                include_bytes!("../icons/shell-arch.rgba"),
             ),
             play: load_rgba_tex(
                 ctx,
@@ -143,6 +185,7 @@ pub enum IconName {
     Branch,
     File,
     Prompt,
+    Cmd,
     Refresh,
     ChevronDown,
     ChevronRight,
@@ -329,6 +372,19 @@ pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) 
                 stroke,
             ));
             painter.line_segment([p16(9.5, 12.0), p16(12.5, 12.0)], stroke);
+        }
+        IconName::Cmd => {
+            painter.rect_stroke(
+                r16(1.8, 2.8, 12.4, 10.4),
+                CornerRadius::same((2.0 * scale).round() as u8),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            painter.add(Shape::line(
+                vec![p16(4.2, 5.5), p16(7.2, 8.0), p16(4.2, 10.5)],
+                stroke,
+            ));
+            painter.line_segment([p16(8.4, 10.5), p16(11.6, 10.5)], stroke);
         }
         IconName::Refresh => {
             let center = p16(8.0, 8.0);
@@ -590,9 +646,46 @@ pub fn draw_agent_badge(
         );
         return;
     }
-    if shell_kind.is_some_and(|k| k.eq_ignore_ascii_case("powershell")) {
-        draw_tex_icon(painter, rect, &atlas.powershell, Color32::WHITE);
-        return;
+    if let Some(sk) = shell_kind {
+        match sk.to_ascii_lowercase().as_str() {
+            "powershell" => {
+                draw_tex_icon(painter, rect, &atlas.powershell, Color32::WHITE);
+                return;
+            }
+            "bash" | "git-bash" => {
+                draw_tex_icon(painter, rect, &atlas.shell_bash, Color32::WHITE);
+                return;
+            }
+            "ubuntu" => {
+                draw_tex_icon(painter, rect, &atlas.shell_ubuntu, Color32::WHITE);
+                return;
+            }
+            "fedora" => {
+                draw_tex_icon(painter, rect, &atlas.shell_fedora, Color32::WHITE);
+                return;
+            }
+            "debian" => {
+                draw_tex_icon(painter, rect, &atlas.shell_debian, Color32::WHITE);
+                return;
+            }
+            "kali" => {
+                draw_tex_icon(painter, rect, &atlas.shell_kali, Color32::WHITE);
+                return;
+            }
+            "arch" => {
+                draw_tex_icon(painter, rect, &atlas.shell_arch, Color32::WHITE);
+                return;
+            }
+            "cmd" => {
+                draw_icon(painter, rect.shrink(0.5), IconName::Cmd, palette.fg32());
+                return;
+            }
+            "zsh" | "fish" | "sh" | "wsl" => {
+                draw_icon(painter, rect.shrink(0.5), IconName::Prompt, palette.acc32());
+                return;
+            }
+            _ => {}
+        }
     }
 
     draw_icon(

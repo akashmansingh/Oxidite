@@ -20,6 +20,7 @@ pub enum AppAction {
     ToggleGitPanel,
     ToggleComposer,
     SearchScrollback,
+    OpenShellProfile(u8),
     OpenHelp,
     OpenSettings,
     ZoomIn,
@@ -70,6 +71,23 @@ pub fn match_shortcut(key: Key, modifiers: Modifiers) -> Option<AppAction> {
             Key::Minus => return Some(AppAction::ZoomOut),
             Key::Num0 => return Some(AppAction::ZoomReset),
             _ => {}
+        }
+    }
+    if modifiers.alt && (modifiers.ctrl || modifiers.command) && !modifiers.shift {
+        let profile_slot = match key {
+            Key::Num1 => Some(1),
+            Key::Num2 => Some(2),
+            Key::Num3 => Some(3),
+            Key::Num4 => Some(4),
+            Key::Num5 => Some(5),
+            Key::Num6 => Some(6),
+            Key::Num7 => Some(7),
+            Key::Num8 => Some(8),
+            Key::Num9 => Some(9),
+            _ => None,
+        };
+        if let Some(slot) = profile_slot {
+            return Some(AppAction::OpenShellProfile(slot));
         }
     }
     if modifiers.shift && !ctrl_or_cmd && !modifiers.alt {
@@ -368,6 +386,18 @@ mod tests {
         assert_eq!(
             match_shortcut(Key::L, Modifiers::ALT | Modifiers::SHIFT),
             None
+        );
+        assert_eq!(
+            match_shortcut(Key::Num1, Modifiers::CTRL | Modifiers::ALT),
+            Some(AppAction::OpenShellProfile(1))
+        );
+        assert_eq!(
+            match_shortcut(Key::Num5, Modifiers::CTRL | Modifiers::ALT),
+            Some(AppAction::OpenShellProfile(5))
+        );
+        assert_eq!(
+            match_shortcut(Key::Num9, Modifiers::CTRL | Modifiers::ALT),
+            Some(AppAction::OpenShellProfile(9))
         );
     }
 }

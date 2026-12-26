@@ -11,13 +11,12 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Order, Pos2, Rect, RichText,
     Sense, Stroke, TextEdit, Vec2,
 };
-use oxidite_proto::{AuthSpec, BackendSpec, Multiplexer};
+use oxidite_proto::{AuthSpec, BackendSpec, Multiplexer, ShellProfileInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SessionKindChoice {
     #[default]
     LocalShell,
-    SystemPowerShell,
     Ssh,
 }
 
@@ -40,6 +39,8 @@ pub struct NewSessionModalState {
     pub kind: SessionKindChoice,
     pub local_available: bool,
     pub powershell_available: bool,
+    pub selected_shell_id: Option<String>,
+    pub shell_profiles: Vec<ShellProfileInfo>,
     pub cwd: String,
     pub create_worktree: bool,
     pub worktree_branch: String,
@@ -61,6 +62,8 @@ impl Default for NewSessionModalState {
             kind: SessionKindChoice::LocalShell,
             local_available: true,
             powershell_available: cfg!(windows),
+            selected_shell_id: None,
+            shell_profiles: Vec::new(),
             cwd: String::new(),
             create_worktree: false,
             worktree_branch: String::new(),
@@ -167,13 +170,18 @@ impl NewSessionModalState {
         {
             self.cwd = c.to_string();
         }
-        self.kind = if self.local_available {
+        self.kind = if self.local_available || self.powershell_available {
             SessionKindChoice::LocalShell
-        } else if self.powershell_available {
-            SessionKindChoice::SystemPowerShell
         } else {
             SessionKindChoice::Ssh
         };
+        if self.selected_shell_id.is_none() {
+            self.selected_shell_id = self
+                .shell_profiles
+                .iter()
+                .find(|p| p.is_default)
+                .map(|p| p.id.clone());
+        }
         self.error = None;
     }
 
@@ -271,32 +279,18 @@ impl NewSessionModalState {
                 ui.add_space(12.0);
 
                 // Segmented session type bar
-                let n_tabs = if self.powershell_available { 3.0 } else { 2.0 };
-                let pill_w = ((ui.available_width() - 8.0 * (n_tabs - 1.0)) / n_tabs).max(90.0);
+                let pill_w = ((ui.available_width() - 8.0) / 2.0).max(120.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if seg_pill(
                         ui,
-                        "Local Shell",
+                        "Local Shell / Profiles",
                         self.kind == SessionKindChoice::LocalShell,
-                        self.local_available,
+                        self.local_available || self.powershell_available,
                         p,
                         pill_w,
                     ) {
                         self.kind = SessionKindChoice::LocalShell;
-                        self.error = None;
-                    }
-                    if self.powershell_available
-                        && seg_pill(
-                            ui,
-                            "PowerShell",
-                            self.kind == SessionKindChoice::SystemPowerShell,
-                            true,
-                            p,
-                            pill_w,
-                        )
-                    {
-                        self.kind = SessionKindChoice::SystemPowerShell;
                         self.error = None;
                     }
                     if seg_pill(
@@ -317,10 +311,117 @@ impl NewSessionModalState {
                     .id_salt("oxidite-new-session-scroll")
                     .max_height((mod_h - 190.0).max(160.0))
                     .show(ui, |ui| {
-                        if matches!(
-                            self.kind,
-                            SessionKindChoice::LocalShell | SessionKindChoice::SystemPowerShell
-                        ) {
+                        if self.kind == SessionKindChoice::LocalShell {
+                            ui.label(
+                                RichText::new("Shell profile")
+                                    .font(theme_sync::font_bold(12.5))
+                                    .color(p.fg32()),
+                            );
+                            ui.add_space(5.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                if self.shell_profiles.is_empty() {
+                                    if seg_pill(
+                                        ui,
+                                        "Default Shell",
+                                        self.selected_shell_id.is_none(),
+                                        self.local_available,
+                                        p,
+                                        130.0,
+                                    ) {
+                                        self.selected_shell_id = None;
+                                    }
+                                    if self.powershell_available
+                                        && seg_pill(
+                                            ui,
+                                            "PowerShell",
+                                            self.selected_shell_id.as_deref()
+                                                == Some("SystemPowerShell"),
+                                            true,
+                                            p,
+                                            130.0,
+                                        )
+                                    {
+                                        self.selected_shell_id =
+                                            Some("SystemPowerShell".to_string());
+                                    }
+                                } else {
+                                    for prof in &self.shell_profiles {
+                                        let is_sel = self.selected_shell_id.as_deref()
+                                            == Some(prof.id.as_str())
+                                            || (self.selected_shell_id.is_none() && prof.is_default);
+                                        let label_gal = ui.painter().layout_no_wrap(
+                                            prof.label.clone(),
+                                            FontId::proportional(12.0),
+                                            p.fg32(),
+                                        );
+                                        let chip_w = (label_gal.size().x + 42.0).clamp(108.0, 210.0);
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(chip_w, 30.0),
+                                            Sense::click(),
+                                        );
+                                        let bg = if is_sel {
+                                            p.bg3_32()
+                                        } else if resp.hovered() {
+                                            p.bg2_32()
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        let border = if is_sel {
+                                            p.acc32()
+                                        } else if resp.hovered() {
+                                            p.mute32()
+                                        } else {
+                                            p.line32()
+                                        };
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(7),
+                                            bg,
+                                        );
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            CornerRadius::same(7),
+                                            Stroke::new(1.0_f32, border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let ico_r = Rect::from_center_size(
+                                            Pos2::new(rect.left() + 15.0, rect.center().y),
+                                            Vec2::splat(15.0),
+                                        );
+                                        icons::draw_agent_badge(
+                                            ui.painter(),
+                                            ico_r,
+                                            atlas,
+                                            None,
+                                            Some(prof.kind.as_str()),
+                                            false,
+                                            p,
+                                        );
+                                        ui.painter().text(
+                                            Pos2::new(ico_r.right() + 7.0, rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            &prof.label,
+                                            if is_sel {
+                                                theme_sync::font_bold(12.0)
+                                            } else {
+                                                FontId::proportional(12.0)
+                                            },
+                                            if is_sel { p.fg32() } else { p.mute32() },
+                                        );
+                                        let tip = prof
+                                            .shortcut
+                                            .as_deref()
+                                            .map(|s| format!("{} ({s})", prof.label))
+                                            .unwrap_or_else(|| prof.label.clone());
+                                        if resp.on_hover_text(tip).clicked() {
+                                            self.selected_shell_id = Some(prof.id.clone());
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(10.0);
+
                             ui.label(
                                 RichText::new("Working folder")
                                     .font(theme_sync::font_bold(12.5))
@@ -374,8 +475,6 @@ impl NewSessionModalState {
                                     ("cursor", "Cursor", "cursor-agent"),
                                 ] {
                                     if agent_chip(ui, atlas, id, label, p) {
-                                        let is_ps =
-                                            self.kind == SessionKindChoice::SystemPowerShell;
                                         let cwd_opt = (!self.cwd.trim().is_empty())
                                             .then(|| self.cwd.trim().to_string());
                                         let wt = if self.create_worktree {
@@ -393,8 +492,7 @@ impl NewSessionModalState {
                                         };
                                         result = Some(NewSessionRequest {
                                             backend: BackendSpec::LocalPty {
-                                                shell: is_ps
-                                                    .then(|| "SystemPowerShell".to_string()),
+                                                shell: self.selected_shell_id.clone(),
                                                 cwd: cwd_opt,
                                             },
                                             label: label.to_string(),
@@ -586,9 +684,7 @@ impl NewSessionModalState {
                     .min_size(Vec2::new(112.0, 32.0));
                     if ui.add(start_btn).clicked() {
                         match self.kind {
-                            SessionKindChoice::LocalShell
-                            | SessionKindChoice::SystemPowerShell => {
-                                let is_ps = self.kind == SessionKindChoice::SystemPowerShell;
+                            SessionKindChoice::LocalShell => {
                                 let cwd_opt = (!self.cwd.trim().is_empty())
                                     .then(|| self.cwd.trim().to_string());
                                 let wt = if self.create_worktree {
@@ -604,6 +700,19 @@ impl NewSessionModalState {
                                 } else {
                                     None
                                 };
+                                let prof_label = self
+                                    .selected_shell_id
+                                    .as_deref()
+                                    .and_then(|sid| {
+                                        self.shell_profiles
+                                            .iter()
+                                            .find(|p| p.id == sid)
+                                            .map(|p| p.label.clone())
+                                    })
+                                    .or_else(|| {
+                                        self.selected_shell_id.clone()
+                                    })
+                                    .unwrap_or_else(|| "shell".to_string());
                                 let label = cwd_opt
                                     .as_deref()
                                     .and_then(|c| {
@@ -611,16 +720,10 @@ impl NewSessionModalState {
                                             .find(|seg| !seg.is_empty())
                                             .map(str::to_string)
                                     })
-                                    .unwrap_or_else(|| {
-                                        if is_ps {
-                                            "powershell".to_string()
-                                        } else {
-                                            "shell".to_string()
-                                        }
-                                    });
+                                    .unwrap_or(prof_label);
                                 result = Some(NewSessionRequest {
                                     backend: BackendSpec::LocalPty {
-                                        shell: is_ps.then(|| "SystemPowerShell".to_string()),
+                                        shell: self.selected_shell_id.clone(),
                                         cwd: cwd_opt,
                                     },
                                     label,
