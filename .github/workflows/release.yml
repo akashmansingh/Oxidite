@@ -262,18 +262,17 @@ jobs:
 
           ### Windows (\`oxidite-${VER}-x64.msi\`)
           1. Download and run \`oxidite-${VER}-x64.msi\` (no admin prompt required — installs to \`%LOCALAPPDATA%\Oxidite\bin\`).
-          2. Open **Oxidite Console** from the Start Menu and turn the **Gateway** switch ON.
-          3. Click **Launch Terminal** to open the browser terminal, or click **Enable Phone (QR)** to pair your phone over Tailscale.
+          2. Open **Oxidite** from the Start Menu or Desktop. It starts the local gateway for you.
 
-          ### macOS (\`oxidite-${TAG}-macos-arm64.dmg\`)
-          1. Open \`oxidite-${TAG}-macos-arm64.dmg\` and drag **Oxidite.app** to **Applications**.
-          2. Open **Oxidite** (on first launch, right-click -> **Open** if Gatekeeper prompts) and turn the **Gateway** switch ON.
-          3. Click **Launch Terminal** or **Enable Phone (QR)** to pair mobile devices.
+          ### macOS (\`oxidite-v${VER}-macos-arm64.dmg\`)
+          1. Open \`oxidite-v${VER}-macos-arm64.dmg\` and drag **Oxidite.app** to **Applications**.
+          2. Open **Oxidite** (on first launch, right-click -> **Open** if Gatekeeper prompts).
 
           ### Linux (\`oxidite_${VER}_amd64.deb\` / \`install.sh\`)
           1. Install with \`sudo apt install ./oxidite_${VER}_amd64.deb\` (or \`curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | bash\`).
-          2. Start \`oxidited\` (or launch **Oxidite Console** from your application menu).
-          3. Open \`http://127.0.0.1:3030\` in your browser and pair using your gateway token.
+          2. Run \`oxidite\` or open **Oxidite** from your application menu.
+
+          > This release has no browser or phone client. Use the desktop app.
           EOF
             if [ -n "$prev_tag" ]; then
               echo ""
