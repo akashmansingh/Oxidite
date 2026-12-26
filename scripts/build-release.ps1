@@ -26,34 +26,15 @@ $ChecksumFile = Join-Path $DistDir "SHA256SUMS.txt"
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 if (Test-Path $ChecksumFile) { Remove-Item $ChecksumFile -Force }
 
-# 1. Build frontend bundle (web/dist with index.html & console.html)
-Write-Host "[1/4] Building web/dist..." -ForegroundColor Cyan
-Push-Location (Join-Path $RepoRoot "web")
-try {
-    if (Get-Command bun -ErrorAction SilentlyContinue) {
-        & bun install --frozen-lockfile
-        & bun test
-        & bun run build
-    } else {
-        & npm ci
-        & npm run build
-    }
-    if ($LASTEXITCODE -ne 0) { throw "Frontend build failed (exit $LASTEXITCODE)" }
-} finally {
-    Pop-Location
-}
-
-$ConsoleHtmlDist = Join-Path $RepoRoot "web\dist\console.html"
-if (-not (Test-Path $ConsoleHtmlDist)) {
-    throw "web/dist/console.html was not emitted by Vite. Ensure vite.config.ts rollupOptions.input includes console.html."
-}
-
 # 2. Build release oxidited.exe and oxidite-console.exe
 Write-Host "[2/4] Building release oxidited.exe and oxidite-console.exe..." -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
     & cargo build --release -p oxidite-server --bin oxidited
     if ($LASTEXITCODE -ne 0) { throw "oxidited build failed (exit $LASTEXITCODE)" }
+
+    & cargo build --release -p oxidite-app --bin oxidite
+    if ($LASTEXITCODE -ne 0) { throw "oxidite build failed (exit $LASTEXITCODE)" }
 
     & cargo build --release -p oxidite-console --bin oxidite-console
     if ($LASTEXITCODE -ne 0) { throw "oxidite-console build failed (exit $LASTEXITCODE)" }
