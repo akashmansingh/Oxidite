@@ -5,10 +5,10 @@
 .DESCRIPTION
     1. Checks recommended prerequisites (Tailscale for private phone access) and optionally installs
        via winget (oxidite-console runs natively in pure Rust with zero WebView2 dependency).
-    2. Downloads SHA-256-verified release binaries (oxidited.exe, oxidite-console.exe)
+    2. Downloads SHA-256-verified release binaries (oxidite.exe, oxidited.exe, oxidite-console.exe)
        into %LOCALAPPDATA%\Oxidite\bin and adds them to your user PATH (no Administrator prompt needed),
        OR downloads and runs the per-user Windows MSI installer when -Msi is specified.
-    3. Creates Start Menu and Desktop shortcuts for Oxidite Console and can launch it immediately.
+    3. Creates Start Menu and Desktop shortcuts for Oxidite (Oxidite Console gets a Start Menu entry) and can launch the app immediately.
 
 .EXAMPLE
     irm https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.ps1 | iex
@@ -125,11 +125,13 @@ function New-AppShortcut([string]$ShortcutPath, [string]$TargetPath, [string]$Wo
 }
 
 if ($Uninstall) {
-    foreach ($proc in @("oxidite-console", "oxidited")) {
+    foreach ($proc in @("oxidite", "oxidite-console", "oxidited")) {
         Get-Process -Name $proc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }
     foreach ($scPath in @(
+        (Join-Path ([Environment]::GetFolderPath("Desktop")) "Oxidite.lnk"),
         (Join-Path ([Environment]::GetFolderPath("Desktop")) "Oxidite Console.lnk"),
+        (Join-Path ([Environment]::GetFolderPath("Programs")) "Oxidite\Oxidite.lnk"),
         (Join-Path ([Environment]::GetFolderPath("Programs")) "Oxidite\Oxidite Console.lnk")
     )) {
         if (Test-Path $scPath) { Remove-Item -Path $scPath -Force -ErrorAction SilentlyContinue }
@@ -240,15 +242,15 @@ try {
             throw "MSI installer exited with code $($proc.ExitCode)."
         }
         Write-Ok "Oxidite $releaseTag installed via MSI."
-        $installedConsole = Join-Path $env:LOCALAPPDATA "Oxidite\bin\oxidite-console.exe"
-        if ($Launch -and (Test-Path $installedConsole)) {
-            Start-Process -FilePath $installedConsole
+        $installedApp = Join-Path $env:LOCALAPPDATA "Oxidite\bin\oxidite.exe"
+        if ($Launch -and (Test-Path $installedApp)) {
+            Start-Process -FilePath $installedApp
         }
         return
     }
 
     # Stop running Oxidite binaries cleanly if upgrading in place
-    foreach ($proc in @("oxidite-console", "oxidited")) {
+    foreach ($proc in @("oxidite", "oxidite-console", "oxidited")) {
         Get-Process -Name $proc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }
 
@@ -257,6 +259,18 @@ try {
     $gwTmp = Join-Path $tmpDir "oxidited.exe"
     Download-VerifiedAsset -AssetName "oxidited-windows-x64.exe" -DestPath $gwTmp
     Copy-Item -Path $gwTmp -Destination (Join-Path $InstallDir "oxidited.exe") -Force
+
+    # The native desktop app. Releases built before it existed only publish oxidited and the console.
+    $appDest = Join-Path $InstallDir "oxidite.exe"
+    $installedApp = $false
+    if ($assetsByName.ContainsKey("oxidite-windows-x64.exe")) {
+        $appTmp = Join-Path $tmpDir "oxidite.exe"
+        Download-VerifiedAsset -AssetName "oxidite-windows-x64.exe" -DestPath $appTmp
+        Copy-Item -Path $appTmp -Destination $appDest -Force
+        $installedApp = $true
+    } else {
+        Write-Warn "Release $releaseTag does not include the Oxidite desktop app (oxidite-windows-x64.exe); installing the gateway only."
+    }
 
     $consoleDest = Join-Path $InstallDir "oxidite-console.exe"
     $installedConsoleBin = $false
@@ -274,21 +288,30 @@ try {
     }
 
     # Create Start Menu & Desktop shortcuts for effortless 1-click launch
-    if ($installedConsoleBin -and -not $NoShortcuts) {
+    if (($installedApp -or $installedConsoleBin) -and -not $NoShortcuts) {
         try {
             $startDir = Join-Path ([Environment]::GetFolderPath("Programs")) "Oxidite"
             New-Item -ItemType Directory -Path $startDir -Force | Out-Null
-            New-AppShortcut `
-                -ShortcutPath (Join-Path $startDir "Oxidite Console.lnk") `
-                -TargetPath $consoleDest `
-                -WorkingDir $InstallDir `
-                -Description "Oxidite Terminal Gateway Control Panel"
-            New-AppShortcut `
-                -ShortcutPath (Join-Path ([Environment]::GetFolderPath("Desktop")) "Oxidite Console.lnk") `
-                -TargetPath $consoleDest `
-                -WorkingDir $InstallDir `
-                -Description "Oxidite Terminal Gateway Control Panel"
-            Write-Step "Created Start Menu and Desktop shortcuts for Oxidite Console."
+            if ($installedApp) {
+                New-AppShortcut `
+                    -ShortcutPath (Join-Path $startDir "Oxidite.lnk") `
+                    -TargetPath $appDest `
+                    -WorkingDir $InstallDir `
+                    -Description "Oxidite native terminal"
+                New-AppShortcut `
+                    -ShortcutPath (Join-Path ([Environment]::GetFolderPath("Desktop")) "Oxidite.lnk") `
+                    -TargetPath $appDest `
+                    -WorkingDir $InstallDir `
+                    -Description "Oxidite native terminal"
+            }
+            if ($installedConsoleBin) {
+                New-AppShortcut `
+                    -ShortcutPath (Join-Path $startDir "Oxidite Console.lnk") `
+                    -TargetPath $consoleDest `
+                    -WorkingDir $InstallDir `
+                    -Description "Oxidite Terminal Gateway Control Panel"
+            }
+            Write-Step "Created Start Menu and Desktop shortcuts."
         } catch {
             Write-Warn "Could not create shortcuts: $_"
         }
@@ -309,11 +332,11 @@ try {
     }
 
     Write-Ok "Installed Oxidite $releaseTag to $InstallDir"
-    Write-Host "  Open 'Oxidite Console' from your Desktop/Start Menu, or run 'oxidited' in a terminal." -ForegroundColor White
+    Write-Host "  Open 'Oxidite' from your Desktop/Start Menu, or run 'oxidite' in a terminal (it starts the gateway for you)." -ForegroundColor White
 
-    if ($installedConsoleBin -and $Launch) {
-        Write-Step "Launching Oxidite Console..."
-        Start-Process -FilePath $consoleDest -WorkingDirectory $InstallDir
+    if ($installedApp -and $Launch) {
+        Write-Step "Launching Oxidite..."
+        Start-Process -FilePath $appDest -WorkingDirectory $InstallDir
     }
 } finally {
     if (Test-Path $tmpDir) {
