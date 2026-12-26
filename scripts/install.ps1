@@ -3,7 +3,7 @@
     Guided one-line installer for Oxidite on Windows x64 (for both technical and non-technical users).
 
 .DESCRIPTION
-    1. Checks recommended prerequisites (Tailscale for private phone access) and optionally installs
+    1. Checks recommended prerequisites (Tailscale for private remote access) and optionally installs
        via winget (oxidite-console runs natively in pure Rust with zero WebView2 dependency).
     2. Downloads SHA-256-verified release binaries (oxidite.exe, oxidited.exe, oxidite-console.exe)
        into %LOCALAPPDATA%\Oxidite\bin and adds them to your user PATH (no Administrator prompt needed),
@@ -71,7 +71,7 @@ function Ensure-Prerequisites {
     $missing = @()
     # Native Rust GPU console requires no Edge WebView2 Runtime.
     if (-not (Test-TailscaleInstalled)) {
-        $missing += [PSCustomObject]@{ Name = "Tailscale (for secure phone access)"; Id = "Tailscale.Tailscale"; Required = $false }
+        $missing += [PSCustomObject]@{ Name = "Tailscale (for secure remote access)"; Id = "Tailscale.Tailscale"; Required = $false }
     }
     if ($missing.Count -eq 0) {
         Write-Ok "All recommended prerequisites (Tailscale) are installed."

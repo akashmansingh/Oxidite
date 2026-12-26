@@ -376,7 +376,7 @@ UNIT
 fi
 
 if ! command -v tailscale >/dev/null 2>&1; then
-    log "Tip: Install Tailscale and run 'tailscale serve --bg 3030' for secure phone access."
+    log "Tip: Install Tailscale and run 'tailscale serve --bg 3030' for secure remote access."
 fi
 if ! command -v tmux >/dev/null 2>&1; then
     log "Tip: Install 'tmux' on remote SSH targets to preserve sessions across network drops."

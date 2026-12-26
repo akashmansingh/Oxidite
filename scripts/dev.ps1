@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Starts oxidited and the Vite web dev server together, and cleanly stops oxidited on exit.
+    Starts oxidited and the native Oxidite app together, and cleanly stops oxidited on exit.
     Shares %USERPROFILE%\.oxidite\oxidite.db and gateway.token by default so paired devices
     and Local Vault PINs work seamlessly across dev runs, oxidited.exe, and oxidite-console.
 #>
@@ -14,7 +14,6 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-$WebDir = Join-Path $RepoRoot "web"
 $OxiditeDir = Join-Path $env:USERPROFILE ".oxidite"
 $DbName = if ($IsolatedDb) { "oxidite-dev.db" } else { "oxidite.db" }
 $DbPath = Join-Path $OxiditeDir $DbName
@@ -48,10 +47,14 @@ $env:OXIDITE_TOKEN_FILE = $TokenFile
 $env:OXIDITE_KNOWN_HOSTS = $KnownHostsFile
 $env:OXIDITE_IDLE_SUSPEND_SECS = "$IdleSuspendSecs"
 
-Write-Host "[dev] Building oxidited..." -ForegroundColor Cyan
+Write-Host "[dev] Building oxidited and the oxidite app..." -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
     & cargo build -p oxidite-server --bin oxidited
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build failed with exit code $LASTEXITCODE"
+    }
+    & cargo build -p oxidite-app --bin oxidite
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
@@ -84,21 +87,12 @@ try {
         }
     }
     if (-not $ready) {
-        Write-Warning "[dev] oxidited did not open port $Port within 6s; continuing to launch Vite."
+        Write-Warning "[dev] oxidited did not open port $Port within 6s; continuing to launch the app."
     }
 
-    Push-Location $WebDir
-    try {
-        if (Get-Command bun -ErrorAction SilentlyContinue) {
-            Write-Host "[dev] Launching Vite via bun..." -ForegroundColor Cyan
-            & bun run dev
-        } else {
-            Write-Host "[dev] Launching Vite via npm..." -ForegroundColor Cyan
-            & npm run dev
-        }
-    } finally {
-        Pop-Location
-    }
+    $AppBinary = Join-Path $RepoRoot "target\debug\oxidite.exe"
+    Write-Host "[dev] Launching the Oxidite app (close its window to stop the gateway)..." -ForegroundColor Cyan
+    Start-Process -FilePath $AppBinary -WorkingDirectory $RepoRoot -Wait
 } finally {
     if ($ServerProc -and -not $ServerProc.HasExited) {
         Write-Host "`n[dev] Gracefully stopping oxidited (PID $($ServerProc.Id))..." -ForegroundColor Yellow

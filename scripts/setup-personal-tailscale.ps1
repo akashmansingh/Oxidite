@@ -63,16 +63,10 @@ if ([string]::IsNullOrWhiteSpace($dnsName)) {
 $allowedOrigin = "https://$dnsName"
 Write-Host "    Detected Tailscale origin: $allowedOrigin" -ForegroundColor Green
 
-# 3. Build release oxidited + web bundle unless skipped
+# 3. Build release oxidited unless skipped
 $ReleaseBin = Join-Path $RepoRoot "target\release\oxidited.exe"
 if (-not $SkipBuild) {
-    Write-Host "[3/6] Building web bundle and release oxidited..." -ForegroundColor Cyan
-    Push-Location (Join-Path $RepoRoot "web")
-    try {
-        if (Get-Command bun -ErrorAction SilentlyContinue) { & bun run build } else { & npm run build }
-        if ($LASTEXITCODE -ne 0) { throw "Web build failed" }
-    } finally { Pop-Location }
-
+    Write-Host "[3/6] Building release oxidited..." -ForegroundColor Cyan
     Push-Location $RepoRoot
     try {
         & cargo build --release -p oxidite-server --bin oxidited
@@ -199,7 +193,7 @@ try {
 Write-Host @"
 
 === Windows Always-On Power Reminder ===
-For uninterrupted phone access while away from your laptop:
+For uninterrupted remote access while away from your laptop:
   1. Control Panel -> Power Options -> Choose what closing the lid does -> 'Do nothing' (Plugged in).
   2. Settings -> System -> Power & battery -> Screen and sleep -> Plugged in sleep: 'Never'.
   3. Keep the laptop plugged in if relying on Modern Standby (S0ix suspends Wi-Fi on battery).

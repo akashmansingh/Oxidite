@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    One-click build, test, and package pipeline for Oxidite (web + oxidited.exe + oxidite-console.exe + MSI).
+    One-click build, test, and package pipeline for Oxidite (oxidite.exe + oxidited.exe + oxidite-console.exe + MSI).
 .DESCRIPTION
-    Stops any active oxidite-console/oxidited processes holding binary file locks, verifies web and Rust checks,
+    Stops any active oxidite/oxidite-console/oxidited processes holding binary file locks, runs the Rust checks,
     builds signed or local release artifacts + per-user MSI via scripts/build-release.ps1, and optionally
-    launches oxidite-console-windows-x64.exe for testing.
+    launches oxidite-windows-x64.exe for testing.
 #>
 [CmdletBinding()]
 param(
@@ -24,7 +24,7 @@ $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Write-Host "=== Oxidite One-Click Build & Test (v$Version) ===" -ForegroundColor Cyan
 
 # Prevent Windows file-lock errors (os error 32) on target\release\*.exe
-foreach ($procName in @("oxidite-console", "oxidited")) {
+foreach ($procName in @("oxidite", "oxidite-console", "oxidited")) {
     Get-Process -Name $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 
@@ -41,8 +41,10 @@ try {
         & cargo test --offline --locked --workspace --all-targets
         if ($LASTEXITCODE -ne 0) { throw "cargo test (workspace) failed" }
     } else {
-        & cargo clippy --offline --locked -p oxidite-console -p oxidite-server --all-targets -- -D warnings
+        & cargo clippy --offline --locked -p oxidite-app -p oxidite-console -p oxidite-server --all-targets -- -D warnings
         if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+        & cargo test --offline --locked -p oxidite-app --all-targets
+        if ($LASTEXITCODE -ne 0) { throw "oxidite-app tests failed" }
         & cargo test --offline --locked -p oxidite-console
         if ($LASTEXITCODE -ne 0) { throw "oxidite-console tests failed" }
         & cargo test --offline --locked -p oxidite-server --test console_api
@@ -52,7 +54,7 @@ try {
     Pop-Location
 }
 
-# 2. Build frontend + release binaries + SHA256 + optional WiX MSI
+# 2. Build release binaries + SHA256 + optional WiX MSI
 Write-Host "[2/3] Running release build & packaging..." -ForegroundColor Yellow
 $ReleaseScript = Join-Path $PSScriptRoot "build-release.ps1"
 $ReleaseArgs = @{ Version = $Version }
@@ -65,13 +67,12 @@ if (-not [string]::IsNullOrWhiteSpace($PfxPassword)) { $ReleaseArgs["PfxPassword
 
 & $ReleaseScript @ReleaseArgs
 
-# 3. Verify output artifacts & optionally launch console
+# 3. Verify output artifacts & optionally launch the app
 $DistDir = Join-Path $RepoRoot "dist\v$Version"
-$ConsoleExe = Join-Path $DistDir "oxidite-console-windows-x64.exe"
-
+$AppExe = Join-Path $DistDir "oxidite-windows-x64.exe"
 
 Write-Host "[3/3] Artifacts ready in $DistDir" -ForegroundColor Green
 if ($Launch) {
-    Write-Host "Launching $ConsoleExe..." -ForegroundColor Cyan
-    Start-Process -FilePath $ConsoleExe -WorkingDirectory $DistDir
+    Write-Host "Launching $AppExe..." -ForegroundColor Cyan
+    Start-Process -FilePath $AppExe -WorkingDirectory $DistDir
 }
