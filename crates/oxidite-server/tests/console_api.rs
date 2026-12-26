@@ -70,7 +70,6 @@ async fn console_html_nodes_and_session_suspend_kill_endpoints() {
     let state = AppState {
         manager: SessionManager::new(),
         token: admin_token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: oxidite_server::security::SecurityConfig::default(),
         auth,

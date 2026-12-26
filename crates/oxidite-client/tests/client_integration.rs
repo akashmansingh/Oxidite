@@ -19,7 +19,6 @@ async fn spawn_test_gateway() -> (std::net::SocketAddr, String) {
     let state = AppState {
         manager: SessionManager::new(),
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: oxidite_server::security::SecurityConfig::default(),
         auth: oxidite_server::auth::UserStore::new(),

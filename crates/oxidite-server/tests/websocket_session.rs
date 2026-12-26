@@ -19,7 +19,6 @@ async fn test_websocket_session_lifecycle() {
     let state = AppState {
         manager: SessionManager::new(),
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: oxidite_server::security::SecurityConfig::default(),
         auth: oxidite_server::auth::UserStore::new(),
@@ -140,7 +139,6 @@ async fn test_websocket_ssh_host_key_prompt_and_acceptance() {
     let state = AppState {
         manager: SessionManager::new(),
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: oxidite_server::security::SecurityConfig::default(),
         auth: oxidite_server::auth::UserStore::new(),
@@ -281,7 +279,6 @@ async fn test_websocket_ssh_mismatch_and_bad_password_refused() {
     let state = AppState {
         manager: SessionManager::new(),
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts,
         security: oxidite_server::security::SecurityConfig::default(),
         auth: oxidite_server::auth::UserStore::new(),
@@ -458,7 +455,6 @@ async fn test_early_exit_attach_reports_exit_code_not_not_found() {
     let state = AppState {
         manager,
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: oxidite_server::security::SecurityConfig::default(),
         auth: oxidite_server::auth::UserStore::new(),
@@ -534,7 +530,6 @@ async fn test_detach_and_resume_accepts_commands() {
     let state = AppState {
         manager: SessionManager::new(),
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: oxidite_server::security::SecurityConfig::default(),
         auth: oxidite_server::auth::UserStore::new(),

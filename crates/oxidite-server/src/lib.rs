@@ -119,7 +119,6 @@ use crate::share::ShareStore;
 pub struct AppState {
     pub manager: SessionManager,
     pub token: String,
-    pub static_dir: String,
     pub known_hosts: oxidite_ssh::KnownHostsStore,
     pub security: SecurityConfig,
     pub auth: UserStore,

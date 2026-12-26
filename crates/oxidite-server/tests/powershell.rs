@@ -29,7 +29,6 @@ async fn spawn_test_server(
     let state = AppState {
         manager: SessionManager::new(),
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security,
         auth: UserStore::new(),

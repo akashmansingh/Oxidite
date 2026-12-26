@@ -34,7 +34,6 @@ async fn test_local_device_revocation_closes_active_websocket_immediately() {
     let state = AppState {
         manager: SessionManager::new(),
         token: "bootstrap".into(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: UserStore::new(),

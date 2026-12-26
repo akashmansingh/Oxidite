@@ -104,7 +104,6 @@ async fn patch_session_renames_for_every_client_with_owner_auth_and_sanitizing()
     let state = AppState {
         manager: SessionManager::new(),
         token: admin_token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: oxidite_server::security::SecurityConfig::default(),
         auth,

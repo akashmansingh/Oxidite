@@ -187,7 +187,6 @@ async fn test_device_api_endpoints_and_websocket_auth() {
     let state = AppState {
         manager: SessionManager::new(),
         token: bootstrap_token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: UserStore::new(),
@@ -383,7 +382,6 @@ async fn test_device_rename_owner_isolation_and_loopback_device_hint() {
     let state = AppState {
         manager: SessionManager::new(),
         token: "admin-secret".into(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: UserStore::new(),
@@ -515,7 +513,6 @@ async fn test_enroll_with_replace_prevents_duplicate_devices_and_open_console_bl
     let state = AppState {
         manager: SessionManager::new(),
         token: "admin-secret".into(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: UserStore::new(),
@@ -578,7 +575,6 @@ async fn test_tracked_grant_lifecycle_consume_revoke_and_cross_user_isolation() 
     let state = AppState {
         manager: SessionManager::new(),
         token: "admin-grant-lifecycle-secret".into(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: UserStore::new(),

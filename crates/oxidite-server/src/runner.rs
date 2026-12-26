@@ -363,7 +363,6 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
         }
     };
 
-    let static_dir = std::env::var("OXIDITE_WEB_DIR").unwrap_or_else(|_| "web/dist".into());
     let node_id = std::env::var("OXIDITE_NODE_ID")
         .ok()
         .map(|v| v.trim().to_string())
@@ -565,7 +564,6 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
     let state = AppState {
         manager,
         token: token.clone(),
-        static_dir,
         known_hosts,
         security,
         auth,

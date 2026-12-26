@@ -13,7 +13,6 @@ fn test_state(manager: SessionManager) -> (AppState, String) {
     let state = AppState {
         manager,
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: UserStore::new(),

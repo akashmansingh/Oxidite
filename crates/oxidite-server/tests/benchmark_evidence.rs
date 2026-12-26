@@ -91,12 +91,9 @@ async fn spawn_benchmark_server() -> (std::net::SocketAddr, String, DeviceStore)
     let token = "benchmark-admin-bootstrap-token".to_string();
     store.register_bootstrap_grant(&token, "admin").await;
 
-    let static_dir = "web/dist".into();
-
     let state = AppState {
         manager: SessionManager::new(),
         token: token.clone(),
-        static_dir,
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: UserStore::new(),
