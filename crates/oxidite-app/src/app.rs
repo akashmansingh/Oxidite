@@ -1505,19 +1505,19 @@ impl OxiditeApp {
                 command: PaletteCommand::ToggleComposer,
             },
             PaletteEntry {
-                title: "Open Settings (Appearance, Gateway, QR, Tailscale)".into(),
+                title: "Open Settings (Appearance, Gateway, Devices, Tailscale)".into(),
                 category: "Settings",
                 hint: "Ctrl+,".into(),
                 command: PaletteCommand::OpenSettings(None),
             },
             PaletteEntry {
-                title: "Pair New Device / Phone QR".into(),
+                title: "Paired Devices".into(),
                 category: "Settings",
-                hint: "10-minute QR".into(),
+                hint: "rename or revoke".into(),
                 command: PaletteCommand::OpenSettings(Some("devices")),
             },
             PaletteEntry {
-                title: "Phone Access (Private Tailscale HTTPS)".into(),
+                title: "Tailscale Serve (tailnet HTTPS)".into(),
                 category: "Settings",
                 hint: "Tailscale Serve".into(),
                 command: PaletteCommand::OpenSettings(Some("phone")),

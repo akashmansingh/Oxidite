@@ -16,7 +16,6 @@ mod markdown;
 mod overlays;
 mod palette;
 mod project_banner;
-mod qr;
 mod settings_view;
 mod split_tree;
 mod ssh_modal;

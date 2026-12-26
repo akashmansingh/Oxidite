@@ -1,25 +1,21 @@
-//! Unified Settings modal/view absorbing Gateway control, Devices & QR pairing,
-//! private Tailscale phone access, Cluster Nodes, Diagnostics, Appearance, and Shortcuts.
+//! Unified Settings modal/view absorbing Gateway control, paired devices,
+//! Tailscale Serve, Cluster Nodes, Diagnostics, Appearance, and Shortcuts.
 
-use crate::gateway;
 use crate::host_control::{
     self, DiagnosticsReport, EnablePhoneAccessResult, FixActionResult, PhoneAccessStatus,
     PrerequisitesReport, StartupTaskState,
 };
 use crate::icons::{self, IconName};
-use crate::qr::{self, QrMatrix};
 use crate::theme_sync::{DesktopPrefs, to_color32};
 use crate::web_themes::{self, ALL_PALETTES, UiPalette};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, ScrollArea,
     Sense, Stroke, TextEdit, TextureHandle, Vec2,
 };
-use oxidite_client::{
-    DeviceRecord, GrantLifecycleState, GrantRecord, NodeRecord, OverviewRecord, RestClient,
-};
+use oxidite_client::{DeviceRecord, NodeRecord, OverviewRecord, RestClient};
 use oxidite_theme::ThemeTokens;
 use std::sync::mpsc as std_mpsc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::runtime::Runtime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +40,8 @@ impl SettingsSection {
             Self::Interaction => "Interaction",
             Self::Shortcuts => "Actions",
             Self::Gateway => "Gateway & Overview",
-            Self::Devices => "Devices & Pairing",
-            Self::PhoneAccess => "Phone Access (Tailscale)",
+            Self::Devices => "Devices",
+            Self::PhoneAccess => "Tailscale Serve",
             Self::Nodes => "Cluster Nodes",
             Self::Diagnostics => "Diagnostics",
         }
@@ -69,26 +65,7 @@ pub enum SettingsBgEvent {
     PhoneEnabled(EnablePhoneAccessResult),
     PrereqsInstalled(FixActionResult),
     LatencyMeasured(Result<u64, String>),
-    QrIssued {
-        pair_url: String,
-        res: Result<GrantRecord, String>,
-    },
-    QrStatusPolled {
-        grant_id: String,
-        status: Result<GrantLifecycleState, String>,
-        device_label: Option<String>,
-    },
     DeviceActionFinished(Result<String, String>),
-}
-
-pub struct LiveQrState {
-    pub grant_id: String,
-    pub pair_url: String,
-    pub matrix: Option<QrMatrix>,
-    pub expires_at: Instant,
-    pub last_polled: Instant,
-    pub consumed_by: Option<String>,
-    pub disabled: bool,
 }
 
 pub struct SettingsViewState {
@@ -107,7 +84,6 @@ pub struct SettingsViewState {
     pub diagnostics: Option<DiagnosticsReport>,
     pub phone_status: PhoneAccessStatus,
     pub prereqs: PrerequisitesReport,
-    pub live_qr: Option<LiveQrState>,
     pub status_banner: Option<(bool, String)>,
     pub action_output: Option<String>,
     pub last_latency_ms: Option<u64>,
@@ -146,7 +122,6 @@ impl Default for SettingsViewState {
                 dns_admin_url: "https://login.tailscale.com/admin/dns".into(),
             },
             prereqs: PrerequisitesReport { items: Vec::new() },
-            live_qr: None,
             status_banner: None,
             action_output: None,
             last_latency_ms: None,
@@ -234,82 +209,6 @@ impl SettingsViewState {
         });
     }
 
-    pub fn issue_qr(
-        &mut self,
-        prefer_tailscale: bool,
-        rt: &Runtime,
-        rest: &RestClient,
-        tx: &std_mpsc::Sender<SettingsBgEvent>,
-        ctx: &egui::Context,
-    ) {
-        let base_url =
-            if prefer_tailscale && let Some(ref ts) = self.phone_status.tailscale_serve_url {
-                ts.trim_end_matches('/').to_string()
-            } else if let Some(ref ts) = self.phone_status.tailscale_serve_url {
-                ts.trim_end_matches('/').to_string()
-            } else {
-                gateway::gateway_base_url()
-                    .to_string()
-                    .trim_end_matches('/')
-                    .to_string()
-            };
-
-        let r_c = rest.clone();
-        let tx_c = tx.clone();
-        let ctx_c = ctx.clone();
-        rt.spawn(async move {
-            let res = r_c.create_grant().await.map_err(|e| e.to_string());
-            let pair_url = match &res {
-                Ok(g) => format!("{base_url}/#pair={}", g.grant),
-                Err(_) => base_url,
-            };
-            let _ = tx_c.send(SettingsBgEvent::QrIssued { pair_url, res });
-            ctx_c.request_repaint();
-        });
-    }
-
-    pub fn poll_qr_if_needed(
-        &mut self,
-        rt: &Runtime,
-        rest: Option<&RestClient>,
-        tx: &std_mpsc::Sender<SettingsBgEvent>,
-        ctx: &egui::Context,
-    ) {
-        let Some(ref mut qr) = self.live_qr else {
-            return;
-        };
-        if qr.disabled {
-            return;
-        }
-        if Instant::now() >= qr.expires_at {
-            qr.disabled = true;
-            return;
-        }
-        if qr.last_polled.elapsed() < Duration::from_secs(2) {
-            return;
-        }
-        qr.last_polled = Instant::now();
-
-        let Some(r) = rest.cloned() else {
-            return;
-        };
-        let gid = qr.grant_id.clone();
-        let tx_c = tx.clone();
-        let ctx_c = ctx.clone();
-        rt.spawn(async move {
-            let out = r.grant_status(&gid).await;
-            let _ = tx_c.send(SettingsBgEvent::QrStatusPolled {
-                grant_id: gid,
-                status: out
-                    .as_ref()
-                    .map(|s| s.status.clone())
-                    .map_err(|e| e.to_string()),
-                device_label: out.ok().and_then(|s| s.device_label),
-            });
-            ctx_c.request_repaint();
-        });
-    }
-
     pub fn apply_event(
         &mut self,
         ev: SettingsBgEvent,
@@ -389,11 +288,6 @@ impl SettingsViewState {
                     self.action_output = Some(res.output);
                 }
                 self.phone_status = res.status;
-                if res.ok
-                    && let Some(r) = rest
-                {
-                    self.issue_qr(true, rt, r, tx, ctx);
-                }
                 self.refresh_all(rt, rest, tx, ctx);
             }
             SettingsBgEvent::PrereqsInstalled(res) => {
@@ -414,46 +308,6 @@ impl SettingsViewState {
                     self.status_banner = Some((false, format!("Latency probe failed: {e}")));
                 }
             },
-            SettingsBgEvent::QrIssued { pair_url, res } => match res {
-                Ok(g) => {
-                    let matrix = qr::encode_qr(&pair_url).ok();
-                    self.live_qr = Some(LiveQrState {
-                        grant_id: g.grant_id,
-                        pair_url,
-                        matrix,
-                        expires_at: Instant::now()
-                            + Duration::from_secs(g.expires_in_secs.min(600)),
-                        last_polled: Instant::now(),
-                        consumed_by: None,
-                        disabled: false,
-                    });
-                }
-                Err(e) => {
-                    self.status_banner = Some((false, format!("Failed to create QR code: {e}")));
-                }
-            },
-            SettingsBgEvent::QrStatusPolled {
-                grant_id,
-                status,
-                device_label,
-            } => {
-                if let Some(ref mut q) = self.live_qr
-                    && q.grant_id == grant_id
-                    && let Ok(st) = status
-                {
-                    match st {
-                        GrantLifecycleState::Consumed => {
-                            q.disabled = true;
-                            q.consumed_by = device_label.or_else(|| Some("paired device".into()));
-                            self.refresh_all(rt, rest, tx, ctx);
-                        }
-                        GrantLifecycleState::Expired | GrantLifecycleState::Revoked => {
-                            q.disabled = true;
-                        }
-                        GrantLifecycleState::Pending => {}
-                    }
-                }
-            }
             SettingsBgEvent::DeviceActionFinished(res) => {
                 match res {
                     Ok(msg) => self.status_banner = Some((true, msg)),
@@ -484,17 +338,14 @@ impl SettingsViewState {
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.open = false;
-            self.live_qr = None;
             return None;
         }
-        self.poll_qr_if_needed(rt, rest, tx, ctx);
 
         let mut new_theme_selected = None;
         let bg = palette.bg32();
         let main_bg = palette.bg2_32();
         let card_bg = palette.bg3_32();
         let border = palette.line32();
-        let accent = palette.acc32();
         let fg = palette.fg32();
         let fg_muted = palette.mute32();
         let ok_col = palette.addbar32();
@@ -823,14 +674,14 @@ impl SettingsViewState {
                                     }
                                     SettingsSection::Devices => {
                                         self.show_devices_section(
-                                            ui, ctx, card_bg, border, ok_col, err_col, accent, fg,
+                                            ui, ctx, card_bg, border, ok_col, err_col, fg,
                                             fg_muted, rt, rest, tx,
                                         );
                                     }
                                     SettingsSection::PhoneAccess => {
                                         self.show_phone_section(
                                             ui, ctx, card_bg, border, ok_col, warn_col, fg_muted,
-                                            rt, rest, base_url, token, tx,
+                                            rt, base_url, token, tx,
                                         );
                                     }
                                     SettingsSection::Nodes => {
@@ -858,9 +709,6 @@ impl SettingsViewState {
             persist_settings(prefs, rt, rest);
         }
         self.open = open_flag && !done_clicked && !backdrop_clicked;
-        if !self.open {
-            self.live_qr = None;
-        }
         new_theme_selected
     }
 
@@ -1073,129 +921,21 @@ impl SettingsViewState {
         border: Color32,
         ok_col: Color32,
         err_col: Color32,
-        accent: Color32,
         fg: Color32,
         fg_muted: Color32,
         rt: &Runtime,
         rest: Option<&RestClient>,
         tx: &std_mpsc::Sender<SettingsBgEvent>,
     ) {
-        ui.horizontal(|ui| {
-            if let Some(r) = rest
-                && ui.button("+ Pair New Device (QR)").clicked()
-            {
-                self.issue_qr(false, rt, r, tx, ctx);
-            }
-            if ui
-                .checkbox(&mut self.show_revoked_devices, "Show revoked")
-                .changed()
-            {
-                self.refresh_all(rt, rest, tx, ctx);
-            }
-        });
-
-        if let Some(qr_state) = self.live_qr.take() {
-            let mut keep_qr = true;
-            let mut issue_fresh = false;
-            Frame::new()
-                .fill(card_bg)
-                .stroke(Stroke::new(1.0_f32, accent))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            if let Some(ref who) = qr_state.consumed_by {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Connected: {who} — single-use QR disabled."
-                                    ))
-                                    .strong()
-                                    .color(ok_col),
-                                );
-                            } else if qr_state.disabled {
-                                ui.label(
-                                    RichText::new("Pairing QR expired or revoked.").color(err_col),
-                                );
-                            } else {
-                                let rem = qr_state
-                                    .expires_at
-                                    .saturating_duration_since(Instant::now())
-                                    .as_secs();
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Single-use pairing QR (expires in {}m {:02}s)",
-                                        rem / 60,
-                                        rem % 60
-                                    ))
-                                    .strong(),
-                                );
-                                if let Some(ref matrix) = qr_state.matrix {
-                                    qr::paint_qr_code(ui, matrix, 180.0);
-                                }
-                            }
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if !qr_state.disabled {
-                                    let copy_btn = egui::Button::new(
-                                        RichText::new("Copy Pairing Link")
-                                            .strong()
-                                            .size(12.0)
-                                            .color(Color32::from_rgb(0x0b, 0x0f, 0x14)),
-                                    )
-                                    .fill(accent)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .min_size(Vec2::new(132.0, 28.0));
-                                    if ui.add(copy_btn).clicked() {
-                                        ctx.copy_text(qr_state.pair_url.clone());
-                                        self.status_banner =
-                                            Some((true, "Copied pairing link.".into()));
-                                    }
-                                }
-                                let fresh_btn = egui::Button::new(
-                                    RichText::new("New QR Code").size(12.0).color(fg),
-                                )
-                                .fill(card_bg)
-                                .stroke(Stroke::new(1.0_f32, border))
-                                .corner_radius(CornerRadius::same(6))
-                                .min_size(Vec2::new(98.0, 28.0));
-                                if ui.add(fresh_btn).clicked() {
-                                    issue_fresh = true;
-                                }
-                                let close_btn = egui::Button::new(
-                                    RichText::new("Close QR").size(12.0).color(fg_muted),
-                                )
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::new(1.0_f32, border))
-                                .corner_radius(CornerRadius::same(6))
-                                .min_size(Vec2::new(78.0, 28.0));
-                                if ui.add(close_btn).clicked() {
-                                    keep_qr = false;
-                                    if !qr_state.disabled
-                                        && let Some(r) = rest
-                                    {
-                                        let r_c = r.clone();
-                                        let gid = qr_state.grant_id.clone();
-                                        rt.spawn(async move {
-                                            let _ = r_c.revoke_grant(&gid).await;
-                                        });
-                                    }
-                                }
-                            });
-                        });
-                    });
-                });
-            if keep_qr {
-                self.live_qr = Some(qr_state);
-            }
-            if issue_fresh && let Some(r) = rest {
-                self.issue_qr(false, rt, r, tx, ctx);
-            }
-            ui.add_space(8.0);
+        if ui
+            .checkbox(&mut self.show_revoked_devices, "Show revoked")
+            .changed()
+        {
+            self.refresh_all(rt, rest, tx, ctx);
         }
 
         if self.devices.is_empty() {
-            ui.label(RichText::new("No paired devices yet.").color(fg_muted));
+            ui.label(RichText::new("No paired devices.").color(fg_muted));
             return;
         }
 
@@ -1295,7 +1035,6 @@ impl SettingsViewState {
         warn_col: Color32,
         fg_muted: Color32,
         rt: &Runtime,
-        rest: Option<&RestClient>,
         base_url: &str,
         token: &str,
         tx: &std_mpsc::Sender<SettingsBgEvent>,
@@ -1309,7 +1048,8 @@ impl SettingsViewState {
                 let st = self.phone_status.clone();
                 ui.label(
                     RichText::new(
-                        "Private tailnet-only HTTPS access (Tailscale Funnel is blocked).",
+                        "Publishes the gateway API over tailnet-only HTTPS (Tailscale Funnel is \
+                         blocked). There is no browser or phone client yet.",
                     )
                     .size(12.5)
                     .color(fg_muted),
@@ -1354,7 +1094,7 @@ impl SettingsViewState {
                     if ui
                         .add_enabled(
                             !self.gateway_busy,
-                            egui::Button::new("Enable Private Phone Access"),
+                            egui::Button::new("Enable Tailscale Serve"),
                         )
                         .clicked()
                     {
@@ -1373,13 +1113,6 @@ impl SettingsViewState {
                             let _ = tx_c.send(SettingsBgEvent::PhoneEnabled(res));
                             ctx_c.request_repaint();
                         });
-                    }
-                    if st.ready
-                        && let Some(r) = rest
-                        && ui.button("Show Phone QR").clicked()
-                    {
-                        self.section = SettingsSection::Devices;
-                        self.issue_qr(true, rt, r, tx, ctx);
                     }
                     if ui.button("Tailscale DNS Console").clicked() {
                         let _ = host_control::open_url_in_default_browser(&st.dns_admin_url);

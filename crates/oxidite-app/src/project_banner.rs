@@ -522,7 +522,7 @@ pub fn show_project_banner(
                                         ),
                                         (
                                             "devices",
-                                            "manage paired phones & tokens",
+                                            "manage paired devices",
                                             BannerAction::ManageDevices,
                                         ),
                                     ];

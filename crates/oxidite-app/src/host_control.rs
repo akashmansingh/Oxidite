@@ -1,5 +1,5 @@
 //! Native host management for Oxidite: local gateway lifecycle, OS startup task,
-//! private Tailscale phone access, prerequisites installer, and diagnostics.
+//! Tailscale Serve, prerequisites installer, and diagnostics.
 
 use crate::gateway::{
     find_oxidited_binary, gateway_base_url, gateway_host_port, gateway_token_file_path,
@@ -736,7 +736,7 @@ pub fn enable_phone_access_blocking(
     let ok = final_st.ready;
     let message = if ok {
         format!(
-            "Private phone access live at {}.",
+            "Tailscale Serve live at {}.",
             final_st
                 .tailscale_serve_url
                 .as_deref()
@@ -832,7 +832,7 @@ pub fn check_prerequisites_blocking() -> PrerequisitesReport {
     PrerequisitesReport {
         items: vec![PrerequisiteStatus {
             id: "tailscale".into(),
-            name: "Tailscale VPN & Serve (Private Phone Access)".into(),
+            name: "Tailscale VPN & Serve (tailnet HTTPS)".into(),
             installed: ts_version.is_some(),
             version: ts_version,
             install_method,
@@ -930,7 +930,7 @@ pub fn run_diagnostics_blocking() -> DiagnosticsReport {
                 title: "Tailscale VPN".into(),
                 status: "warn".into(),
                 summary: "Installed, needs sign-in".into(),
-                detail: "Connect Tailscale for remote HTTPS phone access.".into(),
+                detail: "Connect Tailscale for remote HTTPS access.".into(),
                 fix_id: Some("connect_tailscale".into()),
                 fix_label: Some("Connect Tailscale".into()),
             });
@@ -968,7 +968,7 @@ pub fn run_diagnostics_blocking() -> DiagnosticsReport {
             title: "Tailscale Serve (HTTPS)".into(),
             status: "warn".into(),
             summary: format!("Not forwarding port {port}"),
-            detail: format!("Enable `tailscale serve --bg {port}` for private phone access."),
+            detail: format!("Enable `tailscale serve --bg {port}` for tailnet HTTPS access."),
             fix_id: Some("enable_tailscale_serve".into()),
             fix_label: Some("Enable Tailscale Serve".into()),
         });
