@@ -37,9 +37,11 @@ kotlin {
         }
         getByName("androidMain").dependencies {
             // The generated UniFFI bindings (see root buildRustBridge) use JNA.
-            // Declared with `@aar`: the jar packaging carries no Android
+            // Declared with `@aar`: the jar packaging ships no Android
             // libjnidispatch natives, only the AAR does.
             implementation("net.java.dev.jna:jna:${libs.versions.jna.get()}@aar")
+            // SecureCredentialStore's EncryptedSharedPreferences implementation.
+            implementation(libs.androidx.security.crypto)
         }
     }
 }
