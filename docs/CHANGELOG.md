@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Windows shell menu now lists Developer Command Prompt and Developer PowerShell for each installed Visual Studio.
+- The active tab is marked by a bar under it; split tabs no longer draw their own underline.
 - The native `oxidite` app is now the client. It ships with `oxidited` in every installer and archive.
 - Removed the web client. `oxidited` no longer serves a browser UI, so there is no browser or phone access for now.
 - `Ctrl+K` goes to the shell again; the command palette is `Ctrl+Shift+P` (or `Cmd+K` on macOS).

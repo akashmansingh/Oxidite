@@ -5,6 +5,8 @@ use std::thread::{self, JoinHandle};
 use thiserror::Error;
 
 pub mod agent_detect;
+#[cfg(any(windows, test))]
+mod visual_studio;
 
 /// Desired PTY geometry in character cells and pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,6 +412,34 @@ fn resolve_unix_shell(name: &str) -> Option<String> {
     None
 }
 
+#[cfg(windows)]
+fn push_visual_studio_profiles(profiles: &mut Vec<DetectedShellProfile>) {
+    let instances = visual_studio::instances();
+    for (idx, vs) in instances.iter().enumerate() {
+        // Two editions of one year (say Community and Build Tools) need distinct labels.
+        let earlier = instances[..idx]
+            .iter()
+            .filter(|o| o.year == vs.year)
+            .count();
+        let suffix = if earlier == 0 {
+            String::new()
+        } else {
+            format!(" ({})", earlier + 1)
+        };
+        for (prefix, name, kind) in [
+            ("vs-cmd", "Developer Command Prompt", "cmd"),
+            ("vs-ps", "Developer PowerShell", "powershell"),
+        ] {
+            profiles.push(DetectedShellProfile {
+                id: format!("{prefix}:{}", vs.id),
+                label: format!("{name} for VS {}{suffix}", vs.year),
+                kind: kind.to_string(),
+                is_default: false,
+            });
+        }
+    }
+}
+
 /// Discovers installed OS shell profiles (PowerShell, Command Prompt, Git Bash, WSL distros on Windows;
 /// Bash, Zsh, Fish, PowerShell, sh on Linux and macOS) using safe identifiers only.
 #[must_use]
@@ -459,6 +489,7 @@ pub fn detect_shell_profiles() -> Vec<DetectedShellProfile> {
                 is_default: false,
             });
         }
+        push_visual_studio_profiles(&mut profiles);
         for distro in detect_wsl_distros() {
             let kind = classify_wsl_distro_kind(&distro).to_string();
             profiles.push(DetectedShellProfile {
@@ -552,6 +583,32 @@ fn resolve_wsl_profile(raw_id: &str, distro: &str) -> Result<ShellCommand, Shell
     }
 }
 
+/// Looks the instance id up in the installed list, so a client can never supply a path.
+fn resolve_vs_profile(raw_id: &str) -> Result<ShellCommand, ShellError> {
+    let unavailable = || ShellError::ProfileUnavailable(raw_id.to_string());
+    #[cfg(windows)]
+    {
+        let (prefix, id) = raw_id.split_once(':').ok_or_else(unavailable)?;
+        let instance = visual_studio::instances()
+            .iter()
+            .find(|i| i.id == id)
+            .ok_or_else(unavailable)?;
+        if prefix == "vs-cmd" {
+            resolve_cmd_exe()
+                .map(|cmd| visual_studio::dev_cmd(cmd, instance))
+                .ok_or_else(unavailable)
+        } else {
+            resolve_win_powershell_only()
+                .map(|ps| visual_studio::dev_powershell(ps, instance, POWERSHELL_PROMPT_HOOK))
+                .ok_or_else(unavailable)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err(unavailable())
+    }
+}
+
 fn resolve_named_unix_or_git_bash(id: &str, unix_bin: &str) -> Result<ShellCommand, ShellError> {
     #[cfg(windows)]
     {
@@ -622,6 +679,9 @@ pub fn resolve_safe_shell(shell_id: Option<&str>) -> Result<ShellCommand, ShellE
                 .ok_or_else(|| ShellError::ProfileUnavailable("wsl".to_string()))
         }
         Some(other) if other.starts_with("wsl:") => resolve_wsl_profile(other, &other[4..]),
+        Some(other) if other.starts_with("vs-cmd:") || other.starts_with("vs-ps:") => {
+            resolve_vs_profile(other)
+        }
         Some(other) => Err(ShellError::ArbitraryPathRejected(other.to_string())),
     }
 }
