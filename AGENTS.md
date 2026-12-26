@@ -2,21 +2,21 @@
 
 ## Mission
 
-Build **Oxidite**, a browser-based terminal platform backed by a Rust session server.
+Build **Oxidite**, a native, cross-platform pure-Rust terminal platform (`oxidite`, powered by `eframe`/`egui`) backed by a Rust session server (`oxidited`).
 
-The browser is the client. The server owns the shells. Sessions live on the server, survive browser disconnects, connect to remote machines over SSH, keep those SSH connections healthy, and can be shared between users and spread across multiple server nodes.
+The native desktop app (`oxidite-app`) and upcoming KMP mobile client share a pure-Rust client core (`oxidite-client`). The server owns the shells. Sessions live on the server, survive disconnects and network drops, connect to local shells (Windows PowerShell, PowerShell 7, Command Prompt, Git Bash, WSL distros, Bash, Zsh, Fish, POSIX sh) or remote machines over SSH (`russh`), keep SSH connections healthy, and can be shared between users and spread across multiple server nodes.
 
-Oxidite started as a native GPU terminal emulator (Phases 0 to 8, complete). That desktop app is now frozen. Its VT parser, terminal grid, scrollback, and PTY code become the server-side engine that makes persistent, resumable sessions possible.
+Oxidite started as an early prototype (`oxidite-desktop`, removed), evolved a stateful session server and web UI (`web/`, now being retired), and is now unified around a pure-Rust native desktop experience with Warp-style Blocks + per-pane Composer, Waveterminal-style unlimited split panes, integrated Git/Diff/Markdown inspection, and local/SSH/Tailscale session management.
 
 The system must:
 
 1. Run a real shell (local PTY or SSH) inside a server-owned session.
-2. Stream session output to a browser over a resumable WebSocket protocol.
-3. Keep the session alive when the browser disconnects, and restore the exact screen when it returns.
+2. Stream session output to native desktop (and future mobile) clients over a resumable WebSocket protocol.
+3. Keep the session alive when the client disconnects, and restore the exact screen when it returns.
 4. Open and maintain SSH connections with host-key verification, keepalives, failure detection, and reconnection.
 5. Support multiple clients on one session with a single ordered stream.
 6. Support multiple server nodes with session ownership, leases, and failover.
-7. Be secure by default, observable, and verified by failure-injection tests.
+7. Be secure by default, observable, cross-platform (Windows, macOS, Linux), and verified by unit, integration, chaos, and headless visual screenshot tests.
 
 ## Non-Goals
 
@@ -29,7 +29,7 @@ Do not reduce the project to:
 - a multi-tenant SaaS with billing, teams, or admin dashboards
 - a fake system: never fake connection state, metrics, session ownership, or failover results
 
-Allowed to delegate: browser rendering and key encoding to xterm.js; the SSH protocol to `russh`; HTTP and WebSocket plumbing to `axum`. Session lifecycle, the wire protocol, replay and snapshot logic, connection maintenance, ownership and leasing, and security policy are written in this repository.
+Allowed to delegate: GPU windowing/immediate-mode rendering to `eframe`/`egui`; the SSH protocol to `russh`; HTTP and WebSocket plumbing to `axum`. Session lifecycle, terminal emulation (`oxidite-vt`), split-pane & blocks UI, the wire protocol, replay and snapshot logic, connection maintenance, ownership and leasing, and security policy are written in this repository in Rust.
 
 A human will study this code later. Every non-trivial piece must be readable and explainable.
 
@@ -37,18 +37,18 @@ A human will study this code later. Every non-trivial piece must be readable and
 
 |Phases|Scope|State|
 |---|---|---|
-|0 to 8|Native desktop terminal (PTY, parser, grid, renderer, input, config, themes, tabs, splits, workspaces, git/diff UI)|Complete, frozen|
-|9 to 17|Browser client, session server, SSH, connection maintenance, security, sharing, multi-node, durability|This document|
+|0 to 8|Initial desktop terminal prototype (removed; VT, PTY, theme crates extracted into shared server engine)|Complete, superseded|
+|9 to 17|Session server (`oxidited`), SSH, resilience, security, sharing, multi-node, durability, web client|Complete (`web/` now legacy)|
+|Native|Pure-Rust desktop application (`oxidite-app` + `oxidite-client`) replacing `web/` and absorbing `oxidite-console`, plus future KMP mobile client|Active|
 
-Rules for the desktop app:
+Rules for legacy targets:
 
-- Do not add features to `oxidite-desktop`.
-- Fix only breakage caused by workspace refactors.
-- It must keep building and passing tests in CI.
+- Do not add new features to `web/` or legacy `oxidite-console` unless strictly required to keep CI green before final removal.
+- Implement all new UI, workspace, split-pane, shell-profile, Git/Diff, and settings features directly in `crates/oxidite-app` and `crates/oxidite-client`.
 
 ## Core Pipeline
 
-Server data flow:
+Server and native client data flow:
 
 ```
 Backend (LocalPty | SSH channel)
@@ -58,10 +58,11 @@ Backend (LocalPty | SSH channel)
        ├─ Replay buffer (ring buffer, indexed by output byte offset)
        └─ fan-out to attached clients
   -> WebSocket (binary frames, MessagePack, resumable)
-  -> Browser (xterm.js)
+  -> oxidite-client (resumable session client, HTTP REST, pinned TLS)
+  -> oxidite-app (eframe/egui pure-Rust desktop GUI: Blocks + Composer + Split Panes + Git/Diff)
 
-Browser input / resize
-  -> WebSocket
+Native input / resize
+  -> oxidite-client WebSocket
   -> Session actor
   -> Backend writer
   -> Shell
@@ -70,9 +71,9 @@ Browser input / resize
 Connection layers (each fails and recovers independently):
 
 ```
-Browser  ⇄  Gateway node  ⇄  Target host
-   (A)            (B)
-(A) WebSocket: resumable with sequence numbers and snapshots
+Native Client (Desktop / Mobile)  ⇄  Gateway node  ⇄  Target host
+               (A)                        (B)
+(A) WebSocket / REST: resumable with sequence numbers and snapshots (USB, LAN, Tailscale, loopback)
 (B) SSH connection: keepalives, failure detection, reconnect, optional tmux
 ```
 
@@ -137,38 +138,39 @@ External references:
 |Observability|`tracing`, `tracing-subscriber`, Prometheus metrics exporter|
 |Rate limiting|`tower` middleware|
 |Errors|`thiserror` (libraries), `anyhow` (binaries)|
-|Frontend|TypeScript, Vite, `@xterm/xterm`, fit addon, WebGL addon, `@msgpack/msgpack`|
-|Desktop (frozen)|`winit`, `wgpu`, `glyphon`|
+|Native Desktop App|`eframe` + `egui` (glow), `oxidite-client`, `image`, `url`|
+|Legacy Web (retiring)|TypeScript, Vite, `@xterm/xterm`, `@msgpack/msgpack`|
 
 Rules:
 
 - Check current versions and compatibility before pinning. `russh` is pre-1.0 and requires a crypto backend feature.
-- Check current npm package names for xterm.js and its addons before installing.
 - Ask before adding any dependency not listed here.
-- Pin versions. Commit `Cargo.lock` and the frontend lockfile.
+- Pin versions and commit `Cargo.lock`.
 
 ## Package Boundaries
 
 Any contributor may work anywhere in the repository. Keep changes coherent with these component boundaries, but do not treat them as exclusive ownership.
 
 - **VT** (`crates/oxidite-vt`): parser, handler trait, terminal, grid, scrollback, snapshot serialization. No GUI, network, or async dependencies.
-- **PTY** (`crates/oxidite-pty`): blocking `portable-pty` abstraction shared by desktop and server.
-- **Theme** (`crates/oxidite-theme`): theme structs and built-in presets, serializable to JSON for the web client.
-- **Protocol** (`crates/oxidite-proto`): message types, framing, versioning. No IO.
+- **PTY** (`crates/oxidite-pty`): blocking `portable-pty` abstraction, safe OS/WSL shell profile discovery, and live CWD/agent detection.
+- **Theme** (`crates/oxidite-theme`): theme structs and built-in presets, shared by server and native client.
+- **Protocol** (`crates/oxidite-proto`): message types, shell profiles, framing, versioning. No IO.
 - **Session** (`crates/oxidite-session`): `Backend` trait, `LocalPty` backend, session actor, session manager, replay buffer, state machine, flow control.
 - **SSH** (`crates/oxidite-ssh`): `russh` wrapper, auth, host-key store, keepalive, reconnect, connection pool, tmux integration, `SshBackend`.
 - **Directory** (`crates/oxidite-directory`): `SessionDirectory` trait, in-memory and Postgres implementations, leases, fencing tokens.
-- **Server** (`crates/oxidite-server`, binary `oxidited`): axum app, WebSocket handler, auth, TLS, routing/proxying, audit log, metrics.
-- **Web** (`web/`): xterm.js client, protocol client, reconnect logic, connect forms, status UI.
-- **Desktop** (`crates/oxidite-desktop`): the frozen native app.
+- **Server** (`crates/oxidite-server`, binary `oxidited`): axum app, WebSocket handler, auth, TLS, Git/FS/shell-profile REST APIs, routing/proxying, audit log, metrics.
+- **Client Core** (`crates/oxidite-client`): pure-Rust async WebSocket + HTTP/1.1 REST client, pinned TLS, and multi-transport endpoint handling for desktop and future mobile clients.
+- **Native Desktop App** (`crates/oxidite-app`, binary `oxidite`): `eframe`/`egui` cross-platform app implementing the workspace sidebar, top ribbon, unlimited split panes, per-pane Composer & Blocks/Raw modes, Git/Diff/Markdown viewers, OS shell/distro icons, and unified Settings.
+- **Legacy Console / Web** (`crates/oxidite-console`, `web/`): transitional/retiring packages replaced by `oxidite-app`.
 
-Dependency direction (no cycles): `vt, pty, theme, proto` <- `session` <- `ssh, directory` <- `server`. The desktop crate depends only on `vt`, `pty`, and `theme`.
+Dependency direction (no cycles): `vt, pty, theme, proto` <- `session` <- `ssh, directory` <- `server`; `vt, theme, proto` <- `client` <- `app`.
 
 ## Repository Layout
 
 ```
 oxidite/
 ├── AGENTS.md
+├── CLAUDE.md
 ├── Cargo.toml                    # workspace root
 ├── Cargo.lock
 ├── README.md
@@ -191,14 +193,14 @@ oxidite/
 │   ├── oxidite-ssh/
 │   ├── oxidite-directory/
 │   ├── oxidite-server/
-│   └── oxidite-desktop/
-├── web/
-│   ├── package.json
-│   ├── vite.config.ts
-│   └── src/{main.ts,protocol.ts,connection.ts,terminal.ts,ui/}
+│   ├── oxidite-client/
+│   ├── oxidite-app/
+│   └── oxidite-console/          # legacy gateway tray/UI (retiring)
+├── web/                          # legacy browser client (retiring)
 ├── deploy/
 │   ├── Dockerfile
 │   └── docker-compose.yml        # gateway nodes, postgres, test sshd
+├── scripts/e2e/                  # desktop-visual.py headless snapshot suite & audits
 └── tests/
     ├── chaos/                    # failure-injection scripts and tests
     └── fixtures/
@@ -628,30 +630,29 @@ If unsure, create a backup branch first: `git branch backup/<name>`.
 - Protocol and state-machine logic is covered by unit tests; recovery behavior is covered by chaos or integration tests in `tests/chaos/`.
 - Frontend: TypeScript strict mode, no `any` in protocol code, lint and tests must pass.
 
-Platforms: server on Linux (primary) and macOS; local PTY on Windows is best-effort; the SSH backend is cross-platform; the web client targets current evergreen browsers.
+Platforms: server (`oxidited`) and native desktop (`oxidite`) across Windows, Linux, and macOS (with pure-Rust rendering across HD/FHD/4K/8K displays); SSH backend is cross-platform; future mobile clients share `oxidite-client`.
 
 Performance targets:
 
-- `seq 1 100000` through the browser completes without stalling the session
+- `seq 1 100000` in a pane completes without stalling the session or Composer UI
 - idle sessions use near-zero CPU
 - memory per session is bounded by configuration
 - reattach from the replay buffer is fast enough to feel instant
 
 ## Agent Working Agreement
 
-1. Identify the current phase from `docs/plan.md` and `git tag`. Do not skip phases or combine them.
+1. Identify the current phase/branch goal before coding.
 2. Read the relevant docs and contracts before writing code. If a contract needs to change, make a `contract/*` branch first.
 3. State the plan first: list the commits you intend to make for this task.
 4. Implement the smallest slice, verify it, commit it, and repeat.
-5. After each task run `cargo fmt --check`, `cargo clippy --workspace -- -D warnings`, `cargo test --workspace`, and the web checks when `web/` changed. Then show `git status` and `git log --oneline -n 15`.
-6. Tick the phase checklist in `docs/plan.md` as part of the relevant commit.
+5. After each task run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, the workspace tests (`oxidite-app`, `oxidite-pty`, `oxidite-proto`, `oxidite-session`, `oxidite-server`), and `python scripts/e2e/desktop-visual.py --bin target/debug/oxidite.exe` when UI changes (removing temporary screenshots afterward). Then show `git status` and `git log --oneline -n 15`.
+6. Keep architectural guarantees and docs (`AGENTS.md`, `CLAUDE.md`, `docs/guarantees.md`) aligned with actual tested behavior.
 7. Never claim a guarantee that a test does not prove. When behavior is a limitation, write it in `docs/guarantees.md` instead of hiding it.
 8. For every recovery feature, write the failure-injection test before calling it done.
-9. At the end of every phase write `docs/learn/phase-N.md` in plain language: what was built, the key concepts (leases, fencing, backpressure, replay, host-key verification, and so on), why each design choice was made, what to read next, and where in the code to look. The human will study these later.
+9. Write plain-language phase/design notes (`docs/learn/phase-N.md` when applicable) so a human can study why each design choice was made.
 10. If blocked, record the blocker in `docs/integration.md` and ask. Do not silently work around a contract.
 11. Ask before adding a dependency outside the tech stack table.
-12. Follow `SKILLS.md` for routine permissions. Pushing, publishing, handling real secrets, and other external side effects still need explicit approval.
-13. Do not add features to the frozen desktop app.
+12. Do not add features to retired legacy `web/` UI; implement all UI and client capabilities in pure Rust inside `crates/oxidite-app` and `crates/oxidite-client`.
 
 ## Golden Demo
 
