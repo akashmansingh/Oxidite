@@ -6,7 +6,7 @@
 
 Sessions live on `oxidited`, survive disconnects and network drops, launch local OS/WSL shells or connect to remote machines over SSH (`russh` + optional `tmux`), and expose session-scoped Git/Diff/Markdown inspection and multi-device pairing over an authenticated, resumable MessagePack WebSocket protocol.
 
-*(The browser TypeScript client has been removed, so there is currently no browser or phone client. The standalone `oxidite-console` tray app is giving way to the unified pure-Rust `oxidite` desktop application, with future Kotlin Multiplatform mobile clients sharing `oxidite-client`.)*
+*(The browser TypeScript client has been removed, so there is currently no browser or phone client. The standalone `oxidite-console` tray app has been replaced by the unified pure-Rust `oxidite` desktop application, with future Kotlin Multiplatform mobile clients sharing `oxidite-client`.)*
 
 ---
 
@@ -70,7 +70,6 @@ Pure-Rust Client Core (oxidite-client: resumable WS, REST, pinned TLS)
 | `crates/oxidite-ssh` | `russh` SSH client, TOFU `KnownHostsStore`, keepalives, reconnect, connection pool, `tmux` integration |
 | `crates/oxidite-directory` | `SessionDirectory` trait, leases, fencing tokens, partition simulation |
 | `crates/oxidite-theme` | Theme presets and color tokens |
-| `crates/oxidite-console` | Legacy standalone gateway control panel (superseded by `oxidite-app` Settings; scheduled for removal) |
 
 ---
 

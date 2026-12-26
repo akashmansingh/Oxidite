@@ -41,11 +41,10 @@ The phase plan below is historical where it mentions `web/`, TypeScript, or a br
 |---|---|---|
 |0 to 8|Initial desktop terminal prototype (removed; VT, PTY, theme crates extracted into shared server engine)|Complete, superseded|
 |9 to 17|Session server (`oxidited`), SSH, resilience, security, sharing, multi-node, durability, web client|Complete (web client since removed)|
-|Native|Pure-Rust desktop application (`oxidite-app` + `oxidite-client`) replacing the web client and absorbing `oxidite-console`, plus future KMP mobile client|Active|
+|Native|Pure-Rust desktop application (`oxidite-app` + `oxidite-client`) replacing the web client after absorbing `oxidite-console` (now removed), plus future KMP mobile client|Active|
 
 Rules for legacy targets:
 
-- Do not add new features to legacy `oxidite-console` unless strictly required to keep CI green before final removal.
 - Implement all new UI, workspace, split-pane, shell-profile, Git/Diff, and settings features directly in `crates/oxidite-app` and `crates/oxidite-client`.
 
 ## Core Pipeline
@@ -163,7 +162,6 @@ Any contributor may work anywhere in the repository. Keep changes coherent with 
 - **Server** (`crates/oxidite-server`, binary `oxidited`): axum app, WebSocket handler, auth, TLS, Git/FS/shell-profile REST APIs, routing/proxying, audit log, metrics.
 - **Client Core** (`crates/oxidite-client`): pure-Rust async WebSocket + HTTP/1.1 REST client, pinned TLS, and multi-transport endpoint handling for desktop and future mobile clients.
 - **Native Desktop App** (`crates/oxidite-app`, binary `oxidite`): `eframe`/`egui` cross-platform app implementing the workspace sidebar, top ribbon, unlimited split panes, per-pane Composer & Blocks/Raw modes, Git/Diff/Markdown viewers, OS shell/distro icons, and unified Settings.
-- **Legacy Console** (`crates/oxidite-console`): transitional/retiring package replaced by `oxidite-app`.
 
 Dependency direction (no cycles): `vt, pty, theme, proto` <- `session` <- `ssh, directory` <- `server`; `vt, theme, proto` <- `client` <- `app`.
 
@@ -196,8 +194,7 @@ oxidite/
 │   ├── oxidite-directory/
 │   ├── oxidite-server/
 │   ├── oxidite-client/
-│   ├── oxidite-app/
-│   └── oxidite-console/          # legacy gateway tray/UI (retiring)
+│   └── oxidite-app/
 ├── deploy/
 │   ├── Dockerfile
 │   └── docker-compose.yml        # gateway nodes, postgres, test sshd

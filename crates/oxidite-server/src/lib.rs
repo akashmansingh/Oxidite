@@ -16,7 +16,6 @@ pub mod lease_keeper;
 pub mod metrics;
 pub mod origin_guard;
 pub mod project_scan;
-pub mod qr;
 pub mod routing;
 pub mod runner;
 pub mod security;

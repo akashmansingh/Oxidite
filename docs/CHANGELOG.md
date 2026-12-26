@@ -5,6 +5,8 @@
 - The native `oxidite` app is now the client. It ships with `oxidited` in every installer and archive.
 - Removed the web client. `oxidited` no longer serves a browser UI, so there is no browser or phone access for now.
 - `Ctrl+K` goes to the shell again; the command palette is `Ctrl+Shift+P` (or `Cmd+K` on macOS).
+- Removed `oxidite-console`; installers delete the old binary and shortcuts.
+- Removed the Share dialog, phone QR pairing and `oxidited pair`, which only produced links for the web client.
 
 ## v0.4.0
 
