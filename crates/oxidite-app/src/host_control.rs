@@ -1404,6 +1404,45 @@ pub fn register_startup_task_blocking() -> StartupTaskState {
     }
 }
 
+/// Shows a path in the file manager. Files are selected or their folder opened, never run.
+pub fn reveal_in_file_manager(path: &std::path::Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot open path: {e}"))?;
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = hidden_command("explorer.exe");
+        if meta.is_dir() {
+            cmd.arg(path);
+        } else {
+            let mut select = std::ffi::OsString::from("/select,");
+            select.push(path);
+            cmd.arg(select);
+        }
+        cmd
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let _ = meta;
+        // `-R` reveals: a bare `open` would launch `.app` bundles.
+        let mut cmd = hidden_command("open");
+        cmd.arg("-R").arg(path);
+        cmd
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let folder = if meta.is_dir() {
+            path
+        } else {
+            path.parent().ok_or("Path has no parent folder")?
+        };
+        let mut cmd = hidden_command("xdg-open");
+        cmd.arg(folder);
+        cmd
+    };
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open file manager: {e}"))
+}
+
 pub fn open_url_in_default_browser(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {

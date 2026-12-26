@@ -11,6 +11,7 @@ use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
 use crate::host_control;
 use crate::icons::{self, IconAtlas, IconName};
 use crate::input::{self, AppAction};
+use crate::links;
 use crate::overlays::{self, StatusBarAction, StatusBarModel};
 use crate::palette::{PaletteCommand, PaletteEntry, PaletteState};
 use crate::project_banner::BannerAction;
@@ -2820,6 +2821,7 @@ impl OxiditeApp {
         let mut pending_banner_act: Option<BannerAction> = None;
         let mut zoom_steps = 0_i8;
         let mut open_url = None;
+        let mut open_path: Option<Result<PathBuf, String>> = None;
         let mut pending_pane_sends: Vec<(PaneId, Vec<u8>)> = Vec::new();
         let mut pending_open_changes = false;
         let search_q = if self.find_bar.open {
@@ -2950,6 +2952,7 @@ impl OxiditeApp {
                         cursor_style: &self.prefs.cursor_style,
                         cursor_blink: self.prefs.cursor_blink,
                         detect_urls: self.prefs.detect_urls,
+                        right_click_paste: self.prefs.right_click_paste,
                         search_query: &search_q,
                         palette: p,
                         atlas: &self.icon_atlas,
@@ -2970,6 +2973,18 @@ impl OxiditeApp {
                 }
                 if out.opened_url.is_some() {
                     open_url = out.opened_url;
+                }
+                if let Some(raw) = out.opened_path {
+                    // A path printed by a remote shell means nothing on this machine.
+                    open_path = Some(if pane.is_ssh {
+                        Err(raw)
+                    } else {
+                        links::resolve_path(&raw, pane.canvas.terminal.cwd.as_deref()).ok_or(raw)
+                    });
+                }
+                if out.paste_requested {
+                    new_focused = Some(pane_id);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                 }
             } else {
                 let avail_sz = pane_ui.available_size();
@@ -3136,6 +3151,19 @@ impl OxiditeApp {
         }
         if let Some(url) = open_url {
             let _ = host_control::open_url_in_default_browser(&url);
+        }
+        match open_path {
+            // The file check can block on a slow drive, so it runs off the UI thread.
+            Some(Ok(path)) => {
+                self.rt.spawn_blocking(move || {
+                    let _ = host_control::reveal_in_file_manager(&path);
+                });
+            }
+            Some(Err(raw)) => {
+                ctx.copy_text(raw);
+                self.set_toast("Copied path");
+            }
+            None => {}
         }
         if let Some(act) = pending_banner_act {
             match act {

@@ -1785,10 +1785,18 @@ fn show_interaction_cards(
     changed |= setting_card(
         ui,
         p,
-        "Detect clickable URLs",
-        "Highlight OSC 8 and detected links for Ctrl/Cmd + Click navigation.",
+        "Detect clickable links",
+        "Ctrl/Cmd + Click opens URLs and IP addresses, and shows file paths in the file manager.",
         96.0,
         |ui| pill_toggle(ui, p, &mut prefs.detect_urls),
+    );
+    changed |= setting_card(
+        ui,
+        p,
+        "Right-click to paste",
+        "In raw terminal mode, right click copies the selection, or pastes when nothing is selected.",
+        96.0,
+        |ui| pill_toggle(ui, p, &mut prefs.right_click_paste),
     );
     if changed {
         persist_settings(prefs, rt, rest);

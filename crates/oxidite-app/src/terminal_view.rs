@@ -4,6 +4,7 @@
 //! metric measurement cached across frames and syncing dynamic resize dimensions to the server.
 
 use crate::icons::IconAtlas;
+use crate::links::{self, Link};
 use crate::theme_sync::{resolve_vt_color, to_color32};
 use crate::web_themes::UiPalette;
 use eframe::egui::{
@@ -65,6 +66,7 @@ pub struct TerminalRenderOpts<'a> {
     pub cursor_style: &'a str,
     pub cursor_blink: bool,
     pub detect_urls: bool,
+    pub right_click_paste: bool,
     pub search_query: &'a str,
     pub palette: &'a UiPalette,
     pub atlas: &'a IconAtlas,
@@ -77,6 +79,8 @@ pub struct CanvasOutput {
     pub auto_copied_text: Option<String>,
     pub zoom_delta: i8,
     pub opened_url: Option<String>,
+    pub opened_path: Option<String>,
+    pub paste_requested: bool,
 }
 
 pub struct TerminalCanvas {
@@ -245,6 +249,26 @@ impl TerminalCanvas {
 
     /// Extracts currently selected visible text, trimming trailing blanks per line.
     #[must_use]
+    /// The OSC 8 link at `at`, or a URL, address or path found in that row's text.
+    fn link_under(&self, at: GridCoord, detect: bool) -> Option<Link> {
+        let row = self.terminal.grid.display_row(at.row)?;
+        let cell = row.cells.get(at.col)?;
+        if cell.hyperlink_id != 0 {
+            let url = self.terminal.grid.lookup_hyperlink(cell.hyperlink_id)?;
+            return Some(Link::Url(url.to_string()));
+        }
+        if !detect {
+            return None;
+        }
+        // One character per cell keeps the column index aligned with the grid.
+        let line: String = row
+            .cells
+            .iter()
+            .map(|c| if c.is_wide_continuation() { '_' } else { c.ch })
+            .collect();
+        links::link_at(&line, at.col)
+    }
+
     pub fn selected_text(&self) -> Option<String> {
         let sel = self.selection?;
         let (start, end) = sel.ordered();
@@ -433,19 +457,25 @@ impl TerminalCanvas {
             if ui.input(|i| i.modifiers.ctrl || i.modifiers.command)
                 && let Some(pos) = response.interact_pointer_pos()
             {
-                let c = coord_from_pos(pos);
-                if let Some(cell) = self
-                    .terminal
-                    .grid
-                    .display_row(c.row)
-                    .and_then(|r| r.cells.get(c.col))
-                    && cell.hyperlink_id != 0
-                    && let Some(url) = self.terminal.grid.lookup_hyperlink(cell.hyperlink_id)
-                {
-                    output.opened_url = Some(url.to_string());
+                match self.link_under(coord_from_pos(pos), opts.detect_urls) {
+                    Some(Link::Url(url)) => output.opened_url = Some(url),
+                    Some(Link::Path(path)) => output.opened_path = Some(path),
+                    None => {}
                 }
             }
             self.selection = None;
+        }
+
+        // PuTTY style: right click copies a selection, or pastes when there is none.
+        if opts.right_click_paste && response.secondary_clicked() {
+            match self.selected_text().filter(|s| !s.is_empty()) {
+                Some(text) => {
+                    output.auto_copied_text = Some(text);
+                    self.selection = None;
+                }
+                None => output.paste_requested = true,
+            }
+            output.clicked = true;
         }
 
         if response.hovered() {
@@ -455,15 +485,10 @@ impl TerminalCanvas {
                         .then(|| i.pointer.hover_pos())
                         .flatten()
                 })
-                .and_then(|pos| {
-                    let c = coord_from_pos(pos);
-                    self.terminal
-                        .grid
-                        .display_row(c.row)
-                        .and_then(|r| r.cells.get(c.col))
-                        .map(|cell| cell.hyperlink_id != 0)
-                })
-                .unwrap_or(false);
+                .is_some_and(|pos| {
+                    self.link_under(coord_from_pos(pos), opts.detect_urls)
+                        .is_some()
+                });
             ui.ctx().set_cursor_icon(if over_link {
                 CursorIcon::PointingHand
             } else {

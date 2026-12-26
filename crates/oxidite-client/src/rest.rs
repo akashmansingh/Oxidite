@@ -198,6 +198,7 @@ pub struct UserSettingsDto {
     pub snap_to_grid: bool,
     pub ctrl_scroll_zoom: bool,
     pub detect_urls: bool,
+    pub right_click_paste: bool,
     pub show_project_banner: bool,
 }
 
@@ -227,6 +228,7 @@ impl Default for UserSettingsDto {
             snap_to_grid: true,
             ctrl_scroll_zoom: true,
             detect_urls: true,
+            right_click_paste: false,
             show_project_banner: false,
         }
     }
