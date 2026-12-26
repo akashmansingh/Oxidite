@@ -78,7 +78,6 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -116,20 +115,15 @@ jobs:
             libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libgl1-mesa-dev libegl1-mesa-dev libwayland-dev libssl-dev
 
-      - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build web assets
-        working-directory: web
-        run: |
-          bun install --frozen-lockfile
-          bun run build
 
       - name: Build oxidited & oxidite-console release binaries
         run: |
           cargo build --release --locked -p oxidite-server --bin oxidited
           cargo build --release --locked -p oxidite-console --bin oxidite-console
+          cargo build --release --locked -p oxidite-app --bin oxidite
 
       - name: Package Debian (.deb) and portable .tar.gz
         run: bash packaging/linux/build-deb.sh "${{ needs.meta.outputs.version }}" amd64 dist/linux
@@ -158,20 +152,15 @@ jobs:
             libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libgl1-mesa-dev libegl1-mesa-dev libwayland-dev libssl-dev
 
-      - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build web assets
-        working-directory: web
-        run: |
-          bun install --frozen-lockfile
-          bun run build
 
       - name: Build oxidited & oxidite-console release binaries (arm64)
         run: |
           cargo build --release --locked -p oxidite-server --bin oxidited
           cargo build --release --locked -p oxidite-console --bin oxidite-console
+          cargo build --release --locked -p oxidite-app --bin oxidite
 
       - name: Package Debian (.deb) and portable .tar.gz (arm64)
         run: |
@@ -192,20 +181,15 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build web assets
-        working-directory: web
-        run: |
-          bun install --frozen-lockfile
-          bun run build
 
       - name: Build oxidited & oxidite-console release binaries
         run: |
           cargo build --release --locked -p oxidite-server --bin oxidited
           cargo build --release --locked -p oxidite-console --bin oxidite-console
+          cargo build --release --locked -p oxidite-app --bin oxidite
 
       - name: Package macOS .app, .dmg & .tar.gz
         run: bash packaging/macos/build-dmg.sh "${{ needs.meta.outputs.version }}" arm64 dist/macos
