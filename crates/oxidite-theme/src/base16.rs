@@ -4,6 +4,7 @@
 //! foreground, `base08`..`base0E` for the six hues, bright hues repeating the normal ones.
 
 use crate::{Rgb, Theme};
+use std::fmt::Write as _;
 
 /// The sixteen colors `base00`..`base0F`.
 pub type Base16 = [Rgb; 16];
@@ -61,7 +62,9 @@ impl Rgb {
     /// Whichever of `self` and `other` stands further from `bg`.
     fn max_contrast(self, other: Rgb, bg: Rgb) -> Rgb {
         let distance = |c: Rgb| {
-            c.r.abs_diff(bg.r) as u16 + c.g.abs_diff(bg.g) as u16 + c.b.abs_diff(bg.b) as u16
+            u16::from(c.r.abs_diff(bg.r))
+                + u16::from(c.g.abs_diff(bg.g))
+                + u16::from(c.b.abs_diff(bg.b))
         };
         if distance(other) > distance(self) {
             other
@@ -71,6 +74,8 @@ impl Rgb {
     }
 }
 
+// The weighted average of two bytes with weights in 0..=1 stays within a byte.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn mix(a: Rgb, b: Rgb, weight_a: f32) -> Rgb {
     let m =
         |x: u8, y: u8| (f32::from(x) * weight_a + f32::from(y) * (1.0 - weight_a)).round() as u8;
@@ -86,10 +91,8 @@ pub fn to_base16_yaml(name: &str, b: &Base16) -> String {
         .collect();
     let mut out = format!("system: \"base16\"\nname: \"{clean}\"\npalette:\n");
     for (i, c) in b.iter().enumerate() {
-        out.push_str(&format!(
-            "  base{i:02X}: \"#{:02x}{:02x}{:02x}\"\n",
-            c.r, c.g, c.b
-        ));
+        // Writing to a `String` cannot fail.
+        let _ = writeln!(out, "  base{i:02X}: \"#{:02x}{:02x}{:02x}\"", c.r, c.g, c.b);
     }
     out
 }
@@ -121,7 +124,7 @@ pub fn from_base16_yaml(text: &str) -> Result<(Option<String>, Base16), Base16Er
     }
     let mut colors = [Rgb::new(0, 0, 0); 16];
     for (i, slot) in found.iter().enumerate() {
-        colors[i] = slot.ok_or(Base16Error::Color(i as u8))?;
+        colors[i] = slot.ok_or(Base16Error::Color(u8::try_from(i).unwrap_or(u8::MAX)))?;
     }
     Ok((name, colors))
 }
@@ -131,7 +134,7 @@ mod tests {
     use super::*;
 
     fn ramp() -> Base16 {
-        std::array::from_fn(|i| Rgb::new(i as u8 * 16, 1, 2))
+        std::array::from_fn(|i| Rgb::new(u8::try_from(i).unwrap() * 16, 1, 2))
     }
 
     #[test]

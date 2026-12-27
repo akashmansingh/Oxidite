@@ -17,11 +17,13 @@ fn stat_groups(stat: &str) -> Option<(i64, i64)> {
 
 fn tidy(name: &str) -> Option<String> {
     let name = name.trim();
-    let lower = name.to_ascii_lowercase();
-    let stem = if lower.ends_with(".exe") {
-        &name[..name.len() - 4]
-    } else {
-        name
+    let stem = match name
+        .len()
+        .checked_sub(4)
+        .and_then(|i| name.split_at_checked(i))
+    {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case(".exe") => stem,
+        _ => name,
     };
     let clean: String = stem
         .chars()
