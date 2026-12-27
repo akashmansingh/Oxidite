@@ -9,6 +9,9 @@
 - Background tabs show `OSC 9;4` progress and mark new output and bells.
 - Tabs and panes are reopened on the next start.
 - Command Prompt loads Clink when it is installed.
+- The composer now has the branch list, the changes chip, attach, find (which also searches command blocks) and, on Windows, voice typing. The split and changes buttons left the top bar, and the changes pane starts hidden.
+- Split panes always keep their composer, with thinner borders and scrollbars. A coding agent or full-screen program takes the whole pane until it exits.
+- Fixed: a text size or theme changed outside Settings is no longer lost at the next launch.
 - Telnet sessions (new session, "Telnet"). Telnet is not encrypted, and the dialog says so.
 - "Open in WinSCP" in the command palette for SSH panes, when WinSCP is installed (Windows). No password is passed.
 - Explorer "Open in Oxidite" menu on folders (installer and MSI), and `oxidite --cwd DIR`.

@@ -60,19 +60,20 @@ pub fn show_split_pane_chrome(
     atlas: &IconAtlas,
     spec: SplitPaneChromeSpec<'_>,
 ) -> SplitPaneChromeOut {
-    let margin_x = (spec.rect.width() * 0.08).min(3.0);
-    let margin_y = (spec.rect.height() * 0.08).min(3.0);
+    let margin_x = (spec.rect.width() * 0.08).min(1.5);
+    let margin_y = (spec.rect.height() * 0.08).min(1.5);
     let card_rect = spec.rect.shrink2(Vec2::new(margin_x, margin_y));
     let hdr_h = 26.0_f32.min((card_rect.height() * 0.4).max(16.0));
-    let radius = CornerRadius::same(7);
+    let radius = CornerRadius::same(5);
     let border_col = if spec.broadcasting {
         p.warn32()
     } else if spec.is_active {
-        p.acc32()
+        // Just enough to tell which pane has the keyboard.
+        UiPalette::mix(p.line, p.acc, 0.55)
     } else {
-        UiPalette::mix(p.line, p.mute, 0.25)
+        p.line32()
     };
-    let border_w = if spec.is_active { 1.5_f32 } else { 1.0_f32 };
+    let border_w = 1.0_f32;
 
     ui.painter().rect_filled(card_rect, radius, p.bg32());
 
@@ -84,12 +85,12 @@ pub fn show_split_pane_chrome(
         ),
     );
     let hdr_radius = CornerRadius {
-        nw: 7,
-        ne: 7,
+        nw: 5,
+        ne: 5,
         sw: 0,
         se: 0,
     };
-    ui.painter().rect_filled(hdr_rect, hdr_radius, p.bg2_32());
+    ui.painter().rect_filled(hdr_rect, hdr_radius, p.bg32());
     design_system::hairline_h(ui.painter(), hdr_rect, hdr_rect.bottom(), p);
 
     let inner_bottom = (card_rect.bottom() - 1.5).max(hdr_rect.bottom() + 1.0);

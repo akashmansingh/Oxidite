@@ -166,10 +166,7 @@ impl IconAtlas {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconName {
-    Split,
-    Diff,
     SidebarLeft,
-    SidebarRight,
     GitDiff,
     Expand,
     Devices,
@@ -184,6 +181,7 @@ pub enum IconName {
     ChevronRight,
     Close,
     ResizeDiag,
+    Mic,
 }
 
 fn pt(rect: Rect, grid: f32, x: f32, y: f32) -> Pos2 {
@@ -220,23 +218,24 @@ pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) 
     let r16 = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_max(p16(x, y), p16(x + w, y + h));
 
     match kind {
-        IconName::Split => {
+        IconName::Mic => {
             painter.rect_stroke(
-                r16(2.0, 3.0, 12.0, 10.0),
+                r16(6.0, 2.0, 4.0, 7.5),
                 CornerRadius::same((2.0 * scale).round() as u8),
                 stroke,
                 egui::StrokeKind::Middle,
             );
-            painter.line_segment([p16(8.0, 3.0), p16(8.0, 13.0)], stroke);
-        }
-        IconName::Diff => {
-            painter.rect_stroke(
-                r16(2.0, 3.0, 12.0, 10.0),
-                CornerRadius::same((2.0 * scale).round() as u8),
+            painter.line(
+                vec![
+                    p16(3.8, 7.5),
+                    p16(4.8, 10.5),
+                    p16(8.0, 11.8),
+                    p16(11.2, 10.5),
+                    p16(12.2, 7.5),
+                ],
                 stroke,
-                egui::StrokeKind::Middle,
             );
-            painter.line_segment([p16(10.0, 3.0), p16(10.0, 13.0)], stroke);
+            painter.line_segment([p16(8.0, 11.8), p16(8.0, 14.0)], stroke);
         }
         IconName::SidebarLeft => {
             painter.rect_stroke(
@@ -246,16 +245,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) 
                 egui::StrokeKind::Middle,
             );
             painter.line_segment([p16(5.5, 3.0), p16(5.5, 13.0)], stroke);
-        }
-        IconName::SidebarRight => {
-            painter.rect_stroke(
-                r16(2.0, 2.5, 12.0, 11.0),
-                CornerRadius::same((2.0 * scale).round() as u8),
-                stroke,
-                egui::StrokeKind::Middle,
-            );
-            painter.line_segment([p16(2.0, 5.5), p16(14.0, 5.5)], stroke);
-            painter.line_segment([p16(10.5, 5.5), p16(10.5, 13.5)], stroke);
         }
         IconName::GitDiff => {
             let sw24 = 1.6 * (rect.width().min(rect.height()) / 24.0).max(0.65);

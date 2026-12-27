@@ -66,7 +66,7 @@ impl Default for WorkspaceCore {
             left_rail: LeftRailTab::Workspaces,
             show_sidebar: true,
             show_diff_pane: false,
-            show_git_dock: true,
+            show_git_dock: false,
             focus_mode: false,
             activity_log: VecDeque::with_capacity(64),
         }
@@ -195,13 +195,18 @@ impl WorkspaceCore {
     }
 }
 
-/// Determines whether a single pane is operating in raw terminal mode rather than Blocks + Composer mode.
+/// Whether a pane shows the plain terminal instead of blocks and composer.
 ///
-/// Only explicit `Ctrl+Shift+L` toggling (`raw_override` / `!composer_visible`) switches a pane
-/// into terminal mode; running agents or alternate-screen apps never force it automatically.
+/// A coding agent or full-screen program takes the whole pane until it exits. Otherwise a split
+/// pane always keeps its composer, and a lone pane follows `Ctrl+Shift+L`.
 #[must_use]
-pub const fn is_pane_raw(raw_override: bool, composer_visible: bool) -> bool {
-    raw_override || !composer_visible
+pub const fn is_pane_raw(
+    raw_override: bool,
+    composer_visible: bool,
+    full_screen: bool,
+    split: bool,
+) -> bool {
+    full_screen || (!split && (raw_override || !composer_visible))
 }
 
 /// Computes split half-size, optional local `cwd` (never inherited from SSH panes), and tab label.
@@ -237,10 +242,13 @@ mod tests {
 
     #[test]
     fn raw_mode_policy_keeps_typing_isolated_in_blocks_mode() {
-        assert!(!is_pane_raw(false, true));
-        assert!(is_pane_raw(true, true));
-        assert!(is_pane_raw(false, false));
-        assert!(is_pane_raw(true, false));
+        assert!(!is_pane_raw(false, true, false, false));
+        assert!(is_pane_raw(true, true, false, false));
+        assert!(is_pane_raw(false, false, false, false));
+        assert!(is_pane_raw(true, false, false, false));
+        // A split keeps its composer; an agent takes any pane whole.
+        assert!(!is_pane_raw(true, false, false, true));
+        assert!(is_pane_raw(false, true, true, true));
     }
 
     #[test]

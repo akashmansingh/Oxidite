@@ -96,6 +96,12 @@ pub enum GitDockEvent {
         message: String,
         refresh: bool,
     },
+    /// Just branch and change counts, for the composer chips.
+    Status {
+        session_id: String,
+        changes: Result<GitChangesResponse, String>,
+        branches: Result<GitBranchesResponse, String>,
+    },
 }
 
 #[derive(Default)]
@@ -147,6 +153,7 @@ impl GitDockState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_refresh_if_cwd_changed(
         &mut self,
         rt: &Runtime,
@@ -155,10 +162,11 @@ impl GitDockState {
         cwd: Option<String>,
         tx: std_mpsc::Sender<GitDockEvent>,
         ctx: egui::Context,
+        tree_needed: bool,
     ) {
         let session_changed = self.loaded_session.as_deref() != Some(session_id.as_str());
         let cwd_changed = cwd.is_some() && self.loaded_cwd != cwd;
-        let tree_missing = self.fs_root.is_empty() && !self.busy;
+        let tree_missing = tree_needed && self.fs_root.is_empty() && !self.busy;
         if session_changed || cwd_changed || tree_missing {
             if cwd_changed {
                 self.expanded_dirs.clear();
@@ -170,6 +178,36 @@ impl GitDockState {
             self.loaded_cwd = cwd;
             self.spawn_refresh(rt, rest, session_id, tx, ctx);
         }
+    }
+
+    /// Whether what is held now belongs to this session and has arrived.
+    pub fn loaded_for(&self, session_id: &str) -> bool {
+        self.loaded_session.as_deref() == Some(session_id) && !self.busy
+    }
+
+    pub fn spawn_status_refresh(
+        rt: &Runtime,
+        rest: RestClient,
+        session_id: String,
+        tx: std_mpsc::Sender<GitDockEvent>,
+        ctx: egui::Context,
+    ) {
+        rt.spawn(async move {
+            let changes = rest
+                .git_changes(&session_id)
+                .await
+                .map_err(|e| e.to_string());
+            let branches = rest
+                .git_branches(&session_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(GitDockEvent::Status {
+                session_id,
+                changes,
+                branches,
+            });
+            ctx.request_repaint();
+        });
     }
 
     pub fn total_add_del(&self) -> (u32, u32) {
@@ -248,6 +286,23 @@ impl GitDockState {
     ) -> Option<String> {
         let mut status_toast = None;
         match ev {
+            GitDockEvent::Status {
+                session_id,
+                changes,
+                branches,
+            } => {
+                if active_sid != Some(session_id.as_str())
+                    || self.loaded_session.as_deref() != active_sid
+                {
+                    return None;
+                }
+                if let Ok(c) = changes {
+                    self.changes = c;
+                }
+                if let Ok(b) = branches {
+                    self.branches = b;
+                }
+            }
             GitDockEvent::LoadedAll {
                 session_id,
                 changes,
@@ -1432,7 +1487,7 @@ impl GitDockState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn_checkout(
+    pub(crate) fn spawn_checkout(
         &mut self,
         rt: &Runtime,
         rest: RestClient,

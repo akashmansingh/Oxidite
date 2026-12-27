@@ -523,7 +523,9 @@ pub fn apply_web_palette_visuals(ctx: &egui::Context, p: &UiPalette) {
         s.interaction.tooltip_delay = 0.25;
         s.spacing.item_spacing = Vec2::new(6.0, 4.0);
         s.spacing.button_padding = Vec2::new(8.0, 4.0);
-        s.spacing.scroll.bar_width = 7.0;
+        s.spacing.scroll.bar_width = 4.0;
+        s.spacing.scroll.floating_width = 2.0;
+        s.spacing.scroll.floating_allocated_width = 0.0;
         s.spacing.scroll.floating = true;
         s.spacing.scroll.handle_min_length = 24.0;
         s.spacing.scroll.foreground_color = true;

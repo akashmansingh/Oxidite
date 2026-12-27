@@ -96,6 +96,24 @@ pub struct EnablePhoneAccessResult {
     pub status: PhoneAccessStatus,
 }
 
+/// Opens Windows voice typing, which writes into whatever has keyboard focus. There is no
+/// public call for it, so this presses its shortcut, Win+H.
+pub fn start_dictation() {
+    if !cfg!(windows) {
+        return;
+    }
+    const PRESS_WIN_H: &str = "Add-Type -Name K -Namespace Oxidite -MemberDefinition \
+        '[DllImport(\"user32.dll\")] public static extern void keybd_event(byte k, byte s, uint f, System.UIntPtr e);'; \
+        $z = [System.UIntPtr]::Zero; \
+        [Oxidite.K]::keybd_event(0x5B, 0, 0, $z); [Oxidite.K]::keybd_event(0x48, 0, 0, $z); \
+        [Oxidite.K]::keybd_event(0x48, 0, 2, $z); [Oxidite.K]::keybd_event(0x5B, 0, 2, $z)";
+    let _ = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", PRESS_WIN_H])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.stdin(Stdio::null())

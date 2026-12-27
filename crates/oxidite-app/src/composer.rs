@@ -3,8 +3,8 @@
 //! and monospace keyboard hint.
 
 use crate::design_system::{self, DesignTokens};
-use crate::git_dock::push_history;
-use crate::icons::{self, IconName};
+use crate::git_dock::{ShadowMenuSpec, push_history, shadow_menu_row, show_shadow_menu};
+use crate::icons::{self, IconAtlas, IconName};
 use crate::web_themes::UiPalette;
 use eframe::egui::{
     self, Color32, CornerRadius, Frame, Key, Margin, Pos2, Rect, RichText, ScrollArea, Sense,
@@ -40,6 +40,10 @@ pub struct ComposerContext {
     pub files: usize,
     pub add: u32,
     pub del: u32,
+    /// Local branches to offer in the drop-up; empty when they are not known.
+    pub branches: Vec<String>,
+    /// A short pane has no room for the toolbar row.
+    pub compact: bool,
 }
 
 #[derive(Debug, Default)]
@@ -47,6 +51,10 @@ pub struct ComposerOutput {
     pub send: Option<Vec<u8>>,
     pub submitted_cmd: Option<String>,
     pub open_changes: bool,
+    pub checkout: Option<String>,
+    pub attach: bool,
+    pub find: bool,
+    pub dictate: bool,
     pub has_focus: bool,
     pub changed: bool,
 }
@@ -67,6 +75,7 @@ pub struct ComposerState {
     pub pending_live: bool,
     pub last_live_query: String,
     pub request_focus: bool,
+    pub branch_menu_open: bool,
 }
 
 impl Default for ComposerState {
@@ -87,6 +96,7 @@ impl Default for ComposerState {
             pending_live: false,
             last_live_query: String::new(),
             request_focus: true,
+            branch_menu_open: false,
         }
     }
 }
@@ -449,6 +459,7 @@ impl ComposerState {
         ui: &mut egui::Ui,
         pane_id: u64,
         palette: &UiPalette,
+        atlas: &IconAtlas,
         context: &ComposerContext,
         session_id: Option<&str>,
         session_healthy: bool,
@@ -476,10 +487,20 @@ impl ComposerState {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if let Some(ref folder) = context.folder {
-                                draw_chip(ui, palette, IconName::Folder, folder, false, false);
+                                draw_chip(ui, palette, IconName::Folder, folder, false, None);
                             }
                             if let Some(ref branch) = context.branch {
-                                draw_chip(ui, palette, IconName::Branch, branch, true, false);
+                                let hover =
+                                    (!context.branches.is_empty()).then_some("Switch branch");
+                                let chip = draw_chip(
+                                    ui,
+                                    palette,
+                                    IconName::Branch,
+                                    branch,
+                                    true,
+                                    hover,
+                                );
+                                self.branch_menu(ui, pane_id, palette, context, &chip, &mut out);
                             }
                             if (context.branch.is_some() || context.files > 0)
                                 && draw_changes_chip(
@@ -863,18 +884,62 @@ impl ComposerState {
                         }
                     });
 
-                    // .hint line
-                    ui.label(
-                        RichText::new("tab autocomplete · enter run · shift+enter new line")
-                            .monospace()
-                            .size(11.0)
-                            .color(egui::Color32::from_rgba_unmultiplied(
-                                palette.mute.r,
-                                palette.mute.g,
-                                palette.mute.b,
-                                210,
-                            )),
-                    );
+                    // Toolbar: attach, voice, find, then the key hint.
+                    if !context.compact {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let style = |icon_px| icons::TextureIconStyle {
+                                btn_size: Vec2::splat(24.0),
+                                icon_px,
+                                pressed: false,
+                                tint_fg: false,
+                            };
+                            out.attach = icons::texture_icon_button(
+                                ui,
+                                &atlas.attach,
+                                style(15.0),
+                                palette,
+                                "Attach file or screenshot",
+                            )
+                            .clicked();
+                            // Voice typing is the operating system's; only Windows can be asked for it.
+                            if cfg!(windows) {
+                                out.dictate = icons::icon_button(
+                                    ui,
+                                    IconName::Mic,
+                                    Vec2::splat(24.0),
+                                    15.0,
+                                    false,
+                                    palette,
+                                    "Voice typing (Win+H)",
+                                )
+                                .clicked();
+                            }
+                            out.find = icons::texture_icon_button(
+                                ui,
+                                &atlas.search,
+                                style(15.0),
+                                palette,
+                                "Find (Ctrl+Shift+F)",
+                            )
+                            .clicked();
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("tab autocomplete · enter run · shift+enter new line")
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgba_unmultiplied(
+                                        palette.mute.r,
+                                        palette.mute.g,
+                                        palette.mute.b,
+                                        210,
+                                    )),
+                            );
+                        });
+                        if out.attach || out.dictate {
+                            self.request_focus = true;
+                        }
+                    }
                 });
             })
             .response;
@@ -1019,6 +1084,52 @@ impl ComposerState {
     }
 }
 
+impl ComposerState {
+    /// The branch list, opening upwards from the branch chip.
+    fn branch_menu(
+        &mut self,
+        ui: &egui::Ui,
+        pane_id: u64,
+        palette: &UiPalette,
+        context: &ComposerContext,
+        chip: &egui::Response,
+        out: &mut ComposerOutput,
+    ) {
+        if chip.clicked() {
+            self.branch_menu_open = !self.branch_menu_open;
+        }
+        if !self.branch_menu_open || context.branches.is_empty() {
+            return;
+        }
+        let dismiss = show_shadow_menu(
+            ui.ctx(),
+            egui::Id::new(("composer-branch-menu", pane_id)),
+            ShadowMenuSpec {
+                anchor: Pos2::new(chip.rect.left(), chip.rect.top() - 4.0),
+                width: 240.0,
+                anchor_bottom: true,
+            },
+            palette,
+            |ui| {
+                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for name in &context.branches {
+                        let current = context.branch.as_deref() == Some(name.as_str());
+                        if shadow_menu_row(ui, palette, name, "", current) {
+                            self.branch_menu_open = false;
+                            if !current {
+                                out.checkout = Some(name.clone());
+                            }
+                        }
+                    }
+                });
+            },
+        );
+        if dismiss && !chip.clicked() {
+            self.branch_menu_open = false;
+        }
+    }
+}
+
 fn sync_cursor_to_end(ctx: &egui::Context, ed_id: egui::Id, buf: &str) {
     let mut st = TextEdit::load_state(ctx, ed_id).unwrap_or_default();
     let end = egui::text::CCursor::new(buf.chars().count());
@@ -1052,8 +1163,9 @@ fn draw_chip(
     icon_name: IconName,
     text: &str,
     green_branch: bool,
-    clickable: bool,
+    hover: Option<&str>,
 ) -> egui::Response {
+    let clickable = hover.is_some();
     let branch_col = design_system::semantic_fg(palette, palette.addbar, 0.90);
     let fg_col = if green_branch {
         branch_col
@@ -1104,10 +1216,9 @@ fn draw_chip(
             galley,
             fg_col,
         );
-    if clickable {
-        resp.on_hover_text("Show changes")
-    } else {
-        resp
+    match hover {
+        Some(text) => resp.on_hover_text(text),
+        None => resp,
     }
 }
 

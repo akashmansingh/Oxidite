@@ -653,9 +653,6 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     tab_side: top_ribbon::TabSide::Top,
                     tabs: &[],
                     shell_profiles: &sample_profs,
-                    show_git_dock: false,
-                    show_diff_pane: false,
-                    active_tab_is_split: false,
                     find_open: false,
                     composer_visible: true,
                     help_open: false,
@@ -715,6 +712,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                 ..Default::default()
             };
             let comp_ctx = ComposerContext {
+                branches: Vec::new(),
+                compact: false,
                 folder: Some("~/Projects/Oxidite".to_string()),
                 branch: Some("feat/native-desktop-app".to_string()),
                 files: 3,
@@ -756,9 +755,6 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     tab_side: top_ribbon::TabSide::Top,
                     tabs: &chips,
                     shell_profiles: &sample_profs,
-                    show_git_dock: true,
-                    show_diff_pane: false,
-                    active_tab_is_split: false,
                     find_open: false,
                     composer_visible: true,
                     help_open: false,
@@ -839,6 +835,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                             &mut comp_ui,
                             1,
                             p,
+                            &assets.icon_atlas,
                             &comp_ctx,
                             Some("s1"),
                             true,
@@ -884,6 +881,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                 ..Default::default()
             };
             let comp_ctx = ComposerContext {
+                branches: Vec::new(),
+                compact: false,
                 folder: Some("~/Projects/Oxidite".to_string()),
                 branch: Some("feat/native-desktop-app".to_string()),
                 files: 3,
@@ -913,9 +912,6 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     tab_side: top_ribbon::TabSide::Top,
                     tabs: &chips,
                     shell_profiles: &sample_profs,
-                    show_git_dock: false,
-                    show_diff_pane: false,
-                    active_tab_is_split: false,
                     find_open: false,
                     composer_visible: true,
                     help_open: false,
@@ -980,6 +976,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                             &mut comp_ui,
                             2,
                             p,
+                            &assets.icon_atlas,
                             &comp_ctx,
                             Some("s1"),
                             true,
@@ -1052,9 +1049,6 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     tab_side: top_ribbon::TabSide::Top,
                     tabs: &chips,
                     shell_profiles: &sample_profs,
-                    show_git_dock: true,
-                    show_diff_pane: true,
-                    active_tab_is_split: false,
                     find_open: false,
                     composer_visible: true,
                     help_open: false,
@@ -1136,6 +1130,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                 ..ComposerState::default()
             };
             let comp_ctx_left = ComposerContext {
+                branches: Vec::new(),
+                compact: false,
                 folder: Some("~/Projects/Oxidite".into()),
                 branch: Some("feat/native-desktop-app".into()),
                 files: 2,
@@ -1148,6 +1144,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                 ..ComposerState::default()
             };
             let comp_ctx_right = ComposerContext {
+                branches: Vec::new(),
+                compact: false,
                 folder: Some("~/deploy/gateway".into()),
                 branch: Some("main".into()),
                 files: 0,
@@ -1183,9 +1181,6 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     tab_side: top_ribbon::TabSide::Top,
                     tabs: &chips,
                     shell_profiles: &sample_profs,
-                    show_git_dock: false,
-                    show_diff_pane: false,
-                    active_tab_is_split: true,
                     find_open: false,
                     composer_visible: true,
                     help_open: false,
@@ -1289,6 +1284,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                                     &mut c_ui,
                                     1,
                                     p,
+                                    &assets.icon_atlas,
                                     &comp_ctx_left,
                                     Some("s1"),
                                     true,
@@ -1320,6 +1316,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                                     &mut c_ui,
                                     2,
                                     p,
+                                    &assets.icon_atlas,
                                     &comp_ctx_right,
                                     Some("s2"),
                                     true,
@@ -1349,9 +1346,6 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     tab_side: top_ribbon::TabSide::Top,
                     tabs: &[],
                     shell_profiles: &sample_profs,
-                    show_git_dock: false,
-                    show_diff_pane: false,
-                    active_tab_is_split: false,
                     find_open: false,
                     composer_visible: true,
                     help_open: false,

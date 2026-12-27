@@ -16,7 +16,7 @@ use crate::links;
 use crate::overlays::{self, StatusBarAction, StatusBarModel};
 use crate::palette::{PaletteCommand, PaletteEntry, PaletteState};
 use crate::project_banner::BannerAction;
-use crate::settings_view::{SettingsBgEvent, SettingsSection, SettingsViewState};
+use crate::settings_view::{self, SettingsBgEvent, SettingsSection, SettingsViewState};
 use crate::split_tree::{DividerRect, PaneId, SplitAxis, SplitNode};
 use crate::ssh_modal::{NewSessionModalState, NewSessionRequest};
 use crate::terminal_view::{TerminalCanvas, TerminalRenderOpts};
@@ -87,6 +87,35 @@ struct PaneState {
     /// Set while a restored shell is starting, in case its old directory is refused.
     restoring: Option<SavedPane>,
     created_at: Instant,
+    /// Shares its tab with other panes.
+    split: bool,
+    /// Was showing an agent or full-screen program last frame.
+    was_full_screen: bool,
+    /// Branch and change counts last seen for this pane.
+    git: PaneGit,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PaneGit {
+    branch: Option<String>,
+    files: usize,
+    add: u32,
+    del: u32,
+}
+
+impl PaneState {
+    fn full_screen(&self) -> bool {
+        self.active_agent.is_some() || self.canvas.alt_screen()
+    }
+
+    fn is_raw(&self) -> bool {
+        core_state::is_pane_raw(
+            self.raw_override,
+            self.composer.visible,
+            self.full_screen(),
+            self.split,
+        )
+    }
 }
 
 enum AppMsg {
@@ -159,6 +188,7 @@ pub struct OxiditeApp {
     last_sessions_poll: Instant,
 
     git_dock: GitDockState,
+    git_polled_at: Instant,
     new_modal: NewSessionModalState,
     find_bar: FindBarState,
     help_open: bool,
@@ -248,6 +278,7 @@ impl OxiditeApp {
             remote_sessions: Vec::new(),
             last_sessions_poll: Instant::now() - Duration::from_secs(10),
             git_dock: GitDockState::default(),
+            git_polled_at: Instant::now(),
             new_modal: NewSessionModalState::default(),
             find_bar: FindBarState::default(),
             help_open: false,
@@ -286,13 +317,18 @@ impl OxiditeApp {
         self.toast = Some((s, Instant::now() + Duration::from_secs(4)));
     }
 
+    /// The gateway's copy replaces the local one at every launch, so a change goes to both.
+    fn persist_prefs(&self) {
+        settings_view::persist_settings(&self.prefs, &self.rt, self.rest.as_ref());
+    }
+
     fn set_theme_by_name(&mut self, name: &str) {
         let pal = web_themes::palette_by_id(name);
         self.prefs.theme_name = pal.id.to_string();
         self.palette_theme = pal;
         self.vt_theme = pal.to_oxidite_theme();
         theme_sync::apply_web_palette_visuals(&self.ctx, pal);
-        self.prefs.save_to_disk();
+        self.persist_prefs();
     }
 
     fn active_pane_id(&self) -> Option<PaneId> {
@@ -434,6 +470,9 @@ impl OxiditeApp {
                 rang: false,
                 restoring: None,
                 created_at: Instant::now(),
+                split: false,
+                was_full_screen: false,
+                git: PaneGit::default(),
             },
         );
         Some(pane_id)
@@ -554,6 +593,65 @@ impl OxiditeApp {
             &req.label,
             req.startup_command,
         );
+    }
+
+    /// Notes which panes are split, and hands a pane back to its composer when an agent or
+    /// full-screen program leaves.
+    fn sync_pane_modes(&mut self) {
+        for tab in &self.core.tabs {
+            let split = tab.tree.leaf_count() > 1;
+            for id in tab.tree.leaves() {
+                if let Some(pane) = self.panes.get_mut(&id) {
+                    pane.split = split;
+                }
+            }
+        }
+        for pane in self.panes.values_mut() {
+            let full = pane.full_screen();
+            if pane.was_full_screen && !full {
+                pane.composer.request_focus = true;
+                pane.blocks.sync_from_terminal(&pane.canvas);
+                pane.blocks.pin_to_bottom();
+            }
+            pane.was_full_screen = full;
+        }
+    }
+
+    /// Keeps the branch and change counts in the composer current.
+    fn poll_git_status(&mut self, ctx: &egui::Context) {
+        const EVERY: Duration = Duration::from_secs(5);
+        let Some(pane) = self.active_pane() else {
+            return;
+        };
+        if pane.is_ssh || pane.is_raw() {
+            return;
+        }
+        let (Some(sid), Some(rest)) = (pane.session_id, self.rest.clone()) else {
+            return;
+        };
+        ctx.request_repaint_after(EVERY);
+        if self.git_polled_at.elapsed() >= EVERY && self.git_dock.loaded_for(&sid.to_string()) {
+            self.git_polled_at = Instant::now();
+            GitDockState::spawn_status_refresh(
+                &self.rt,
+                rest,
+                sid.to_string(),
+                self.git_tx.clone(),
+                ctx.clone(),
+            );
+        }
+    }
+
+    fn run_find(&mut self) {
+        let query = self.find_bar.query.clone();
+        let index = self.find_bar.match_idx;
+        if let Some(pane) = self.active_pane_mut() {
+            self.find_bar.total_matches = if pane.is_raw() {
+                pane.canvas.count_and_jump_search(&query, index)
+            } else {
+                pane.blocks.find(&query, index)
+            };
+        }
     }
 
     fn split_active_pane(&mut self, axis: SplitAxis) {
@@ -1155,8 +1253,7 @@ impl OxiditeApp {
                     }
                     if let Some(new_sid) = created_sid {
                         self.poll_sessions_now();
-                        if (self.core.show_git_dock || self.core.left_rail == LeftRailTab::Worktree)
-                            && active_sid.as_deref() == Some(new_sid.as_str())
+                        if active_sid.as_deref() == Some(new_sid.as_str())
                             && let Some(ref r) = self.rest
                         {
                             self.git_dock.spawn_refresh(
@@ -1300,7 +1397,7 @@ impl OxiditeApp {
                 AppMsg::AttachmentUploaded(pid, Ok(att)) => {
                     let quoted = quote_shell_path(&att.path);
                     if let Some(pane) = self.panes.get_mut(&pid) {
-                        if !core_state::is_pane_raw(pane.raw_override, pane.composer.visible) {
+                        if !pane.is_raw() {
                             if !pane.composer.buffer.is_empty()
                                 && !pane.composer.buffer.ends_with(' ')
                             {
@@ -1350,9 +1447,7 @@ impl OxiditeApp {
                 }
             }
             AppAction::PasteClipboard => {
-                let active_is_raw = self.active_pane().is_none_or(|pane| {
-                    core_state::is_pane_raw(pane.raw_override, pane.composer.visible)
-                });
+                let active_is_raw = self.active_pane().is_none_or(|pane| pane.is_raw());
                 if !active_is_raw
                     && !self.find_bar.open
                     && !self.git_dock.commit_msg_focused
@@ -1403,9 +1498,10 @@ impl OxiditeApp {
                 }
             }
             AppAction::ToggleComposer => {
-                if let Some(pane) = self.active_pane_mut() {
-                    let currently_raw =
-                        core_state::is_pane_raw(pane.raw_override, pane.composer.visible);
+                if self.active_pane().is_some_and(|p| p.split) {
+                    self.set_toast("Split panes always use the composer");
+                } else if let Some(pane) = self.active_pane_mut() {
+                    let currently_raw = pane.is_raw();
                     if currently_raw {
                         pane.raw_override = false;
                         pane.composer.visible = true;
@@ -1546,9 +1642,7 @@ impl OxiditeApp {
             return;
         }
 
-        let active_is_raw = self
-            .active_pane()
-            .is_none_or(|pane| core_state::is_pane_raw(pane.raw_override, pane.composer.visible));
+        let active_is_raw = self.active_pane().is_none_or(|pane| pane.is_raw());
         if !active_is_raw {
             // In Blocks mode only the Composer accepts normal typing; never leak stray keys to the raw PTY.
             let typed_for_composer = !had_action
@@ -2034,11 +2128,14 @@ impl eframe::App for OxiditeApp {
         }
         overlays::handle_borderless_window_resize(ctx);
         self.drain_messages();
+        self.sync_pane_modes();
         self.handle_shortcuts_and_input(ctx);
         self.update_tab_alerts(ctx);
         self.save_layout_if_changed();
         // Reset after shortcut/input checks so widgets rendered this frame recompute focus cleanly.
         self.text_input_focused = false;
+
+        self.poll_git_status(ctx);
 
         // Flush any debounced terminal resize (~45ms after last divider/window drag frame)
         let mut due_resizes: Vec<(SessionClientHandle, TermSize)> = Vec::new();
@@ -2075,9 +2172,7 @@ impl eframe::App for OxiditeApp {
             if !pane.is_ssh && cur_cwd.is_some() && pane.last_scanned_cwd != cur_cwd {
                 self.spawn_project_scan_for_pane(pid);
             }
-            if (self.core.show_git_dock || self.core.left_rail == LeftRailTab::Worktree)
-                && let (Some(sid), Some(r)) = (sid_opt, self.rest.as_ref())
-            {
+            if let (Some(sid), Some(r)) = (sid_opt, self.rest.as_ref()) {
                 self.git_dock.spawn_refresh_if_cwd_changed(
                     &self.rt,
                     r.clone(),
@@ -2085,6 +2180,7 @@ impl eframe::App for OxiditeApp {
                     cur_cwd,
                     self.git_tx.clone(),
                     ctx.clone(),
+                    self.core.show_git_dock || self.core.left_rail == LeftRailTab::Worktree,
                 );
             }
         }
@@ -2456,7 +2552,7 @@ impl eframe::App for OxiditeApp {
                     DiffPaneAction::InsertFilePath(path_str) => {
                         let quoted = quote_shell_path(&path_str);
                         let inserted_in_composer = if let Some(pane) = self.active_pane_mut()
-                            && !core_state::is_pane_raw(pane.raw_override, pane.composer.visible)
+                            && !pane.is_raw()
                         {
                             if !pane.composer.buffer.is_empty()
                                 && !pane.composer.buffer.ends_with(' ')
@@ -2912,11 +3008,6 @@ impl OxiditeApp {
                 }
             })
             .collect();
-        let active_tab_is_split = self
-            .core
-            .tabs
-            .get(self.core.active_tab)
-            .is_some_and(|t| t.tree.leaf_count() > 1);
         let tab_side = TabSide::parse(&self.prefs.tab_position);
         let strip_action = (tab_side != TabSide::Top
             && (self.prefs.always_show_tabs || tab_chips.len() > 1))
@@ -2931,13 +3022,8 @@ impl OxiditeApp {
             always_show_tabs: self.prefs.always_show_tabs,
             tabs: &tab_chips,
             shell_profiles: &self.shell_profiles,
-            show_git_dock: self.core.show_git_dock,
-            show_diff_pane: self.core.show_diff_pane,
-            active_tab_is_split,
             find_open: self.find_bar.open,
-            composer_visible: self.active_pane().is_none_or(|pane| {
-                !core_state::is_pane_raw(pane.raw_override, pane.composer.visible)
-            }),
+            composer_visible: self.active_pane().is_none_or(|pane| !pane.is_raw()),
             help_open: self.help_open,
             rib_more_open: &mut self.rib_more_open,
             profile_menu_open: &mut self.profile_menu_open,
@@ -2981,22 +3067,6 @@ impl OxiditeApp {
             TopRibbonAction::ToggleComposer => {
                 self.execute_action(AppAction::ToggleComposer, ctx);
             }
-            TopRibbonAction::ToggleGitDock => {
-                if self.core.focus_mode {
-                    self.core.focus_mode = false;
-                    self.core.show_git_dock = true;
-                } else {
-                    self.execute_action(AppAction::ToggleGitPanel, ctx);
-                }
-            }
-            TopRibbonAction::ToggleDiffPane => {
-                if self.core.focus_mode {
-                    self.core.focus_mode = false;
-                    self.core.show_diff_pane = true;
-                } else {
-                    self.core.show_diff_pane = !self.core.show_diff_pane;
-                }
-            }
             TopRibbonAction::SplitHorizontal => self.split_active_pane(SplitAxis::Horizontal),
             TopRibbonAction::SplitVertical => self.split_active_pane(SplitAxis::Vertical),
             TopRibbonAction::NativeAttach => self.spawn_native_attach_picker(),
@@ -3028,33 +3098,18 @@ impl OxiditeApp {
                     self.text_input_focused |= edit.has_focus();
                     if edit.changed() {
                         self.find_bar.match_idx = 0;
-                        let q = self.find_bar.query.clone();
-                        let idx = self.find_bar.match_idx;
-                        if let Some(pane) = self.active_pane_mut() {
-                            self.find_bar.total_matches =
-                                pane.canvas.count_and_jump_search(&q, idx);
-                        }
+                        self.run_find();
                     }
                     if ui.button("Prev").clicked() && self.find_bar.total_matches > 0 {
                         self.find_bar.match_idx =
                             (self.find_bar.match_idx + self.find_bar.total_matches - 1)
                                 % self.find_bar.total_matches;
-                        let q = self.find_bar.query.clone();
-                        let idx = self.find_bar.match_idx;
-                        if let Some(pane) = self.active_pane_mut() {
-                            self.find_bar.total_matches =
-                                pane.canvas.count_and_jump_search(&q, idx);
-                        }
+                        self.run_find();
                     }
                     if ui.button("Next").clicked() && self.find_bar.total_matches > 0 {
                         self.find_bar.match_idx =
                             (self.find_bar.match_idx + 1) % self.find_bar.total_matches;
-                        let q = self.find_bar.query.clone();
-                        let idx = self.find_bar.match_idx;
-                        if let Some(pane) = self.active_pane_mut() {
-                            self.find_bar.total_matches =
-                                pane.canvas.count_and_jump_search(&q, idx);
-                        }
+                        self.run_find();
                     }
                     if !self.find_bar.query.is_empty() {
                         let summary = if self.find_bar.total_matches == 0 {
@@ -3198,10 +3253,18 @@ impl OxiditeApp {
         } else {
             String::new()
         };
-        let git_branch = (!self.git_dock.changes.branch.is_empty())
-            .then(|| self.git_dock.changes.branch.clone());
-        let git_files = self.git_dock.changes.files.len();
         let (git_add, git_del) = self.git_dock.total_add_del();
+        let git_now = PaneGit {
+            branch: (!self.git_dock.changes.branch.is_empty())
+                .then(|| self.git_dock.changes.branch.clone()),
+            files: self.git_dock.changes.files.len(),
+            add: git_add,
+            del: git_del,
+        };
+        let git_branches = self.git_dock.branches.branches.clone();
+        let mut pending_checkout = None;
+        let mut pending_attach = None;
+        let mut pending_find = false;
 
         for (pane_id, rect) in pane_rects {
             let is_active_pane = pane_id == focused_pane_id;
@@ -3240,12 +3303,15 @@ impl OxiditeApp {
                 rect
             };
 
-            let pane_raw = core_state::is_pane_raw(pane.raw_override, pane.composer.visible);
-            let show_pane_comp = !pane_raw && inner_rect.height() >= 70.0;
+            if !self.find_bar.open {
+                pane.blocks.clear_find();
+            }
+            let pane_raw = pane.is_raw();
+            let show_pane_comp = !pane_raw && inner_rect.height() >= 56.0;
             let comp_reserve = if show_pane_comp {
                 pane.composer
                     .last_height
-                    .clamp(48.0, (inner_rect.height() * 0.48).max(52.0))
+                    .clamp(48.0, (inner_rect.height() * 0.6).max(52.0))
                     .min(inner_rect.height())
             } else {
                 0.0
@@ -3403,18 +3469,27 @@ impl OxiditeApp {
                 }
 
                 if show_pane_comp {
+                    let has_git = is_active_pane
+                        && pane
+                            .session_id
+                            .is_some_and(|id| self.git_dock.loaded_for(&id.to_string()));
+                    if has_git {
+                        pane.git = git_now.clone();
+                    }
                     let c_ctx = ComposerContext {
                         folder: cwd_hint
                             .as_deref()
                             .map(crate::project_banner::abbreviate_home_path),
-                        branch: if is_active_pane {
-                            git_branch.clone()
+                        branch: pane.git.branch.clone(),
+                        files: pane.git.files,
+                        add: pane.git.add,
+                        del: pane.git.del,
+                        branches: if has_git {
+                            git_branches.clone()
                         } else {
-                            None
+                            Vec::new()
                         },
-                        files: if is_active_pane { git_files } else { 0 },
-                        add: if is_active_pane { git_add } else { 0 },
-                        del: if is_active_pane { git_del } else { 0 },
+                        compact: inner_rect.height() < 190.0,
                     };
                     let healthy = pane.link == LinkState::Connected;
                     let bracketed = pane.canvas.bracketed_paste();
@@ -3428,6 +3503,7 @@ impl OxiditeApp {
                         &mut comp_ui,
                         pane_id,
                         p,
+                        &self.icon_atlas,
                         &c_ctx,
                         pane_sid.as_deref(),
                         healthy,
@@ -3459,6 +3535,23 @@ impl OxiditeApp {
                     }
                     if let Some(bytes) = comp_out.send {
                         pending_pane_sends.push((pane_id, bytes));
+                    }
+                    if let Some(branch) = comp_out.checkout
+                        && let Some(sid) = pane_sid.clone()
+                    {
+                        pending_checkout = Some((sid, branch));
+                    }
+                    if comp_out.attach {
+                        pending_attach = Some(pane_id);
+                        new_focused = Some(pane_id);
+                    }
+                    if comp_out.find {
+                        pending_find = true;
+                        new_focused = Some(pane_id);
+                    }
+                    if comp_out.dictate {
+                        new_focused = Some(pane_id);
+                        host_control::start_dictation();
                     }
                     if comp_out.open_changes {
                         pending_open_changes = true;
@@ -3498,14 +3591,35 @@ impl OxiditeApp {
             }
         }
         if pending_open_changes {
-            self.core.show_git_dock = true;
+            // The chip opens the changes pane, and closes it on a second click.
+            self.core.show_git_dock = !self.core.show_git_dock;
             self.git_dock.active_tab = crate::git_dock::DockTab::Changes;
+        }
+        if let Some((sid, branch)) = pending_checkout
+            && let Some(rest) = self.rest.clone()
+        {
+            self.git_dock.spawn_checkout(
+                &self.rt,
+                rest,
+                sid,
+                branch,
+                self.git_tx.clone(),
+                ctx.clone(),
+            );
         }
 
         if let Some(pid) = new_focused
             && let Some(tab_mut) = self.core.tabs.get_mut(tab_idx)
         {
             tab_mut.focused_pane = pid;
+        }
+        // After the focus change, so both act on the pane whose button was pressed.
+        if pending_attach.is_some() {
+            self.spawn_native_attach_picker();
+        }
+        if pending_find {
+            self.find_bar.open = !self.find_bar.open;
+            self.find_bar.focus_input = self.find_bar.open;
         }
         if let Some(pid) = toggle_zoom_pane
             && let Some(tab_mut) = self.core.tabs.get_mut(tab_idx)
@@ -3526,7 +3640,7 @@ impl OxiditeApp {
         if zoom_steps != 0 {
             let delta = if zoom_steps > 0 { 1.0 } else { -1.0 };
             self.prefs.font_size = (self.prefs.font_size + delta).clamp(10.0, 28.0);
-            self.prefs.save_to_disk();
+            self.persist_prefs();
         }
         if let Some(url) = open_url {
             let _ = host_control::open_url_in_default_browser(&url);

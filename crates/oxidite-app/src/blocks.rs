@@ -70,6 +70,11 @@ pub struct CommandBlockList {
     pub scroll_to_top_req: bool,
     pub scroll_to_bottom_req: bool,
     pub stick_to_bottom: bool,
+    /// Height of the blocks last frame, so a short history can sit against the composer.
+    content_height: f32,
+    search: String,
+    search_index: usize,
+    search_scroll: bool,
 }
 
 impl Default for CommandBlockList {
@@ -80,6 +85,10 @@ impl Default for CommandBlockList {
             scroll_to_top_req: false,
             scroll_to_bottom_req: false,
             stick_to_bottom: true,
+            content_height: 0.0,
+            search: String::new(),
+            search_index: 0,
+            search_scroll: false,
         }
     }
 }
@@ -254,6 +263,37 @@ impl CommandBlockList {
         self.stick_to_bottom = true;
     }
 
+    /// Highlights output lines containing `query`, scrolls to match `index`, returns the count.
+    pub fn find(&mut self, query: &str, index: usize) -> usize {
+        self.search = query.to_lowercase();
+        self.search_index = index;
+        self.search_scroll = !self.search.is_empty();
+        if self.search_scroll {
+            self.stick_to_bottom = false;
+        }
+        self.entries
+            .iter()
+            .flat_map(|blk| &blk.lines)
+            .filter(|line| self.is_match(line))
+            .count()
+    }
+
+    pub fn clear_find(&mut self) {
+        self.search.clear();
+        self.search_scroll = false;
+    }
+
+    fn is_match(&self, line: &RenderedLine) -> bool {
+        !self.search.is_empty()
+            && line
+                .spans
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<String>()
+                .to_lowercase()
+                .contains(&self.search)
+    }
+
     pub fn pin_to_bottom(&mut self) {
         self.stick_to_bottom = true;
         self.scroll_to_bottom_req = true;
@@ -417,7 +457,12 @@ impl CommandBlockList {
                         );
                     });
             } else {
-                ui.add_space(8.0);
+                // History grows upwards from the composer: pad the top while it is short.
+                let used = ui.min_rect().height();
+                let pad = (rect.height() - used - self.content_height - 2.0).max(8.0);
+                ui.add_space(pad);
+                let history_top = ui.cursor().top();
+                let mut matched = 0;
                 for blk in &self.entries {
                     Frame::new()
                         .inner_margin(Margin::symmetric(16, 6))
@@ -546,19 +591,41 @@ impl CommandBlockList {
                                                 },
                                             );
                                         }
-                                        ui.add(egui::Label::new(job).wrap());
+                                        let hit = self.is_match(line);
+                                        if hit {
+                                            for section in &mut job.sections {
+                                                section.format.background =
+                                                    Color32::from_rgba_unmultiplied(
+                                                        p.warn.r, p.warn.g, p.warn.b,
+                                                        if matched == self.search_index { 130 } else { 60 },
+                                                    );
+                                            }
+                                        }
+                                        let shown = ui.add(egui::Label::new(job).wrap());
+                                        if hit {
+                                            if matched == self.search_index && self.search_scroll {
+                                                shown.scroll_to_me(Some(egui::Align::Center));
+                                            }
+                                            matched += 1;
+                                        }
                                     }
                                 }
                             });
                         });
                 }
                 ui.add_space(10.0);
+                let height = ui.cursor().top() - history_top;
+                if (height - self.content_height).abs() > 0.5 {
+                    self.content_height = height;
+                    ui.ctx().request_repaint();
+                }
             }
 
             if scroll_to_bot {
                 ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
             }
         });
+        self.search_scroll = false;
         let max_off = (scroll_resp.content_size.y - scroll_resp.inner_rect.height()).max(0.0);
         let scrolling_up = ui.rect_contains_pointer(rect)
             && ui.input(|i| i.smooth_scroll_delta.y > 1.0 || i.raw_scroll_delta.y > 1.0);

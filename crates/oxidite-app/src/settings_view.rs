@@ -1325,7 +1325,7 @@ impl SettingsViewState {
     }
 }
 
-fn persist_settings(prefs: &DesktopPrefs, rt: &Runtime, rest: Option<&RestClient>) {
+pub(crate) fn persist_settings(prefs: &DesktopPrefs, rt: &Runtime, rest: Option<&RestClient>) {
     prefs.save_to_disk();
     if let Some(r) = rest.cloned() {
         let dto = prefs.to_server_dto();

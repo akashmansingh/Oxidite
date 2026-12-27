@@ -43,6 +43,17 @@ impl SplitNode {
     }
 
     #[must_use]
+    pub fn leaves(&self) -> Vec<PaneId> {
+        match self {
+            Self::Leaf(id) => vec![*id],
+            Self::Branch { first, second, .. } => {
+                let mut ids = first.leaves();
+                ids.extend(second.leaves());
+                ids
+            }
+        }
+    }
+
     pub fn first_leaf(&self) -> PaneId {
         match self {
             Self::Leaf(id) => *id,

@@ -39,9 +39,6 @@ pub struct TopRibbonModel<'a> {
     pub tab_side: TabSide,
     pub tabs: &'a [TabChipModel<'a>],
     pub shell_profiles: &'a [ShellProfileInfo],
-    pub show_git_dock: bool,
-    pub show_diff_pane: bool,
-    pub active_tab_is_split: bool,
     pub find_open: bool,
     pub composer_visible: bool,
     pub help_open: bool,
@@ -61,8 +58,6 @@ pub enum TopRibbonAction {
     ToggleFocusMode,
     ToggleHelp,
     ToggleComposer,
-    ToggleGitDock,
-    ToggleDiffPane,
     SplitHorizontal,
     SplitVertical,
     NativeAttach,
@@ -604,87 +599,6 @@ fn show_tabbar_contents(
                     .clicked()
                     {
                         action = Some(TopRibbonAction::ToggleComposer);
-                    }
-                }
-
-                draw_rib_sep(ui, p);
-
-                if icons::icon_button(
-                    ui,
-                    IconName::SidebarRight,
-                    Vec2::splat(30.0),
-                    17.0,
-                    model.show_git_dock && !model.focus_mode,
-                    p,
-                    "Toggle changes pane (Ctrl+Shift+G)",
-                )
-                .clicked()
-                {
-                    action = Some(TopRibbonAction::ToggleGitDock);
-                }
-
-                if icons::icon_button(
-                    ui,
-                    IconName::Diff,
-                    Vec2::splat(30.0),
-                    17.0,
-                    model.show_diff_pane && !model.focus_mode,
-                    p,
-                    "Toggle diff pane",
-                )
-                .clicked()
-                {
-                    action = Some(TopRibbonAction::ToggleDiffPane);
-                }
-
-                if icons::icon_button(
-                    ui,
-                    IconName::Split,
-                    Vec2::splat(30.0),
-                    17.0,
-                    model.active_tab_is_split,
-                    p,
-                    "Split terminal right (Ctrl+Shift+D)",
-                )
-                .clicked()
-                {
-                    action = Some(TopRibbonAction::SplitHorizontal);
-                }
-
-                if !compact_rib {
-                    draw_rib_sep(ui, p);
-
-                    if icons::texture_icon_button(
-                        ui,
-                        &icon_atlas.attach,
-                        icons::TextureIconStyle {
-                            btn_size: Vec2::splat(30.0),
-                            icon_px: 18.0,
-                            pressed: false,
-                            tint_fg: true,
-                        },
-                        p,
-                        "Attach file or screenshot into terminal",
-                    )
-                    .clicked()
-                    {
-                        action = Some(TopRibbonAction::NativeAttach);
-                    }
-                    if icons::texture_icon_button(
-                        ui,
-                        &icon_atlas.search,
-                        icons::TextureIconStyle {
-                            btn_size: Vec2::splat(30.0),
-                            icon_px: 18.0,
-                            pressed: model.find_open,
-                            tint_fg: true,
-                        },
-                        p,
-                        "Search scrollback (Ctrl+Shift+F)",
-                    )
-                    .clicked()
-                    {
-                        action = Some(TopRibbonAction::ToggleFind);
                     }
                 }
             });
