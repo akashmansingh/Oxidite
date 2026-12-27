@@ -328,7 +328,15 @@ impl OxiditeApp {
             }),
             _ => None,
         };
-        let is_ssh = ssh_target.is_some();
+        // "ssh" here means a remote shell: no local paths, project scan or reopening.
+        let is_ssh = ssh_target.is_some()
+            || matches!(
+                &target,
+                SessionTarget::Create {
+                    backend: BackendSpec::Telnet { .. },
+                    ..
+                }
+            );
         let (requested_shell, shell_kind) = match &target {
             SessionTarget::Create {
                 backend: BackendSpec::LocalPty { shell: Some(s), .. },

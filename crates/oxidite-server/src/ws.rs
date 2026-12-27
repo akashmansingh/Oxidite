@@ -257,7 +257,7 @@ async fn handle_ws(
     let (ssh_done_tx, mut ssh_done_rx) = mpsc::channel::<(
         SessionId,
         oxidite_proto::TermSize,
-        std::result::Result<oxidite_ssh::SshBackend, String>,
+        std::result::Result<Box<dyn oxidite_session::Backend>, String>,
     )>(4);
     let (server_tx, mut server_rx) = mpsc::channel::<ServerMsg>(256);
     let (ping_tx, mut ping_rx) = mpsc::channel::<()>(4);
@@ -374,11 +374,16 @@ async fn handle_ws(
                     pending_ssh_sid = None;
                     ssh_hostkey_reply = None;
                     ssh_auth_reply = None;
+                    // Telnet sessions share this path but have no SSH details.
+                    let backend_kind =
+                        if pending_ssh_meta.as_ref().is_some_and(|(msid, ..)| *msid == sid) {
+                            "ssh"
+                        } else {
+                            "telnet"
+                        };
                     match res {
                         Ok(backend) => {
-                            state
-                                .manager
-                                .create_with_backend(sid, size, Box::new(backend));
+                            state.manager.create_with_backend(sid, size, backend);
                             if let Some(req_id) = pending_ssh_req_id.take() {
                                 state
                                     .manager
@@ -412,7 +417,7 @@ async fn handle_ws(
                             }
                             AuditLogger::record(AuditEvent::SessionCreated {
                                 session_id: &sid.to_string(),
-                                backend_kind: "ssh",
+                                backend_kind,
                                 user: &user_id,
                             });
                             current_session = Some(sid);
@@ -432,7 +437,7 @@ async fn handle_ws(
                         }
                     }
                 } else if let Ok(mut superseded) = res {
-                    let _ = oxidite_session::Backend::kill(&mut superseded).await;
+                    let _ = superseded.kill().await;
                 }
                 continue;
             }
@@ -814,6 +819,30 @@ async fn handle_ws(
                             }
                         }
                     }
+                    oxidite_proto::BackendSpec::Telnet { host, port } => {
+                        // Same completion path as SSH, so a slow host does not stall this socket.
+                        let sid = oxidite_proto::SessionId::new_v4();
+                        pending_ssh_sid = Some(sid);
+                        pending_ssh_req_id = create_request_id;
+                        pending_ssh_meta = None;
+                        ssh_hostkey_reply = None;
+                        ssh_auth_reply = None;
+                        let dtx = ssh_done_tx.clone();
+                        tokio::spawn(async move {
+                            let res =
+                                oxidite_session::telnet::TelnetBackend::connect(&host, port, size)
+                                    .await
+                                    .map(boxed);
+                            if let Err(tokio::sync::mpsc::error::SendError((
+                                _,
+                                _,
+                                Ok(mut backend),
+                            ))) = dtx.send((sid, size, res)).await
+                            {
+                                let _ = backend.kill().await;
+                            }
+                        });
+                    }
                     oxidite_proto::BackendSpec::Ssh {
                         host,
                         port,
@@ -896,9 +925,9 @@ async fn handle_ws(
                                 _,
                                 _,
                                 Ok(mut backend),
-                            ))) = dtx.send((sid, size, res)).await
+                            ))) = dtx.send((sid, size, res.map(boxed))).await
                             {
-                                let _ = oxidite_session::Backend::kill(&mut backend).await;
+                                let _ = backend.kill().await;
                             }
                         });
                     }
@@ -1258,9 +1287,9 @@ async fn handle_ws(
                             .await;
                         }
                         if let Err(tokio::sync::mpsc::error::SendError((_, _, Ok(mut backend)))) =
-                            dtx.send((session, adopt_size, res)).await
+                            dtx.send((session, adopt_size, res.map(boxed))).await
                         {
-                            let _ = oxidite_session::Backend::kill(&mut backend).await;
+                            let _ = backend.kill().await;
                         }
                     });
                 } else {
@@ -1387,4 +1416,8 @@ async fn handle_ws(
             .await;
     }
     forward_task.abort();
+}
+
+fn boxed(backend: impl oxidite_session::Backend + 'static) -> Box<dyn oxidite_session::Backend> {
+    Box::new(backend)
 }

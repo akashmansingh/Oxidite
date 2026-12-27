@@ -61,3 +61,4 @@ pub mod durability;
 pub mod manager;
 pub mod pty_backend;
 pub mod replay;
+pub mod telnet;

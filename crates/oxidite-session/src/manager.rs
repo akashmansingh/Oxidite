@@ -150,7 +150,7 @@ impl SessionManager {
         let id = SessionId::new_v4();
         let initial_cwd = match spec {
             BackendSpec::LocalPty { ref cwd, .. } => cwd.as_deref().map(std::path::PathBuf::from),
-            BackendSpec::Ssh { .. } => None,
+            BackendSpec::Ssh { .. } | BackendSpec::Telnet { .. } => None,
         };
 
         let backend: Box<dyn Backend> = match spec {
@@ -166,6 +166,11 @@ impl SessionManager {
                     "SSH backend initialized via oxidite-ssh".into(),
                 ));
             }
+            BackendSpec::Telnet { host, port } => Box::new(
+                crate::telnet::TelnetBackend::connect(&host, port, size)
+                    .await
+                    .map_err(SessionError::Backend)?,
+            ),
         };
 
         let (tx, rx) = mpsc::channel(128);

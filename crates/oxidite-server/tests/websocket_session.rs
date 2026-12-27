@@ -653,3 +653,91 @@ async fn test_detach_and_resume_accepts_commands() {
         String::from_utf8_lossy(&out)
     );
 }
+
+#[tokio::test]
+async fn test_websocket_telnet_session() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let host = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host_port = host.local_addr().unwrap().port();
+    let remote = tokio::spawn(async move {
+        let (mut socket, _) = host.accept().await.unwrap();
+        socket.write_all(b"telnet-banner").await.unwrap();
+        let mut typed = [0u8; 4];
+        socket.read_exact(&mut typed).await.unwrap();
+        typed
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = "test-token-secret-12345".to_string();
+    let state = AppState {
+        manager: SessionManager::new(),
+        token: token.clone(),
+        known_hosts: oxidite_ssh::KnownHostsStore::new(),
+        security: oxidite_server::security::SecurityConfig::default(),
+        auth: oxidite_server::auth::UserStore::new(),
+        shares: oxidite_server::share::ShareStore::new(),
+        rate_limiter: oxidite_server::security::RateLimiter::new(),
+        metrics: oxidite_server::metrics::MetricsCollector::new(),
+        node_id: "node-test-1".into(),
+        directory: std::sync::Arc::new(oxidite_directory::InMemoryDirectory::new()),
+        devices: oxidite_server::devices::DeviceStore::default(),
+        device_connections: oxidite_server::device_connections::DeviceConnectionRegistry::default(),
+        cluster: None,
+    };
+    tokio::spawn(async move {
+        axum::serve(listener, create_app(state)).await.unwrap();
+    });
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(&format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    for msg in [
+        ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token,
+        },
+        ClientMsg::Create {
+            backend: BackendSpec::Telnet {
+                host: "127.0.0.1".into(),
+                port: host_port,
+            },
+            size: TermSize { rows: 24, cols: 80 },
+        },
+    ] {
+        let bytes = pack_client_msg(&msg).unwrap();
+        ws.send(Message::Binary(bytes.into())).await.unwrap();
+    }
+
+    let mut created = None;
+    while created.is_none() {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match unpack_server_msg(&msg.into_data()).unwrap() {
+            ServerMsg::Created { session } => created = Some(session),
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+
+    for msg in [
+        ClientMsg::Attach {
+            session: created.unwrap(),
+            last_offset: None,
+            mode: AttachMode::Writer,
+        },
+        ClientMsg::Input(b"me\r".to_vec()),
+    ] {
+        let bytes = pack_client_msg(&msg).unwrap();
+        ws.send(Message::Binary(bytes.into())).await.unwrap();
+    }
+    let typed = tokio::time::timeout(Duration::from_secs(5), remote)
+        .await
+        .expect("keystrokes did not reach the Telnet host")
+        .unwrap();
+    assert_eq!(typed, *b"me\r\0");
+}

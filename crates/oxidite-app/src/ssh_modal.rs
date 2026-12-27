@@ -18,6 +18,7 @@ pub enum SessionKindChoice {
     #[default]
     LocalShell,
     Ssh,
+    Telnet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,7 +255,7 @@ impl NewSessionModalState {
                         );
                         ui.label(
                             RichText::new(
-                                "Start a local shell, fast-launch an agent, or connect over SSH.",
+                                "Start a local shell, fast-launch an agent, or connect over SSH or Telnet.",
                             )
                             .size(12.0)
                             .color(p.mute32()),
@@ -279,7 +280,7 @@ impl NewSessionModalState {
                 ui.add_space(12.0);
 
                 // Segmented session type bar
-                let pill_w = ((ui.available_width() - 8.0) / 2.0).max(120.0);
+                let pill_w = ((ui.available_width() - 16.0) / 3.0).max(100.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if seg_pill(
@@ -302,6 +303,23 @@ impl NewSessionModalState {
                         pill_w,
                     ) {
                         self.kind = SessionKindChoice::Ssh;
+                        if self.port_text.trim() == "23" {
+                            self.port_text = "22".into();
+                        }
+                        self.error = None;
+                    }
+                    if seg_pill(
+                        ui,
+                        "Telnet",
+                        self.kind == SessionKindChoice::Telnet,
+                        true,
+                        p,
+                        pill_w,
+                    ) {
+                        self.kind = SessionKindChoice::Telnet;
+                        if self.port_text.trim() == "22" {
+                            self.port_text = "23".into();
+                        }
                         self.error = None;
                     }
                 });
@@ -504,7 +522,7 @@ impl NewSessionModalState {
                                 }
                             });
                         } else {
-                            // SSH Remote connect card
+                            // Remote connect card (SSH and Telnet share host and port)
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
                                     ui.set_width((ui.available_width() - 92.0).max(160.0));
@@ -537,6 +555,17 @@ impl NewSessionModalState {
                                     );
                                 });
                             });
+                            if self.kind == SessionKindChoice::Telnet {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Telnet is not encrypted. Anyone on the network can read what \
+                                         you type, passwords included. Use SSH where you can.",
+                                    )
+                                    .size(12.0)
+                                    .color(p.delbar32()),
+                                );
+                            } else {
                             ui.add_space(8.0);
                             ui.label(
                                 RichText::new("Username")
@@ -659,6 +688,7 @@ impl NewSessionModalState {
                                     .size(12.5)
                                     .color(p.fg32()),
                             );
+                            }
                         }
                     });
 
@@ -669,10 +699,10 @@ impl NewSessionModalState {
 
                 ui.add_space(14.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let start_lbl = if self.kind == SessionKindChoice::Ssh {
-                        "Connect SSH"
-                    } else {
-                        "Start session"
+                    let start_lbl = match self.kind {
+                        SessionKindChoice::LocalShell => "Start session",
+                        SessionKindChoice::Ssh => "Connect SSH",
+                        SessionKindChoice::Telnet => "Connect Telnet",
                     };
                     let start_btn = egui::Button::new(
                         RichText::new(start_lbl)
@@ -731,6 +761,24 @@ impl NewSessionModalState {
                                     startup_command: None,
                                 });
                                 close = true;
+                            }
+                            SessionKindChoice::Telnet => {
+                                let host = self.host.trim();
+                                let port = self.port_text.trim().parse::<u16>().unwrap_or(0);
+                                if host.is_empty() || port == 0 {
+                                    self.error = Some("Enter a valid host and port.".to_string());
+                                } else {
+                                    result = Some(NewSessionRequest {
+                                        backend: BackendSpec::Telnet {
+                                            host: host.to_string(),
+                                            port,
+                                        },
+                                        label: format!("telnet {host}"),
+                                        worktree_branch: None,
+                                        startup_command: None,
+                                    });
+                                    close = true;
+                                }
                             }
                             SessionKindChoice::Ssh => {
                                 let host = self.host.trim();

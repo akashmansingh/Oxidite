@@ -77,6 +77,8 @@ pub enum BackendSpec {
         auth: AuthSpec,
         multiplexer: Multiplexer,
     },
+    /// Unencrypted. Added last so older messages decode unchanged.
+    Telnet { host: String, port: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

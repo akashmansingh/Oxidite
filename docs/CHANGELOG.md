@@ -9,6 +9,7 @@
 - Background tabs show `OSC 9;4` progress and mark new output and bells.
 - Tabs and panes are reopened on the next start.
 - Command Prompt loads Clink when it is installed.
+- Telnet sessions (new session, "Telnet"). Telnet is not encrypted, and the dialog says so.
 - "Open in WinSCP" in the command palette for SSH panes, when WinSCP is installed (Windows). No password is passed.
 - Explorer "Open in Oxidite" menu on folders (installer and MSI), and `oxidite --cwd DIR`.
 - Portable mode: a `portable` file beside the program keeps all data in `data/` next to it.
