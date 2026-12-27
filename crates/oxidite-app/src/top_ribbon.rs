@@ -1,8 +1,10 @@
 //! Standalone top ribbon bar (rail controls, flush sidebar toggle, scrollable tabs, actions, OS caption controls).
 
+use crate::core_state::TabMeta;
 use crate::design_system::{self, DesignTokens};
 use crate::icons::{self, IconAtlas, IconName};
 use crate::settings_view::SettingsSection;
+use crate::smart_tabs::{self, TabCommand};
 use crate::theme_sync;
 use crate::web_themes::UiPalette;
 use eframe::egui::{
@@ -20,6 +22,9 @@ pub struct TabChipModel<'a> {
     pub is_ssh: bool,
     pub alert: Option<TabAlert>,
     pub progress: Option<oxidite_vt::terminal::Progress>,
+    pub meta: TabMeta,
+    /// Shown read-only in the context menu.
+    pub process: String,
 }
 
 /// Something happened in a tab that is not on screen.
@@ -27,6 +32,8 @@ pub struct TabChipModel<'a> {
 pub enum TabAlert {
     Output,
     Bell,
+    /// A command or session finished.
+    Done,
 }
 
 pub struct TopRibbonModel<'a> {
@@ -53,6 +60,7 @@ pub enum TopRibbonAction {
     ToggleSidebar,
     SelectTab(usize),
     CloseTab(usize),
+    Tab(usize, TabCommand),
     SpawnLocalTab,
     SpawnShellProfile { id: String, label: String },
     ToggleFocusMode,
@@ -178,7 +186,7 @@ fn draw_tab_progress(
     );
 }
 
-/// Paints one tab in `t_rect`. Returns `(select, close)`.
+/// Paints one tab in `t_rect` and returns what was done to it.
 fn draw_tab(
     ui: &mut egui::Ui,
     t_rect: Rect,
@@ -186,7 +194,8 @@ fn draw_tab(
     tab: &TabChipModel<'_>,
     p: &UiPalette,
     icon_atlas: &IconAtlas,
-) -> (bool, bool) {
+) -> Option<TopRibbonAction> {
+    let mut command = None;
     let bar_col = match tab.link {
         LinkState::Connected => p.acc32(),
         LinkState::Retrying { .. } | LinkState::Connecting => p.warn32(),
@@ -215,6 +224,16 @@ fn draw_tab(
         );
     } else if body_resp.hovered() || close_resp.hovered() {
         ui.painter().rect_filled(t_rect, 0, p.bg3_32());
+    }
+    body_resp.context_menu(|ui| {
+        command = smart_tabs::context_menu(ui, p, &tab.meta, &tab.process);
+    });
+    if let Some(color) = smart_tabs::accent(tab.meta.color) {
+        ui.painter().rect_filled(
+            Rect::from_min_size(t_rect.min, Vec2::new(3.0, t_rect.height())),
+            0,
+            color,
+        );
     }
     design_system::hairline_v(
         ui.painter(),
@@ -245,6 +264,7 @@ fn draw_tab(
             match alert {
                 TabAlert::Bell => p.warn32(),
                 TabAlert::Output => p.acc2_32(),
+                TabAlert::Done => p.addbar32(),
             },
         );
     }
@@ -308,7 +328,15 @@ fn draw_tab(
     );
 
     let close = close_resp.clicked();
-    (!close && body_resp.clicked(), close)
+    if let Some(command) = command {
+        Some(TopRibbonAction::Tab(idx, command))
+    } else if close {
+        Some(TopRibbonAction::CloseTab(idx))
+    } else {
+        body_resp
+            .clicked()
+            .then_some(TopRibbonAction::SelectTab(idx))
+    }
 }
 
 /// Where the tabs are drawn.
@@ -364,10 +392,8 @@ pub fn show_tab_strip(
         let mut list = |ui: &mut egui::Ui| {
             for (idx, tab) in tabs.iter().enumerate() {
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                match draw_tab(ui, rect, idx, tab, p, icon_atlas) {
-                    (_, true) => action = Some(TopRibbonAction::CloseTab(idx)),
-                    (true, false) => action = Some(TopRibbonAction::SelectTab(idx)),
-                    (false, false) => {}
+                if let Some(done) = draw_tab(ui, rect, idx, tab, p, icon_atlas) {
+                    action = Some(done);
                 }
             }
         };
@@ -438,8 +464,7 @@ fn show_tabbar_contents(
                     if model.tab_side == TabSide::Top
                         && (model.always_show_tabs || model.tabs.len() > 1)
                     {
-                        let mut switch_to = None;
-                        let mut close_idx = None;
+                        let mut tab_action = None;
                         let n_tabs = model.tabs.len().max(1) as f32;
                         let tab_w = (tabs_scroll_max / n_tabs).clamp(92.0, 195.0);
                         let total_tabs_w = (tab_w * n_tabs).min(tabs_scroll_max);
@@ -461,23 +486,18 @@ fn show_tabbar_contents(
                                                     Vec2::new(tab_w, DesignTokens::TOP_RIBBON_H),
                                                     Sense::hover(),
                                                 );
-                                                let (switch, close) =
-                                                    draw_tab(ui, t_rect, idx, tab, p, icon_atlas);
-                                                if close {
-                                                    close_idx = Some(idx);
-                                                } else if switch {
-                                                    switch_to = Some(idx);
+                                                if let Some(done) =
+                                                    draw_tab(ui, t_rect, idx, tab, p, icon_atlas)
+                                                {
+                                                    tab_action = Some(done);
                                                 }
                                             }
                                         });
                                     });
                             },
                         );
-                        if let Some(i) = switch_to {
-                            action = Some(TopRibbonAction::SelectTab(i));
-                        }
-                        if let Some(i) = close_idx {
-                            action = Some(TopRibbonAction::CloseTab(i));
+                        if tab_action.is_some() {
+                            action = tab_action;
                         }
                     }
 

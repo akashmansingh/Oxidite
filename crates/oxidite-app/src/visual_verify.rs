@@ -733,6 +733,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         is_ssh: false,
                         alert: None,
                         progress: None,
+                        meta: Default::default(),
+                        process: "bash".into(),
                     },
                     TabChipModel {
                         title: "prod-web-01",
@@ -743,6 +745,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         is_ssh: true,
                         alert: None,
                         progress: None,
+                        meta: Default::default(),
+                        process: "bash".into(),
                     },
                 ];
                 let mut prof_menu = false;
@@ -902,6 +906,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     is_ssh: false,
                     alert: None,
                     progress: None,
+                    meta: Default::default(),
+                    process: "bash".into(),
                 }];
                 let mut prof_menu = false;
                 let mut model = TopRibbonModel {
@@ -1041,6 +1047,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     is_ssh: false,
                     alert: None,
                     progress: None,
+                    meta: Default::default(),
+                    process: "bash".into(),
                 }];
                 let mut model = TopRibbonModel {
                     show_sidebar: false,
@@ -1174,6 +1182,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     is_ssh: false,
                     alert: None,
                     progress: None,
+                    meta: Default::default(),
+                    process: "bash".into(),
                 }];
                 let mut model = TopRibbonModel {
                     show_sidebar: false,

@@ -2,6 +2,7 @@
 //!
 //! Holds session ids, shell profile ids and directories only: no output and no secrets.
 
+use crate::core_state::TabMeta;
 use crate::split_tree::{PaneId, SplitAxis, SplitNode};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -42,6 +43,9 @@ pub enum SavedNode {
 pub struct SavedLayout {
     pub active_tab: usize,
     pub tabs: Vec<SavedNode>,
+    /// Name, color and notification choices, in the order of `tabs`.
+    #[serde(default)]
+    pub meta: Vec<TabMeta>,
 }
 
 impl SavedNode {

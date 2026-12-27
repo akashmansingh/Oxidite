@@ -3,7 +3,7 @@
 
 use crate::blocks::{BlockMeta, CommandBlockList};
 use crate::composer::{ComposerContext, ComposerEvent, ComposerState};
-use crate::core_state::{self, FindBarState, LeftRailTab, TabWorkspace, WorkspaceCore};
+use crate::core_state::{self, FindBarState, LeftRailTab, TabMeta, TabWorkspace, WorkspaceCore};
 use crate::design_system;
 use crate::diff_pane::{self, DiffPaneAction};
 use crate::gateway::{self, GatewayBootstrap};
@@ -15,10 +15,12 @@ use crate::input;
 use crate::keymap::{self, AppAction, Chord, Keymap, Matcher};
 use crate::layout::{self, SavedLayout, SavedNode, SavedPane, SshTarget};
 use crate::links;
+use crate::notify;
 use crate::overlays::{self, StatusBarAction, StatusBarModel};
 use crate::palette::{PaletteCommand, PaletteEntry, PaletteState};
 use crate::project_banner::BannerAction;
 use crate::settings_view::{self, SettingsBgEvent, SettingsSection, SettingsViewState};
+use crate::smart_tabs::{JobWatch, TabCommand};
 use crate::split_tree::{DividerRect, PaneId, SplitAxis, SplitNode};
 use crate::ssh_modal::{NewSessionModalState, NewSessionRequest};
 use crate::terminal_view::{TerminalCanvas, TerminalRenderOpts};
@@ -37,6 +39,7 @@ use oxidite_client::{
 };
 use oxidite_proto::{AttachMode, BackendSpec, SessionId, SessionState, TermSize};
 use oxidite_theme::Theme;
+use oxidite_vt::terminal::CommandState;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
@@ -84,6 +87,13 @@ struct PaneState {
     banner_dismissed: bool,
     pending_startup_cmd: Option<String>,
     alert: Option<TabAlert>,
+    /// Output arrived since the pane was last seen.
+    new_unread: bool,
+    watch: JobWatch,
+    /// A program seen by process polling ended and has not been announced.
+    process_done: Option<String>,
+    /// What the pane was created from, so its tab can be duplicated. Never written to disk.
+    backend: Option<BackendSpec>,
     seen_bells: u64,
     /// A bell not yet passed on to the window manager.
     rang: bool,
@@ -170,6 +180,8 @@ pub struct OxiditeApp {
     rib_more_open: bool,
     profile_menu_open: bool,
     text_input_focused: bool,
+    /// Tab being renamed (by one of its panes) and the edit buffer.
+    renaming: Option<(PaneId, String)>,
     chords: Matcher,
     side_w_last: f32,
     chg_w_last: f32,
@@ -275,6 +287,7 @@ impl OxiditeApp {
             profile_menu_open: false,
             text_input_focused: false,
             chords: Matcher::default(),
+            renaming: None,
             side_w_last: 240.0,
             chg_w_last: 275.0,
             bootstrap: None,
@@ -430,6 +443,10 @@ impl OxiditeApp {
             }
         };
 
+        let backend = match &target {
+            SessionTarget::Create { backend, .. } => Some(backend.clone()),
+            SessionTarget::Attach { .. } => None,
+        };
         let pane_id = self.alloc_id();
         let initial_sid = match target {
             SessionTarget::Attach { session_id, .. } => Some(session_id),
@@ -481,6 +498,10 @@ impl OxiditeApp {
                 banner_dismissed: false,
                 pending_startup_cmd: None,
                 alert: None,
+                new_unread: false,
+                watch: JobWatch::default(),
+                process_done: None,
+                backend,
                 seen_bells: 0,
                 rang: false,
                 restoring: None,
@@ -521,6 +542,7 @@ impl OxiditeApp {
             focused_pane: pane_id,
             zoomed: false,
             broadcast: false,
+            meta: TabMeta::default(),
         };
         self.core.insert_tab(new_tab, &self.prefs.new_tab_position);
         self.poll_sessions_now();
@@ -868,14 +890,140 @@ impl OxiditeApp {
                 egui::UserAttentionType::Informational,
             ));
         }
-        let mut visible = Vec::new();
-        if let Some(tab) = self.core.tabs.get(self.core.active_tab) {
-            tab.tree.collect_leaves(&mut visible);
-        }
-        for id in visible {
-            if let Some(pane) = self.panes.get_mut(&id) {
-                pane.alert = None;
+        let mut attention = false;
+        let mut watching = false;
+        let mut leaves = Vec::new();
+        for (index, tab) in self.core.tabs.iter().enumerate() {
+            let seen = focused && index == self.core.active_tab;
+            watching |= tab.meta.notify_done;
+            leaves.clear();
+            tab.tree.collect_leaves(&mut leaves);
+            for id in &leaves {
+                let Some(pane) = self.panes.get_mut(id) else {
+                    continue;
+                };
+                let exited = matches!(pane.session_state, SessionState::Exited { .. });
+                let commands = pane.canvas.terminal.commands_finished;
+                // Always taken, so one completion is never announced twice.
+                let polled = pane.process_done.take();
+                let done = pane.watch.observe(commands, exited).or(polled);
+                let unread = std::mem::take(&mut pane.new_unread);
+                if seen {
+                    pane.alert = None;
+                    continue;
+                }
+                let name = tab.meta.title.as_deref().unwrap_or(&pane.title);
+                if let Some(what) = done {
+                    pane.alert = Some(TabAlert::Done);
+                    if tab.meta.notify_done {
+                        notify::send(name, &format!("{what} finished"));
+                        attention = true;
+                    }
+                } else if unread && tab.meta.notify_activity {
+                    notify::send(name, "New output");
+                    attention = true;
+                }
             }
+        }
+        if attention && !focused {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+        // Process polling runs from `update`, which an idle window would otherwise skip.
+        if watching {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+    }
+
+    fn run_tab_command(&mut self, index: usize, command: TabCommand) {
+        let Some(tab) = self.core.tabs.get_mut(index) else {
+            return;
+        };
+        match command {
+            TabCommand::Rename => {
+                let current = tab.meta.title.clone().or_else(|| {
+                    self.panes
+                        .get(&tab.focused_pane)
+                        .map(|pane| pane.title.clone())
+                });
+                self.renaming = Some((tab.focused_pane, current.unwrap_or_default()));
+            }
+            TabCommand::Duplicate => self.duplicate_tab(index),
+            TabCommand::Color(color) => tab.meta.color = color,
+            TabCommand::ToggleNotifyDone => tab.meta.notify_done ^= true,
+            TabCommand::ToggleNotifyActivity => tab.meta.notify_activity ^= true,
+        }
+    }
+
+    /// A new tab with the same shell and directory, or the same remote target.
+    fn duplicate_tab(&mut self, index: usize) {
+        let Some((meta, pane)) = self.core.tabs.get(index).and_then(|tab| {
+            let pane = self.panes.get(&tab.focused_pane)?;
+            Some((tab.meta.clone(), pane))
+        }) else {
+            return;
+        };
+        let backend = match &pane.backend {
+            Some(BackendSpec::LocalPty { .. }) | None if !pane.is_ssh => BackendSpec::LocalPty {
+                shell: pane.requested_shell.clone(),
+                cwd: pane
+                    .canvas
+                    .terminal
+                    .cwd
+                    .as_ref()
+                    .map(|c| c.display().to_string()),
+            },
+            Some(remote) => remote.clone(),
+            None => {
+                self.set_toast("Reconnect from New session: this pane's login was not kept");
+                return;
+            }
+        };
+        let label = pane.title.clone();
+        let size = self.initial_pane_size();
+        let tabs_before = self.core.tabs.len();
+        self.core.active_tab = index;
+        self.spawn_new_tab_target(SessionTarget::Create { backend, size }, &label);
+        if self.core.tabs.len() > tabs_before
+            && let Some(new) = self.core.tabs.get_mut(self.core.active_tab)
+        {
+            new.meta = meta;
+        }
+    }
+
+    fn show_rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some((pane_id, mut name)) = self.renaming.take() else {
+            return;
+        };
+        let (mut save, mut cancel) = (false, ctx.input(|i| i.key_pressed(Key::Escape)));
+        egui::Window::new("Rename tab")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let edit = ui.add(TextEdit::singleline(&mut name).desired_width(260.0));
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    save = true;
+                } else if !edit.has_focus() && !edit.lost_focus() {
+                    edit.request_focus();
+                }
+                ui.horizontal(|ui| {
+                    save |= ui.button("Save").clicked();
+                    cancel |= ui.button("Cancel").clicked();
+                });
+            });
+        if save {
+            let mut leaves = Vec::new();
+            for tab in &mut self.core.tabs {
+                leaves.clear();
+                tab.tree.collect_leaves(&mut leaves);
+                if leaves.contains(&pane_id) {
+                    tab.meta.rename(&name);
+                }
+            }
+        } else if !cancel {
+            self.renaming = Some((pane_id, name));
         }
     }
 
@@ -897,7 +1045,7 @@ impl OxiditeApp {
             .map(|s| s.id.clone())
             .collect();
         let mut opened = 0;
-        for tab in &saved.tabs {
+        for (index, tab) in saved.tabs.iter().enumerate() {
             let tree = tab.restore(&mut |pane| {
                 if opened >= layout::MAX_RESTORED_PANES {
                     return None;
@@ -913,6 +1061,7 @@ impl OxiditeApp {
                     focused_pane,
                     zoomed: false,
                     broadcast: false,
+                    meta: saved.meta.get(index).cloned().unwrap_or_default(),
                 });
             }
         }
@@ -942,6 +1091,7 @@ impl OxiditeApp {
                 focused_pane: id,
                 zoomed: false,
                 broadcast: false,
+                meta: TabMeta::default(),
             },
             &position,
         );
@@ -1036,6 +1186,7 @@ impl OxiditeApp {
         };
         let layout = SavedLayout {
             active_tab: self.core.active_tab,
+            meta: self.core.tabs.iter().map(|t| t.meta.clone()).collect(),
             tabs: self
                 .core
                 .tabs
@@ -1292,6 +1443,11 @@ impl OxiditeApp {
                             if pane.session_id == Some(uid) {
                                 let was_agent = pane.active_agent.is_some();
                                 pane.active_agent = s.active_agent.clone();
+                                if let Some(ended) =
+                                    pane.watch.observe_process(s.foreground_process.as_deref())
+                                {
+                                    pane.process_done = Some(ended);
+                                }
                                 if !was_agent
                                     && pane.active_agent.is_some()
                                     && let Some(ref h) = pane.handle
@@ -1640,8 +1796,11 @@ impl OxiditeApp {
             self.upload_files_to_active(dropped);
         }
 
-        let any_modal_open =
-            self.palette.open || self.new_modal.open || self.settings.open || self.help_open;
+        let any_modal_open = self.palette.open
+            || self.new_modal.open
+            || self.settings.open
+            || self.help_open
+            || self.renaming.is_some();
         let (events, cur_modifiers) = ctx.input(|i| (i.events.clone(), i.modifiers));
 
         let now = Instant::now();
@@ -2001,12 +2160,32 @@ fn infer_shell_kind_from_id(id: &str, profiles: &[ShellProfileInfo]) -> Option<S
     None
 }
 
+/// What the tab menu reports as running.
+fn process_label(pane: &PaneState) -> String {
+    let shell = pane.shell_kind.as_deref().unwrap_or("shell");
+    if let Some(name) = pane.watch.process() {
+        name.to_string()
+    } else if let Some(agent) = &pane.active_agent {
+        agent.clone()
+    } else if pane.canvas.terminal.command_state == CommandState::Executing {
+        "running command".to_string()
+    } else if pane.is_ssh {
+        "remote shell".to_string()
+    } else {
+        format!("{shell} (idle)")
+    }
+}
+
 /// Marks a pane that printed or rang. The first seconds after attaching are replay and prompt.
 fn note_activity(pane: &mut PaneState) {
     let bells = pane.canvas.terminal.bell_count;
     let rang = bells != pane.seen_bells;
     pane.seen_bells = bells;
     if pane.created_at.elapsed() < Duration::from_secs(3) {
+        // History replayed on attach is not news.
+        let exited = matches!(pane.session_state, SessionState::Exited { .. });
+        pane.watch
+            .rebase(pane.canvas.terminal.commands_finished, exited);
         return;
     }
     let alert = if rang {
@@ -2015,6 +2194,7 @@ fn note_activity(pane: &mut PaneState) {
     } else {
         TabAlert::Output
     };
+    pane.new_unread |= pane.alert.is_none();
     pane.alert = pane.alert.max(Some(alert));
 }
 
@@ -2048,6 +2228,8 @@ fn apply_session_event(pane: &mut PaneState, event: SessionEvent) {
             pane.blocks.sync_from_terminal(&pane.canvas);
             // Bells replayed from history are not news.
             pane.seen_bells = pane.canvas.terminal.bell_count;
+            pane.watch
+                .rebase(pane.canvas.terminal.commands_finished, false);
         }
         SessionEvent::Output { bytes, .. } => {
             pane.bytes_rx = pane.bytes_rx.saturating_add(bytes.len() as u64);
@@ -2722,6 +2904,7 @@ impl eframe::App for OxiditeApp {
 
         let map = Keymap::new(&self.prefs.keymap);
         overlays::show_help_modal(ctx, p, &map, &mut self.help_open);
+        self.show_rename_dialog(ctx);
 
         let s_tx = self.settings_tx.clone();
         let base_str = self
@@ -3035,12 +3218,17 @@ impl OxiditeApp {
                 let fp = self.panes.get(&tab.focused_pane);
                 let mut leaves = Vec::new();
                 tab.tree.collect_leaves(&mut leaves);
-                let title = if self.prefs.use_active_title {
+                let process = fp.map_or_else(|| "none".into(), process_label);
+                let title = if let Some(custom) = &tab.meta.title {
+                    custom.as_str()
+                } else if self.prefs.use_active_title {
                     fp.map_or("shell", |pane| pane.title.as_str())
                 } else {
                     "shell"
                 };
                 TabChipModel {
+                    meta: tab.meta.clone(),
+                    process,
                     title,
                     link: fp.map_or(LinkState::Closed, |pane| pane.link),
                     is_active: idx == self.core.active_tab,
@@ -3107,6 +3295,7 @@ impl OxiditeApp {
             TopRibbonAction::ToggleSidebar => self.core.toggle_sidebar_preserving_focus(),
             TopRibbonAction::SelectTab(i) => self.core.active_tab = i,
             TopRibbonAction::CloseTab(i) => self.close_tab(i),
+            TopRibbonAction::Tab(i, command) => self.run_tab_command(i, command),
             TopRibbonAction::SpawnLocalTab => self.spawn_local_tab(),
             TopRibbonAction::SpawnShellProfile { id, label } => {
                 self.spawn_shell_profile_tab(id, label);

@@ -6,6 +6,7 @@
 
 use crate::split_tree::{PaneId, SplitAxis, SplitNode};
 use oxidite_proto::TermSize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 pub const MAX_ACTIVITY_ITEMS: usize = 60;
@@ -17,6 +18,32 @@ pub enum LeftRailTab {
     Worktree,
 }
 
+const MAX_TAB_TITLE: usize = 64;
+
+/// What the user set on a tab. Saved with the layout.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TabMeta {
+    pub title: Option<String>,
+    /// Index into the tab color list.
+    pub color: Option<usize>,
+    pub notify_done: bool,
+    pub notify_activity: bool,
+}
+
+impl TabMeta {
+    /// An empty name goes back to the automatic title.
+    pub fn rename(&mut self, name: &str) {
+        let name: String = name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_TAB_TITLE)
+            .collect();
+        self.title = (!name.is_empty()).then_some(name);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TabWorkspace {
     pub tree: SplitNode,
@@ -24,6 +51,7 @@ pub struct TabWorkspace {
     pub zoomed: bool,
     /// Keystrokes go to every pane in the tab, not only the focused one.
     pub broadcast: bool,
+    pub meta: TabMeta,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -291,6 +319,7 @@ mod tests {
                 focused_pane: p1,
                 zoomed: false,
                 broadcast: false,
+                meta: TabMeta::default(),
             },
             "afterLast",
         );
@@ -300,6 +329,7 @@ mod tests {
                 focused_pane: p2,
                 zoomed: false,
                 broadcast: false,
+                meta: TabMeta::default(),
             },
             "afterCurrent",
         );
@@ -328,11 +358,23 @@ mod tests {
                 focused_pane: 2,
                 zoomed: false,
                 broadcast: false,
+                meta: TabMeta::default(),
             },
             "afterLast",
         );
         assert_eq!(core.input_targets(), vec![2]);
         core.tabs[0].broadcast = true;
         assert_eq!(core.input_targets(), vec![1, 2]);
+    }
+
+    #[test]
+    fn rename_trims_bounds_and_clears() {
+        let mut meta = TabMeta::default();
+        meta.rename("  build\n ");
+        assert_eq!(meta.title.as_deref(), Some("build"));
+        meta.rename(&"x".repeat(200));
+        assert_eq!(meta.title.as_ref().map(String::len), Some(MAX_TAB_TITLE));
+        meta.rename("   ");
+        assert_eq!(meta.title, None);
     }
 }
