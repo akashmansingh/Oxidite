@@ -151,6 +151,9 @@ pub struct SessionInfo {
     pub active_agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_label: Option<String>,
+    /// Program in the shell's foreground; absent at a prompt and for remote sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foreground_process: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shell_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1407,18 +1410,19 @@ async fn collect_sessions(state: &AppState, principal: &authz::AuthPrincipal) ->
                 };
 
                 let probe = process_probe_cache().clone();
-                let agent = tokio::task::spawn_blocking(move || {
+                let (agent, foreground_process) = tokio::task::spawn_blocking(move || {
+                    let foreground = shell_pid.and_then(|pid| probe.foreground_for_shell(pid));
                     let osc = (!title.trim().is_empty()).then_some(title.as_str());
-                    match shell_pid {
+                    let agent = match shell_pid {
                         Some(pid) => probe.detect_for_shell(pid, osc),
                         None => oxidite_pty::agent_detect::detect_agent_from_argv_and_title(
                             None, None, osc,
                         ),
-                    }
+                    };
+                    (agent, foreground)
                 })
                 .await
-                .ok()
-                .flatten();
+                .unwrap_or_default();
 
                 let custom_label = state.manager.get_label(id);
                 let active_agent = agent.map(|a| a.id().to_string());
@@ -1438,6 +1442,7 @@ async fn collect_sessions(state: &AppState, principal: &authz::AuthPrincipal) ->
                     home_dir: home_dir.clone(),
                     active_agent,
                     agent_label,
+                    foreground_process,
                     shell_kind: shell_kind.map(String::from),
                     owner_node_id: Some(state.node_id.clone()),
                     is_local: Some(true),
@@ -1492,6 +1497,7 @@ async fn collect_sessions(state: &AppState, principal: &authz::AuthPrincipal) ->
                         home_dir: None,
                         active_agent: cr.active_agent,
                         agent_label: cr.agent_label,
+                        foreground_process: None,
                         shell_kind: None,
                         owner_node_id: Some(cr.owner_node_id),
                         is_local: Some(false),

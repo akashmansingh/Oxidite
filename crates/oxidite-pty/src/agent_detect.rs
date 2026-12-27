@@ -321,10 +321,10 @@ pub fn extract_first_two_args(cmdline: &str) -> (Option<String>, Option<String>)
 }
 
 #[derive(Debug, Clone)]
-struct ProcNode {
+pub(crate) struct ProcNode {
     pid: u32,
     ppid: u32,
-    exe_name: String,
+    pub(crate) exe_name: String,
     #[cfg_attr(not(unix), allow(dead_code))]
     start_time: Option<u64>,
 }
@@ -408,7 +408,7 @@ impl ProcessProbeCache {
         }
     }
 
-    fn descendants_of(&self, root_pid: u32) -> Vec<ProcNode> {
+    pub(crate) fn descendants_of(&self, root_pid: u32) -> Vec<ProcNode> {
         let mut guard = self
             .cache
             .lock()

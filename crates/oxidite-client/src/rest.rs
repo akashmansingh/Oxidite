@@ -100,6 +100,8 @@ pub struct SessionRecord {
     pub home_dir: Option<String>,
     pub active_agent: Option<String>,
     pub agent_label: Option<String>,
+    #[serde(default)]
+    pub foreground_process: Option<String>,
     pub shell_kind: Option<String>,
     pub owner_node_id: Option<String>,
     pub is_local: Option<bool>,

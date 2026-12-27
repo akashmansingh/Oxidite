@@ -7,6 +7,7 @@ use thiserror::Error;
 pub mod agent_detect;
 #[cfg(any(windows, test))]
 mod clink;
+mod foreground;
 #[cfg(any(windows, test))]
 mod visual_studio;
 
