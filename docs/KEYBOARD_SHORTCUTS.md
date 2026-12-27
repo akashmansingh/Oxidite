@@ -16,6 +16,7 @@ go to the shell.
 | `Ctrl+Shift+Enter` | Focus the next pane |
 | `Ctrl+Shift+Z` or `Alt+Shift+Z` | Zoom the focused pane |
 | `Ctrl+Shift+L` | Switch the pane between Blocks and raw terminal |
+| `Ctrl+Shift+I` | Type into all panes of the tab |
 | `Ctrl+Shift+B` | Toggle the sidebar |
 | `Ctrl+Shift+G` | Toggle the Git panel |
 | `Ctrl+Shift+P` (`Cmd+K` on macOS) | Command palette |

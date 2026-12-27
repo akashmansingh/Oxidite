@@ -6,6 +6,8 @@ use thiserror::Error;
 
 pub mod agent_detect;
 #[cfg(any(windows, test))]
+mod clink;
+#[cfg(any(windows, test))]
 mod visual_studio;
 
 /// Desired PTY geometry in character cells and pixels.
@@ -651,12 +653,13 @@ pub fn resolve_safe_shell(shell_id: Option<&str>) -> Result<ShellCommand, ShellE
         }
         Some("cmd") => {
             #[cfg(windows)]
-            let found = resolve_cmd_exe();
+            let found = resolve_cmd_exe().map(|cmd| match clink::installed() {
+                Some(bat) => clink::inject(cmd, bat),
+                None => ShellCommand::new(cmd),
+            });
             #[cfg(not(windows))]
-            let found: Option<String> = None;
-            found
-                .map(ShellCommand::new)
-                .ok_or_else(|| ShellError::ProfileUnavailable("cmd".to_string()))
+            let found: Option<ShellCommand> = None;
+            found.ok_or_else(|| ShellError::ProfileUnavailable("cmd".to_string()))
         }
         Some("git-bash") => resolve_named_unix_or_git_bash("git-bash", "bash"),
         Some("bash") => resolve_named_unix_or_git_bash("bash", "bash"),
