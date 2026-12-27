@@ -108,7 +108,15 @@ function New-AppShortcut([string]$ShortcutPath, [string]$TargetPath, [string]$Wo
     $sc.Save()
 }
 
+$ExplorerMenuKeys = @(
+    "HKCU:\Software\Classes\Directory\shell\Oxidite",
+    "HKCU:\Software\Classes\Directory\Background\shell\Oxidite"
+)
+
 if ($Uninstall) {
+    foreach ($key in $ExplorerMenuKeys) {
+        if (Test-Path $key) { Remove-Item -Path $key -Recurse -Force -ErrorAction SilentlyContinue }
+    }
     foreach ($proc in @("oxidite", "oxidite-console", "oxidited")) {
         Get-Process -Name $proc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }
@@ -284,6 +292,13 @@ try {
                 -WorkingDir $InstallDir `
                 -Description "Oxidite native terminal"
             Write-Step "Created Start Menu and Desktop shortcuts."
+            foreach ($key in $ExplorerMenuKeys) {
+                New-Item -Path "$key\command" -Force | Out-Null
+                Set-ItemProperty -Path $key -Name "(default)" -Value "Open in Oxidite"
+                Set-ItemProperty -Path $key -Name "Icon" -Value $appDest
+                Set-ItemProperty -Path "$key\command" -Name "(default)" -Value "`"$appDest`" --cwd `"%V`""
+            }
+            Write-Step "Added 'Open in Oxidite' to the Explorer folder menu."
         } catch {
             Write-Warn "Could not create shortcuts: $_"
         }

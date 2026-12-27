@@ -109,11 +109,27 @@
           KeyPath="yes" />
     </Component>
 
+    <!-- Explorer "Open in Oxidite" on folders and on a folder's background -->
+    <Component Id="ExplorerMenu" Directory="BinFolder" Guid="7F0B2C3A-5D4E-4B8A-9C61-2E9A4D7B1F53">
+      <RegistryKey Root="HKCU" Key="Software\Classes\Directory\shell\Oxidite" ForceDeleteOnUninstall="yes">
+        <RegistryValue Type="string" Value="Open in Oxidite" />
+        <RegistryValue Name="Icon" Type="string" Value="[#OxiditeAppExe]" />
+        <RegistryValue Key="command" Type="string" Value="&quot;[#OxiditeAppExe]&quot; --cwd &quot;%V&quot;" />
+      </RegistryKey>
+      <RegistryKey Root="HKCU" Key="Software\Classes\Directory\Background\shell\Oxidite" ForceDeleteOnUninstall="yes">
+        <RegistryValue Type="string" Value="Open in Oxidite" />
+        <RegistryValue Name="Icon" Type="string" Value="[#OxiditeAppExe]" />
+        <RegistryValue Key="command" Type="string" Value="&quot;[#OxiditeAppExe]&quot; --cwd &quot;%V&quot;" />
+      </RegistryKey>
+      <RegistryValue Root="HKCU" Key="Software\AkashMansingh\Oxidite" Name="ExplorerMenuInstalled" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
     <Feature Id="MainFeature" Title="Oxidite App &amp; Gateway" Level="1">
       <ComponentRef Id="OxiditedExecutable" />
       <ComponentRef Id="OxiditeAppExecutable" />
       <ComponentRef Id="AppStartMenuShortcut" />
       <ComponentRef Id="AppDesktopShortcut" />
+      <ComponentRef Id="ExplorerMenu" />
     </Feature>
   </Package>
 </Wix>

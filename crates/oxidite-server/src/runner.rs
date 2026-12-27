@@ -56,17 +56,23 @@ impl RunningGateway {
 ///
 /// When `bind_override` is `Some`, binds that address instead of `OXIDITE_HOST`/`OXIDITE_PORT`.
 fn default_oxidite_dir() -> PathBuf {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(|h| {
-            let dir = Path::new(&h).join(".oxidite");
-            let _ = std::fs::create_dir_all(&dir);
+    std::env::var("OXIDITE_DATA_DIR")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .ok_or(std::env::VarError::NotPresent)
+        .or_else(|_| {
+            std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOME"))
+                .map(|h| Path::new(&h).join(".oxidite"))
+        })
+        .inspect(|dir| {
+            let _ = std::fs::create_dir_all(dir);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
             }
-            dir
         })
         .unwrap_or_else(|_| PathBuf::from("."))
 }

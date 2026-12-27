@@ -62,10 +62,14 @@ fn main() -> Result<()> {
 }
 
 async fn run_server() -> Result<()> {
-    let default_log_dir = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(|h| std::path::Path::new(&h).join(".oxidite").join("logs"))
-        .unwrap_or_else(|_| std::path::PathBuf::from("logs"));
+    let default_log_dir = std::env::var_os("OXIDITE_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|h| std::path::Path::new(&h).join(".oxidite"))
+        })
+        .map_or_else(|| std::path::PathBuf::from("logs"), |d| d.join("logs"));
     let log_dir = std::env::var_os("OXIDITE_LOG_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or(default_log_dir);

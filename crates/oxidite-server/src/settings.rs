@@ -144,6 +144,9 @@ fn settings_file_path_for_user(user_id: &str) -> PathBuf {
             format!("settings-{safe}.json")
         }
     };
+    if let Some(dir) = std::env::var_os("OXIDITE_DATA_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir).join(filename);
+    }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
         && !home.trim().is_empty()
     {

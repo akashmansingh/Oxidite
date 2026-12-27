@@ -29,11 +29,38 @@ pub struct GatewayBootstrap {
 
 #[must_use]
 pub fn oxidite_data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("OXIDITE_DATA_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| portable_data_dir(exe.parent()?))
+    {
+        return dir;
+    }
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     home.join(".oxidite")
+}
+
+/// Whether the app keeps its data beside the program.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn is_portable() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| portable_data_dir(exe.parent()?))
+        .is_some()
+}
+
+/// A `portable` or `portable.txt` file beside the program keeps all data in its folder.
+fn portable_data_dir(exe_dir: &Path) -> Option<PathBuf> {
+    ["portable", "portable.txt"]
+        .iter()
+        .any(|marker| exe_dir.join(marker).is_file())
+        .then(|| exe_dir.join("data"))
 }
 
 #[must_use]
@@ -287,6 +314,7 @@ pub async fn ensure_local_gateway() -> Result<GatewayBootstrap, String> {
 
     let mut cmd = Command::new(&bin);
     cmd.env("OXIDITE_HOST", &host)
+        .env("OXIDITE_DATA_DIR", data_dir.as_os_str())
         .env("OXIDITE_PORT", port.to_string())
         .env("OXIDITE_DB_PATH", db_path.to_string_lossy().as_ref())
         .env("OXIDITE_TOKEN_FILE", token_file.to_string_lossy().as_ref())
@@ -315,4 +343,17 @@ pub async fn ensure_local_gateway() -> Result<GatewayBootstrap, String> {
     }
 
     Err("Launched oxidited, but /health did not respond within 4.5s".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_marker_file_turns_on_portable_mode() {
+        let dir = std::env::temp_dir().join(format!("oxidite-portable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(super::portable_data_dir(&dir), None);
+        std::fs::write(dir.join("portable.txt"), "").unwrap();
+        assert_eq!(super::portable_data_dir(&dir), Some(dir.join("data")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

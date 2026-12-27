@@ -328,6 +328,7 @@ fn is_sensitive_system_path(path: &std::path::Path) -> bool {
     }
 
     for env_key in [
+        "OXIDITE_DATA_DIR",
         "OXIDITE_TOKEN_FILE",
         "OXIDITE_DB_PATH",
         "OXIDITE_SETTINGS_PATH",

@@ -41,10 +41,24 @@ fn load_app_icon() -> egui::IconData {
     }
 }
 
+/// The folder passed by a file manager's "Open in Oxidite" entry.
+fn folder_argument(raw: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    let text = raw.to_str()?;
+    // Explorer passes a drive root as `"C:\"`, which Windows parses into `C:"`.
+    let text = text
+        .strip_suffix('"')
+        .map_or_else(|| text.to_string(), |root| format!("{root}\\"));
+    let dir = std::path::absolute(text).ok()?;
+    dir.is_dir().then_some(dir)
+}
+
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1);
+    let mut open_dir = None;
     while let Some(arg) = args.next() {
-        if arg == "--dump-visual-snapshots" {
+        if arg == "--cwd" {
+            open_dir = args.next().and_then(|raw| folder_argument(&raw));
+        } else if arg == "--dump-visual-snapshots" {
             let dir = args
                 .next()
                 .unwrap_or_else(|| "e2e-out/desktop-visual".into());
@@ -64,7 +78,9 @@ fn main() -> eframe::Result {
     }
 
     #[cfg(target_os = "linux")]
-    linux_desktop::ensure_desktop_entry();
+    if !gateway::is_portable() {
+        linux_desktop::ensure_desktop_entry();
+    }
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -80,6 +96,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Oxidite",
         native_options,
-        Box::new(|cc| Ok(Box::new(app::OxiditeApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(app::OxiditeApp::new(cc, open_dir)))),
     )
 }

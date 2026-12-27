@@ -168,11 +168,13 @@ pub struct OxiditeApp {
     pending_layout: Option<SavedLayout>,
     saved_layout_json: String,
     layout_checked_at: Instant,
+    /// Folder to open a tab in once the gateway is ready (`--cwd`).
+    open_dir: Option<PathBuf>,
 }
 
 impl OxiditeApp {
     #[must_use]
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, open_dir: Option<PathBuf>) -> Self {
         theme_sync::install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(DEFAULT_UI_ZOOM);
         let prefs = DesktopPrefs::load_from_disk();
@@ -257,6 +259,7 @@ impl OxiditeApp {
             pending_layout: Some(layout::load(&layout_path())),
             saved_layout_json: String::new(),
             layout_checked_at: Instant::now(),
+            open_dir,
         }
     }
 
@@ -785,6 +788,33 @@ impl OxiditeApp {
         self.core.clamp_active_tab();
     }
 
+    fn open_requested_folder(&mut self) {
+        let Some(dir) = self.open_dir.take() else {
+            return;
+        };
+        let pane = SavedPane {
+            cwd: Some(dir.display().to_string()),
+            title: dir
+                .file_name()
+                .map_or_else(|| "shell".into(), |n| n.to_string_lossy().into_owned()),
+            ..SavedPane::default()
+        };
+        // Same path as a restored shell, so a refused folder falls back to the default one.
+        let Some(id) = self.reopen_pane(&pane, &[]) else {
+            return;
+        };
+        let position = self.prefs.new_tab_position.clone();
+        self.core.insert_tab(
+            TabWorkspace {
+                tree: SplitNode::Leaf(id),
+                focused_pane: id,
+                zoomed: false,
+                broadcast: false,
+            },
+            &position,
+        );
+    }
+
     fn reopen_pane(&mut self, saved: &SavedPane, live: &[String]) -> Option<PaneId> {
         let size = self.initial_pane_size();
         let running = saved
@@ -1173,6 +1203,7 @@ impl OxiditeApp {
                     }
                     self.remote_sessions = list;
                     self.restore_layout();
+                    self.open_requested_folder();
                 }
                 AppMsg::RemoteSessions(Err(_)) => {}
                 AppMsg::GitDock(ev) => {
