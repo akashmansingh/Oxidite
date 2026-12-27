@@ -7,15 +7,20 @@
 use crate::blocks::{BlockMeta, CommandBlockList};
 use crate::composer::{ComposerContext, ComposerEvent, ComposerState};
 use crate::core_state::ActivityItem;
+use crate::core_state::TabMeta;
 use crate::design_system;
 use crate::diff_pane::{self, FileViewMode, FileViewerState};
 use crate::git_dock::{GitDockEvent, GitDockState};
 use crate::icons::{self, IconAtlas, IconName};
+use crate::keybinding_editor::Recorder;
+use crate::keymap::AppAction;
 use crate::overlays::{self, StatusBarModel};
 use crate::settings_view::{SettingsSection, SettingsViewState};
+use crate::smart_tabs;
 use crate::split_tree::{PaneId, SplitAxis, SplitNode};
 use crate::terminal_view::TerminalCanvas;
 use crate::theme_sync::{self, DesktopPrefs};
+use crate::top_ribbon::TabAlert;
 use crate::top_ribbon::{self, TabChipModel, TopRibbonModel};
 use crate::web_themes::{self, UiPalette};
 use eframe::egui::{
@@ -26,6 +31,7 @@ use oxidite_client::{
     CompletionItem, FsReadResponse, GitBranchesResponse, GitChangesResponse, GitCommitSummary,
     GitFileChange, LinkState, ProjectReport, ShellProfileInfo,
 };
+use oxidite_vt::terminal::{Progress, ProgressKind};
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -45,6 +51,8 @@ pub const SNAPSHOT_FILES: &[&str] = &[
     "06_light_theme_solarized.png",
     "07_shell_profile_menu.png",
     "08_settings_appearance.png",
+    "09_settings_shortcuts.png",
+    "10_smart_tabs.png",
 ];
 
 #[derive(Clone)]
@@ -629,16 +637,30 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
     let (git_tx, _git_rx) = std_mpsc::channel::<GitDockEvent>();
 
     match name {
-        "01_empty_stage_onyx.png" | "07_shell_profile_menu.png" | "08_settings_appearance.png" => {
+        "01_empty_stage_onyx.png"
+        | "07_shell_profile_menu.png"
+        | "08_settings_appearance.png"
+        | "09_settings_shortcuts.png" => {
             let p = web_themes::palette_by_id("onyx");
             let show_profile_menu = name == "07_shell_profile_menu.png";
-            let show_settings = name == "08_settings_appearance.png";
+            let show_shortcuts = name == "09_settings_shortcuts.png";
+            let show_settings = show_shortcuts || name == "08_settings_appearance.png";
             let mut settings = SettingsViewState {
                 open: show_settings,
-                section: SettingsSection::Appearance,
+                section: if show_shortcuts {
+                    SettingsSection::Shortcuts
+                } else {
+                    SettingsSection::Appearance
+                },
+                recorder: show_shortcuts.then(|| Recorder::new(AppAction::NewTab)),
                 ..Default::default()
             };
             let mut prefs = DesktopPrefs::default();
+            if show_shortcuts {
+                prefs
+                    .keymap
+                    .insert("new_tab".into(), vec!["Ctrl+A C".into()]);
+            }
             let (settings_tx, _settings_rx) = std_mpsc::channel();
             Ok(render_headless_ui(p, |ctx, assets| {
                 let mut rib_more = false;
@@ -700,6 +722,56 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     "",
                     &settings_tx,
                 );
+            }))
+        }
+        "10_smart_tabs.png" => {
+            let p = web_themes::palette_by_id("onyx");
+            Ok(render_headless_ui(p, |ctx, assets| {
+                let chip = |title, meta: TabMeta, alert, percent| TabChipModel {
+                    title,
+                    link: LinkState::Connected,
+                    is_active: false,
+                    active_agent: None,
+                    shell_kind: Some("bash"),
+                    is_ssh: false,
+                    alert,
+                    progress: percent,
+                    meta,
+                    process: "cargo".into(),
+                };
+                let colored = TabMeta {
+                    color: Some(3),
+                    notify_done: true,
+                    ..Default::default()
+                };
+                let chips = [
+                    chip(
+                        "build",
+                        colored.clone(),
+                        None,
+                        Some(Progress {
+                            kind: ProgressKind::Normal,
+                            percent: 60,
+                        }),
+                    ),
+                    chip("tests", TabMeta::default(), Some(TabAlert::Done), None),
+                    chip("logs", TabMeta::default(), Some(TabAlert::Output), None),
+                ];
+                let _ = top_ribbon::show_tab_strip(
+                    ctx,
+                    top_ribbon::TabSide::Bottom,
+                    p,
+                    &assets.icon_atlas,
+                    &chips,
+                );
+                egui::CentralPanel::default()
+                    .frame(design_system::panel_frame(p.bg32()))
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_max_width(230.0);
+                            let _ = smart_tabs::context_menu(ui, p, &colored, "cargo");
+                        });
+                    });
             }))
         }
         "02_workspace_blocks_composer.png" => {

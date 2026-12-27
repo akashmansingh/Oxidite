@@ -23,6 +23,8 @@ EXPECTED_SNAPSHOTS = [
     "06_light_theme_solarized.png",
     "07_shell_profile_menu.png",
     "08_settings_appearance.png",
+    "09_settings_shortcuts.png",
+    "10_smart_tabs.png",
 ]
 EXPECTED_W = 1280
 EXPECTED_H = 800
