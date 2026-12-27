@@ -373,6 +373,11 @@ impl Dispatcher<'_> {
                             .set_sgr(crate::handler::SgrAttr::Background(color));
                     }
                 }
+                // Underline color (58) is not rendered, but its parameters must be consumed or
+                // they would be read as separate attributes.
+                58 => {
+                    let _ = parse_extended_color(subparams, &mut iter);
+                }
                 // Default background (49)
                 49 => {
                     self.handler.set_sgr(crate::handler::SgrAttr::Background(

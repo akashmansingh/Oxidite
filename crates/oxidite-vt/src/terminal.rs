@@ -1109,4 +1109,32 @@ mod tests {
         parser.advance(&mut term, b"\x1b]9;4;0\x07");
         assert_eq!(term.progress, None);
     }
+
+    #[test]
+    fn truecolor_survives_a_repaint_snapshot() {
+        let mut term = Terminal::new(20, 3);
+        let mut parser = crate::parser::Parser::new();
+        parser.advance(&mut term, b"\x1b[38;2;1;2;3;48;2;250;251;252mX");
+        parser.advance(&mut term, b"\x1b[0m\x1b[38:2::9:8:7;48;5;200mY");
+        let mut restored = Terminal::new(20, 3);
+        crate::parser::Parser::new()
+            .advance(&mut restored, &crate::snapshot::serialize_snapshot(&term));
+        for t in [&term, &restored] {
+            let row = t.grid.row(0).unwrap();
+            assert_eq!(row.cells[0].fg, crate::grid::Color::Rgb(1, 2, 3));
+            assert_eq!(row.cells[1].fg, crate::grid::Color::Rgb(9, 8, 7));
+            assert_eq!(row.cells[1].bg, crate::grid::Color::Indexed(200));
+        }
+    }
+
+    #[test]
+    fn underline_color_parameters_do_not_leak_into_other_attributes() {
+        let mut term = Terminal::new(20, 3);
+        let mut parser = crate::parser::Parser::new();
+        parser.advance(&mut term, b"\x1b[31m\x1b[58;2;0;0;0mA\x1b[58;5;1mB");
+        for cell in &term.grid.row(0).unwrap().cells[..2] {
+            assert_eq!(cell.fg, crate::grid::Color::Indexed(1));
+            assert_eq!(cell.attrs, Attrs::default());
+        }
+    }
 }
