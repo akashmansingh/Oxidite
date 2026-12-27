@@ -469,8 +469,11 @@ impl CommandBlockList {
     ) -> Option<BannerAction> {
         let mut banner_action = None;
         let rect = ui.available_rect_before_wrap();
-        ui.painter()
-            .rect_filled(rect, CornerRadius::ZERO, to_color32(vt_theme.background));
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::ZERO,
+            crate::web_themes::surface(to_color32(vt_theme.background)),
+        );
 
         let user_forced_top = self.scroll_to_top_req;
         let mut scroll_area = ScrollArea::vertical()

@@ -497,7 +497,7 @@ impl TerminalCanvas {
         }
 
         let painter = ui.painter_at(rect);
-        let default_bg = to_color32(theme.background);
+        let default_bg = crate::web_themes::surface(to_color32(theme.background));
         painter.rect_filled(rect, CornerRadius::ZERO, default_bg);
 
         let font_id = FontId::new(opts.font_size, FontFamily::Monospace);

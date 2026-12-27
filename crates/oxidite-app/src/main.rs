@@ -9,6 +9,7 @@ mod diff_pane;
 mod gateway;
 mod git_dock;
 mod host_control;
+mod hotkey;
 mod icons;
 mod input;
 mod layout;
@@ -27,6 +28,7 @@ mod theme_sync;
 mod top_ribbon;
 mod visual_verify;
 mod web_themes;
+mod window_fx;
 mod winscp;
 
 use eframe::egui;
@@ -83,6 +85,9 @@ fn main() -> eframe::Result {
         linux_desktop::ensure_desktop_entry();
     }
 
+    // A window can only be made see-through when it is created.
+    let see_through =
+        window_fx::SUPPORTED && theme_sync::DesktopPrefs::load_from_disk().window_backdrop;
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
@@ -90,6 +95,7 @@ fn main() -> eframe::Result {
             .with_title("Oxidite")
             .with_app_id(linux_desktop::APP_ID)
             .with_decorations(false)
+            .with_transparent(see_through)
             .with_icon(Arc::new(load_app_icon())),
         ..Default::default()
     };

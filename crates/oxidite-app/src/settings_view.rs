@@ -5,10 +5,12 @@ use crate::host_control::{
     self, DiagnosticsReport, EnablePhoneAccessResult, FixActionResult, PhoneAccessStatus,
     PrerequisitesReport, StartupTaskState,
 };
+use crate::hotkey::{HOTKEYS, QUAKE_EDGES};
 use crate::icons::{self, IconName};
 use crate::theme_sync::{DesktopPrefs, to_color32};
 use crate::top_ribbon::TabSide;
 use crate::web_themes::{self, ALL_PALETTES, UiPalette};
+use crate::window_fx;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, ScrollArea,
     Sense, Stroke, TextEdit, TextureHandle, Vec2,
@@ -1662,6 +1664,32 @@ fn show_appearance_cards(
     changed |= setting_card(
         ui,
         p,
+        "Global show/hide hotkey",
+        "Brings Oxidite to the front from any program, or minimises it.",
+        176.0,
+        |ui| choice_combo(ui, "set-hotkey", &HOTKEYS, &mut prefs.global_hotkey),
+    );
+    changed |= setting_card(
+        ui,
+        p,
+        "Quake mode",
+        "Dock the window to one edge of the main screen, above other windows.",
+        176.0,
+        |ui| choice_combo(ui, "set-quake", &QUAKE_EDGES, &mut prefs.quake_edge),
+    );
+    if window_fx::SUPPORTED {
+        changed |= setting_card(
+            ui,
+            p,
+            "Translucent background",
+            "Windows Mica or Acrylic, macOS vibrancy. Takes effect after a restart.",
+            96.0,
+            |ui| pill_toggle(ui, p, &mut prefs.window_backdrop),
+        );
+    }
+    changed |= setting_card(
+        ui,
+        p,
         "Position of newly created tabs",
         "Specifies where new tabs appear in the tab row.",
         176.0,
@@ -1878,4 +1906,27 @@ fn show_shortcuts_section(ui: &mut egui::Ui, p: &UiPalette) {
             });
         ui.add_space(5.0);
     }
+}
+
+fn choice_combo(ui: &mut egui::Ui, id: &str, choices: &[(&str, &str)], value: &mut String) -> bool {
+    let mut changed = false;
+    let selected = choices
+        .iter()
+        .find(|(key, _)| *key == value.as_str())
+        .map_or("Off", |(_, label)| *label);
+    egui::ComboBox::from_id_salt(id)
+        .width(170.0)
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            for (key, label) in choices {
+                if ui
+                    .selectable_label(*key == value.as_str(), *label)
+                    .clicked()
+                {
+                    *value = (*key).to_string();
+                    changed = true;
+                }
+            }
+        });
+    changed
 }

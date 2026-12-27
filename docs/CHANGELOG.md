@@ -17,6 +17,8 @@
 - Explorer "Open in Oxidite" menu on folders (installer and MSI), and `oxidite --cwd DIR`.
 - Portable mode: a `portable` file beside the program keeps all data in `data/` next to it.
 - Tabs can sit at the top, bottom, left or right (Settings, "Tab bar position").
+- A global hotkey shows or minimises the window, and quake mode docks it to a screen edge (Settings, "Global show/hide hotkey" and "Quake mode"). Both start off.
+- Optional translucent background on Windows (Mica or Acrylic) and macOS (vibrancy), applied after a restart.
 - The native `oxidite` app is now the client. It ships with `oxidited` in every installer and archive.
 - Removed the web client. `oxidited` no longer serves a browser UI, so there is no browser or phone access for now.
 - `Ctrl+K` goes to the shell again; the command palette is `Ctrl+Shift+P` (or `Cmd+K` on macOS).

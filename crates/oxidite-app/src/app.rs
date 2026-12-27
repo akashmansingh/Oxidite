@@ -9,6 +9,7 @@ use crate::diff_pane::{self, DiffPaneAction};
 use crate::gateway::{self, GatewayBootstrap};
 use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
 use crate::host_control;
+use crate::hotkey::WindowSummon;
 use crate::icons::{self, IconAtlas, IconName};
 use crate::input::{self, AppAction};
 use crate::layout::{self, SavedLayout, SavedNode, SavedPane, SshTarget};
@@ -23,6 +24,7 @@ use crate::terminal_view::{TerminalCanvas, TerminalRenderOpts};
 use crate::theme_sync::{self, DesktopPrefs};
 use crate::top_ribbon::{self, TabAlert, TabChipModel, TabSide, TopRibbonAction, TopRibbonModel};
 use crate::web_themes::{self, ALL_PALETTES, UiPalette};
+use crate::window_fx;
 use crate::winscp;
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Pos2,
@@ -189,6 +191,9 @@ pub struct OxiditeApp {
 
     git_dock: GitDockState,
     git_polled_at: Instant,
+    summon: WindowSummon,
+    /// The system is drawing a translucent background behind the window.
+    see_through: bool,
     new_modal: NewSessionModalState,
     find_bar: FindBarState,
     help_open: bool,
@@ -210,6 +215,11 @@ impl OxiditeApp {
         theme_sync::install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(DEFAULT_UI_ZOOM);
         let prefs = DesktopPrefs::load_from_disk();
+        // Surfaces are only made translucent once the system has agreed to draw behind them.
+        let see_through = window_fx::SUPPORTED && prefs.window_backdrop && window_fx::apply(cc);
+        if see_through {
+            web_themes::set_surface_alpha(window_fx::SURFACE_ALPHA);
+        }
         let pal = prefs.palette();
         let vt_theme = pal.to_oxidite_theme();
         theme_sync::apply_web_palette_visuals(&cc.egui_ctx, pal);
@@ -279,6 +289,8 @@ impl OxiditeApp {
             last_sessions_poll: Instant::now() - Duration::from_secs(10),
             git_dock: GitDockState::default(),
             git_polled_at: Instant::now(),
+            summon: WindowSummon::default(),
+            see_through,
             new_modal: NewSessionModalState::default(),
             find_bar: FindBarState::default(),
             help_open: false,
@@ -2122,6 +2134,14 @@ fn pick_files_native() -> Vec<PathBuf> {
 }
 
 impl eframe::App for OxiditeApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.see_through {
+            [0.0; 4]
+        } else {
+            visuals.panel_fill.to_normalized_gamma_f32()
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if (ctx.zoom_factor() - self.ui_zoom).abs() > 0.001 {
             ctx.set_zoom_factor(self.ui_zoom);
@@ -2136,6 +2156,12 @@ impl eframe::App for OxiditeApp {
         self.text_input_focused = false;
 
         self.poll_git_status(ctx);
+        if let Some(message) =
+            self.summon
+                .update(ctx, &self.prefs.global_hotkey, &self.prefs.quake_edge)
+        {
+            self.set_toast(message);
+        }
 
         // Flush any debounced terminal resize (~45ms after last divider/window drag frame)
         let mut due_resizes: Vec<(SessionClientHandle, TermSize)> = Vec::new();

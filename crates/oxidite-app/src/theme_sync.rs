@@ -22,6 +22,9 @@ pub struct DesktopPrefs {
     pub dim_inactive_panes: bool,
     pub new_tab_position: String,
     pub tab_position: String,
+    pub global_hotkey: String,
+    pub quake_edge: String,
+    pub window_backdrop: bool,
     pub always_show_tabs: bool,
     pub use_active_title: bool,
     pub tab_width_mode: String,
@@ -53,6 +56,9 @@ impl Default for DesktopPrefs {
             dim_inactive_panes: false,
             new_tab_position: "afterLast".to_string(),
             tab_position: "top".to_string(),
+            global_hotkey: String::new(),
+            quake_edge: "off".to_string(),
+            window_backdrop: false,
             always_show_tabs: true,
             use_active_title: true,
             tab_width_mode: "equal".to_string(),
@@ -136,6 +142,9 @@ impl DesktopPrefs {
             tab_spacing: self.tab_spacing,
             new_tab_position: self.new_tab_position.clone(),
             tab_position: self.tab_position.clone(),
+            global_hotkey: self.global_hotkey.clone(),
+            quake_edge: self.quake_edge.clone(),
+            window_backdrop: self.window_backdrop,
             always_show_tabs: self.always_show_tabs,
             use_active_title: self.use_active_title,
             pane_animations: self.pane_animations,
@@ -166,6 +175,9 @@ impl DesktopPrefs {
         self.tab_spacing = dto.tab_spacing;
         self.new_tab_position = dto.new_tab_position.clone();
         self.tab_position = dto.tab_position.clone();
+        self.global_hotkey = dto.global_hotkey.clone();
+        self.quake_edge = dto.quake_edge.clone();
+        self.window_backdrop = dto.window_backdrop;
         self.always_show_tabs = dto.always_show_tabs;
         self.use_active_title = dto.use_active_title;
         self.pane_animations = dto.pane_animations;

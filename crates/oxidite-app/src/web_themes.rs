@@ -2,6 +2,21 @@
 
 use eframe::egui::Color32;
 use oxidite_theme::{Rgb, Theme, ThemeTokens};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Opacity of the background surfaces; lowered only over a translucent system window.
+static SURFACE_ALPHA: AtomicU8 = AtomicU8::new(u8::MAX);
+
+pub fn set_surface_alpha(alpha: u8) {
+    SURFACE_ALPHA.store(alpha, Ordering::Relaxed);
+}
+
+pub fn surface(color: Color32) -> Color32 {
+    match SURFACE_ALPHA.load(Ordering::Relaxed) {
+        u8::MAX => color,
+        alpha => Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct UiPalette {
@@ -55,13 +70,13 @@ impl UiPalette {
     }
 
     #[must_use]
-    pub const fn bg32(&self) -> Color32 {
-        Self::c32(self.bg)
+    pub fn bg32(&self) -> Color32 {
+        surface(Self::c32(self.bg))
     }
 
     #[must_use]
-    pub const fn bg2_32(&self) -> Color32 {
-        Self::c32(self.bg2)
+    pub fn bg2_32(&self) -> Color32 {
+        surface(Self::c32(self.bg2))
     }
 
     #[must_use]
