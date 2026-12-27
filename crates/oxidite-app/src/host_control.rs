@@ -96,7 +96,7 @@ pub struct EnablePhoneAccessResult {
     pub status: PhoneAccessStatus,
 }
 
-fn hidden_command(program: &str) -> Command {
+pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.stdin(Stdio::null())
         .env_remove("OXIDITE_TOKEN")

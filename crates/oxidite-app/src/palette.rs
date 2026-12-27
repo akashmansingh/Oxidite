@@ -17,6 +17,7 @@ pub enum PaletteCommand {
     ToggleGitDock,
     ToggleComposer,
     ToggleBroadcast,
+    OpenInWinScp,
     SearchScrollback,
     OpenHelp,
     OpenSettings(Option<&'static str>),

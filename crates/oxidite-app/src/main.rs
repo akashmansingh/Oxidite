@@ -27,6 +27,7 @@ mod theme_sync;
 mod top_ribbon;
 mod visual_verify;
 mod web_themes;
+mod winscp;
 
 use eframe::egui;
 use std::sync::Arc;

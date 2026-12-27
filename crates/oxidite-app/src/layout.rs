@@ -16,6 +16,15 @@ pub struct SavedPane {
     pub cwd: Option<String>,
     pub ssh: bool,
     pub title: String,
+    /// Where an SSH pane points. Holds no password or key.
+    pub ssh_target: Option<SshTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshTarget {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

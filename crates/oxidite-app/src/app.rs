@@ -11,7 +11,7 @@ use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
 use crate::host_control;
 use crate::icons::{self, IconAtlas, IconName};
 use crate::input::{self, AppAction};
-use crate::layout::{self, SavedLayout, SavedNode, SavedPane};
+use crate::layout::{self, SavedLayout, SavedNode, SavedPane, SshTarget};
 use crate::links;
 use crate::overlays::{self, StatusBarAction, StatusBarModel};
 use crate::palette::{PaletteCommand, PaletteEntry, PaletteState};
@@ -23,6 +23,7 @@ use crate::terminal_view::{TerminalCanvas, TerminalRenderOpts};
 use crate::theme_sync::{self, DesktopPrefs};
 use crate::top_ribbon::{self, TabAlert, TabChipModel, TabSide, TopRibbonAction, TopRibbonModel};
 use crate::web_themes::{self, ALL_PALETTES, UiPalette};
+use crate::winscp;
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Pos2,
     Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Vec2,
@@ -70,6 +71,7 @@ struct PaneState {
     prompt: Option<PromptState>,
     bytes_rx: u64,
     is_ssh: bool,
+    ssh_target: Option<SshTarget>,
     shell_kind: Option<String>,
     requested_shell: Option<String>,
     active_agent: Option<String>,
@@ -312,13 +314,21 @@ impl OxiditeApp {
 
     fn spawn_pane(&mut self, target: SessionTarget, label: &str, size: TermSize) -> Option<PaneId> {
         let boot = self.bootstrap.as_ref()?;
-        let is_ssh = matches!(
-            &target,
+        let ssh_target = match &target {
             SessionTarget::Create {
-                backend: BackendSpec::Ssh { .. },
+                backend:
+                    BackendSpec::Ssh {
+                        host, port, user, ..
+                    },
                 ..
-            }
-        );
+            } => Some(SshTarget {
+                host: host.clone(),
+                port: *port,
+                user: user.clone(),
+            }),
+            _ => None,
+        };
+        let is_ssh = ssh_target.is_some();
         let (requested_shell, shell_kind) = match &target {
             SessionTarget::Create {
                 backend: BackendSpec::LocalPty { shell: Some(s), .. },
@@ -402,6 +412,7 @@ impl OxiditeApp {
                 prompt: None,
                 bytes_rx: 0,
                 is_ssh,
+                ssh_target,
                 shell_kind,
                 requested_shell,
                 active_agent: None,
@@ -846,6 +857,7 @@ impl OxiditeApp {
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.requested_shell = saved.shell.clone();
             pane.is_ssh = saved.ssh;
+            pane.ssh_target.clone_from(&saved.ssh_target);
             // Keep the directory in the saved layout until the shell reports its own.
             pane.canvas.terminal.cwd = saved.cwd.as_ref().map(PathBuf::from);
             pane.restoring = (creating && saved.cwd.is_some()).then(|| saved.clone());
@@ -898,6 +910,7 @@ impl OxiditeApp {
                         .map(|c| c.display().to_string()),
                     ssh: p.is_ssh,
                     title: p.title.clone(),
+                    ssh_target: p.ssh_target.clone(),
                 })
         };
         let layout = SavedLayout {
@@ -1756,6 +1769,17 @@ impl OxiditeApp {
             },
         ];
 
+        if winscp::installed().is_some()
+            && self.active_pane().is_some_and(|p| p.ssh_target.is_some())
+        {
+            list.push(PaletteEntry {
+                title: "Open in WinSCP".into(),
+                category: "Action",
+                hint: "SFTP".into(),
+                command: PaletteCommand::OpenInWinScp,
+            });
+        }
+
         for sess in &self.remote_sessions {
             let label = sess
                 .agent_label
@@ -2507,6 +2531,13 @@ impl eframe::App for OxiditeApp {
                 }
                 PaletteCommand::SearchScrollback => {
                     self.execute_action(AppAction::SearchScrollback, ctx);
+                }
+                PaletteCommand::OpenInWinScp => {
+                    if let Some(target) = self.active_pane().and_then(|p| p.ssh_target.as_ref())
+                        && let Err(err) = winscp::open(target)
+                    {
+                        self.set_toast(err);
+                    }
                 }
                 PaletteCommand::OpenHelp => {
                     self.help_open = true;
