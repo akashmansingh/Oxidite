@@ -7,9 +7,10 @@ use crate::host_control::{
 };
 use crate::hotkey::{HOTKEYS, QUAKE_EDGES};
 use crate::icons::{self, IconName};
+use crate::theme_picker::{self, ThemePickerState};
 use crate::theme_sync::{DesktopPrefs, to_color32};
 use crate::top_ribbon::TabSide;
-use crate::web_themes::{self, ALL_PALETTES, UiPalette};
+use crate::web_themes::UiPalette;
 use crate::window_fx;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, ScrollArea,
@@ -90,6 +91,7 @@ pub struct SettingsViewState {
     pub status_banner: Option<(bool, String)>,
     pub action_output: Option<String>,
     pub last_latency_ms: Option<u64>,
+    pub theme_picker: ThemePickerState,
 }
 
 impl Default for SettingsViewState {
@@ -128,6 +130,7 @@ impl Default for SettingsViewState {
             status_banner: None,
             action_output: None,
             last_latency_ms: None,
+            theme_picker: ThemePickerState::default(),
         }
     }
 }
@@ -657,8 +660,14 @@ impl SettingsViewState {
 
                                 match self.section {
                                     SettingsSection::Appearance => {
-                                        new_theme_selected =
-                                            show_appearance_cards(ui, palette, prefs, rt, rest);
+                                        new_theme_selected = show_appearance_cards(
+                                            ui,
+                                            palette,
+                                            prefs,
+                                            rt,
+                                            rest,
+                                            &mut self.theme_picker,
+                                        );
                                     }
                                     SettingsSection::Terminal => {
                                         show_terminal_cards(ui, palette, prefs, rt, rest);
@@ -1468,137 +1477,14 @@ fn show_appearance_cards(
     prefs: &mut DesktopPrefs,
     rt: &Runtime,
     rest: Option<&RestClient>,
+    picker: &mut ThemePickerState,
 ) -> Option<String> {
-    let mut selected_theme = None;
     let mut changed = false;
-    let card_w = ui.available_width();
-
-    Frame::new()
-        .fill(p.bg3_32())
-        .stroke(Stroke::new(1.0_f32, p.line32()))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(16, 14))
-        .show(ui, |ui| {
-            let inner_w = (card_w - 32.0).max(180.0);
-            ui.set_width(inner_w);
-            let combo_w = 190.0_f32;
-            let left_w = (inner_w - combo_w - 14.0).max(120.0);
-
-            ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(left_w, 0.0),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.set_width(left_w);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new("Application Theme")
-                                    .font(crate::theme_sync::font_bold(13.5))
-                                    .color(p.fg32()),
-                            )
-                            .wrap(),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "Choose the color palette for the interface and terminal sessions.",
-                                )
-                                .size(12.0)
-                                .color(p.mute32()),
-                            )
-                            .wrap(),
-                        );
-                    },
-                );
-                ui.allocate_ui_with_layout(
-                    Vec2::new(combo_w, 30.0),
-                    Layout::right_to_left(Align::Center),
-                    |ui| {
-                        let cur = web_themes::palette_by_id(&prefs.theme_name);
-                        egui::ComboBox::from_id_salt("set-theme-combo")
-                            .width(combo_w - 4.0)
-                            .selected_text(cur.label)
-                            .show_ui(ui, |ui| {
-                                for pal in ALL_PALETTES {
-                                    if ui
-                                        .selectable_label(prefs.theme_name == pal.id, pal.label)
-                                        .clicked()
-                                    {
-                                        prefs.theme_name = pal.id.to_string();
-                                        selected_theme = Some(pal.id.to_string());
-                                        changed = true;
-                                    }
-                                }
-                            });
-                    },
-                );
-            });
-            ui.add_space(12.0);
-
-            // Responsive swatch grid strictly bounded to `inner_w` (never overflows horizontally).
-            let gap = 8.0_f32;
-            let cols = if inner_w >= 540.0 {
-                4usize
-            } else if inner_w >= 380.0 {
-                3usize
-            } else {
-                2usize
-            };
-            let swatch_w = ((inner_w - gap * (cols - 1) as f32) / cols as f32)
-                .floor()
-                .max(88.0);
-            for chunk in ALL_PALETTES.chunks(cols) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for pal in chunk {
-                        let is_sel = prefs.theme_name == pal.id;
-                        let fill = if is_sel {
-                            UiPalette::mix(p.acc, p.bg2, 0.18)
-                        } else {
-                            p.bg2_32()
-                        };
-                        let stroke =
-                            Stroke::new(1.0_f32, if is_sel { p.acc32() } else { p.line32() });
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(swatch_w, 34.0), Sense::click());
-                        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-                        ui.painter().rect_stroke(
-                            rect,
-                            CornerRadius::same(6),
-                            stroke,
-                            egui::StrokeKind::Inside,
-                        );
-                        let dot_c = Pos2::new(rect.left() + 14.0, rect.center().y);
-                        ui.painter().circle_filled(dot_c, 6.5, pal.acc32());
-                        ui.painter().circle_filled(
-                            Pos2::new(dot_c.x + 2.5, dot_c.y + 2.5),
-                            3.5,
-                            pal.acc2_32(),
-                        );
-                        ui.painter()
-                            .circle_stroke(dot_c, 6.5, Stroke::new(1.0_f32, pal.line32()));
-                        let lbl_r = Rect::from_min_max(
-                            Pos2::new(rect.left() + 26.0, rect.top()),
-                            Pos2::new(rect.right() - 6.0, rect.bottom()),
-                        );
-                        ui.painter().with_clip_rect(lbl_r).text(
-                            Pos2::new(lbl_r.left(), lbl_r.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            pal.label,
-                            egui::FontId::proportional(11.5),
-                            if is_sel { p.fg32() } else { p.mute32() },
-                        );
-                        if resp.clicked() {
-                            prefs.theme_name = pal.id.to_string();
-                            selected_theme = Some(pal.id.to_string());
-                            changed = true;
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-            }
-        });
+    let selected_theme = theme_picker::show(ui, p, picker, &prefs.theme_name);
+    if let Some(id) = &selected_theme {
+        prefs.theme_name.clone_from(id);
+        changed = true;
+    }
     ui.add_space(7.0);
 
     changed |= setting_card(

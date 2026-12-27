@@ -1169,7 +1169,10 @@ mod tests {
         let mut parser = crate::parser::Parser::new();
         parser.advance(&mut term, b"\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;B\x07");
         assert_eq!(term.commands_finished, 0);
-        parser.advance(&mut term, b"\x1b]133;C\x07out\x1b]133;D;0\x07\x1b]133;A\x07");
+        parser.advance(
+            &mut term,
+            b"\x1b]133;C\x07out\x1b]133;D;0\x07\x1b]133;A\x07",
+        );
         assert_eq!(term.commands_finished, 1);
     }
 }

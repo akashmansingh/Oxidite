@@ -24,6 +24,7 @@ mod split_tree;
 mod ssh_modal;
 mod tailscale_install;
 mod terminal_view;
+mod theme_picker;
 mod theme_sync;
 mod top_ribbon;
 mod visual_verify;

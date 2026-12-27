@@ -72,7 +72,8 @@ impl Rgb {
 }
 
 fn mix(a: Rgb, b: Rgb, weight_a: f32) -> Rgb {
-    let m = |x: u8, y: u8| (f32::from(x) * weight_a + f32::from(y) * (1.0 - weight_a)).round() as u8;
+    let m =
+        |x: u8, y: u8| (f32::from(x) * weight_a + f32::from(y) * (1.0 - weight_a)).round() as u8;
     Rgb::new(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b))
 }
 

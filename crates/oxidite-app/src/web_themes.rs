@@ -1,7 +1,11 @@
 //! The 12 built-in UI and terminal palettes.
 
 use eframe::egui::Color32;
+use oxidite_theme::base16::{from_base16_yaml, theme_from_base16};
+use oxidite_theme::catalog::{SchemeSource, catalog, slug};
 use oxidite_theme::{Rgb, Theme, ThemeTokens};
+use std::path::Path;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Opacity of the background surfaces; lowered only over a translucent system window.
@@ -740,6 +744,171 @@ pub static ALL_PALETTES: &[UiPalette] = &[
     },
 ];
 
+/// Where a palette comes from, as filtered in the theme picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteKind {
+    BuiltIn,
+    Ansi,
+    Base16,
+}
+
+/// A palette plus its picker metadata.
+pub struct PaletteEntryInfo {
+    pub palette: &'static UiPalette,
+    pub kind: PaletteKind,
+}
+
+const MAX_USER_SCHEMES: usize = 200;
+const MAX_SCHEME_BYTES: u64 = 64 * 1024;
+
+fn luma(c: Rgb) -> f32 {
+    0.299 * f32::from(c.r) + 0.587 * f32::from(c.g) + 0.114 * f32::from(c.b)
+}
+
+fn blend(a: Rgb, b: Rgb, weight_a: f32) -> Rgb {
+    let c = UiPalette::mix(a, b, weight_a);
+    Rgb::new(c.r(), c.g(), c.b())
+}
+
+/// Derives the UI chrome colors from a terminal scheme. `id` and `label` are leaked: this runs
+/// once per scheme, at first use.
+fn derive_palette(id: String, label: String, t: &Theme) -> UiPalette {
+    let (bg, fg, a) = (t.background, t.foreground, &t.ansi);
+    // An accent too close to the background would make selection and focus invisible.
+    let readable = |c: Rgb| {
+        if (luma(c) - luma(bg)).abs() < 48.0 {
+            fg
+        } else {
+            c
+        }
+    };
+    let acc = readable(a[4]);
+    UiPalette {
+        id: Box::leak(id.into_boxed_str()),
+        label: Box::leak(label.into_boxed_str()),
+        is_dark: !t.is_light(),
+        bg,
+        bg2: blend(fg, bg, 0.04),
+        bg3: blend(fg, bg, 0.09),
+        line: blend(fg, bg, 0.16),
+        fg,
+        mute: blend(fg, bg, 0.60),
+        acc,
+        acc2: readable(a[6]),
+        on_acc: if luma(acc) > 128.0 {
+            rgb(0, 0, 0)
+        } else {
+            rgb(255, 255, 255)
+        },
+        add: blend(a[2], bg, 0.18),
+        addbar: a[2],
+        del: blend(a[1], bg, 0.18),
+        delbar: a[1],
+        warn: a[3],
+        tk: a[5],
+        ts: a[2],
+        tn: a[3],
+        tt: a[6],
+        term_bg: bg,
+        term_fg: fg,
+        cursor: t.cursor,
+        selection_bg: t.selection_bg,
+        ansi: t.ansi,
+    }
+}
+
+/// The user's own Base16 files, from `<data dir>/themes/*.yaml`.
+fn user_palettes(dir: &Path) -> Vec<PaletteEntryInfo> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("yaml") || x.eq_ignore_ascii_case("yml"))
+                && p.metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() <= MAX_SCHEME_BYTES)
+        })
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .take(MAX_USER_SCHEMES)
+        .filter_map(|path| {
+            let stem = path.file_stem()?.to_str()?;
+            let (name, colors) = from_base16_yaml(&std::fs::read_to_string(&path).ok()?).ok()?;
+            let label = name.unwrap_or_else(|| stem.to_string());
+            let mut id = format!("user-{}", slug(stem));
+            id.truncate(64);
+            let theme = theme_from_base16(&id, &colors);
+            Some(PaletteEntryInfo {
+                palette: Box::leak(Box::new(derive_palette(id, label, &theme))),
+                kind: PaletteKind::Base16,
+            })
+        })
+        .collect()
+}
+
+static PALETTES: LazyLock<Vec<PaletteEntryInfo>> = LazyLock::new(|| {
+    let mut list: Vec<PaletteEntryInfo> = ALL_PALETTES
+        .iter()
+        .map(|palette| PaletteEntryInfo {
+            palette,
+            kind: PaletteKind::BuiltIn,
+        })
+        .collect();
+    list.extend(user_palettes(
+        &crate::gateway::oxidite_data_dir().join("themes"),
+    ));
+    // Built-in palettes keep their ids and hand-tuned chrome.
+    list.extend(
+        catalog()
+            .iter()
+            .filter(|s| ALL_PALETTES.iter().all(|p| p.id != s.id))
+            .map(|s| PaletteEntryInfo {
+                palette: Box::leak(Box::new(derive_palette(
+                    s.id.clone(),
+                    s.label.clone(),
+                    &s.theme,
+                ))),
+                kind: match s.source {
+                    SchemeSource::Ansi => PaletteKind::Ansi,
+                    SchemeSource::Base16 => PaletteKind::Base16,
+                },
+            }),
+    );
+    list
+});
+
+/// Every selectable palette: built-ins first, then user files, then community schemes.
+#[must_use]
+pub fn palettes() -> &'static [PaletteEntryInfo] {
+    &PALETTES
+}
+
+/// The picker's search: every word of `query` must appear in the label or id.
+#[must_use]
+pub fn filter_palettes(
+    query: &str,
+    kind: Option<PaletteKind>,
+    dark: Option<bool>,
+) -> Vec<&'static PaletteEntryInfo> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    palettes()
+        .iter()
+        .filter(|e| {
+            kind.is_none_or(|k| e.kind == k) && dark.is_none_or(|d| e.palette.is_dark == d) && {
+                let label = e.palette.label.to_lowercase();
+                words
+                    .iter()
+                    .all(|w| label.contains(w) || e.palette.id.contains(w.as_str()))
+            }
+        })
+        .collect()
+}
+
 #[must_use]
 pub fn palette_by_id(id: &str) -> &'static UiPalette {
     let mapped = match id {
@@ -751,5 +920,55 @@ pub fn palette_by_id(id: &str) -> &'static UiPalette {
     ALL_PALETTES
         .iter()
         .find(|p| p.id == mapped)
+        .or_else(|| {
+            palettes()
+                .iter()
+                .map(|e| e.palette)
+                .find(|p| p.id == mapped)
+        })
         .unwrap_or(&ALL_PALETTES[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offers_150_community_schemes_beside_the_built_ins() {
+        let community = palettes()
+            .iter()
+            .filter(|e| e.kind != PaletteKind::BuiltIn)
+            .count();
+        assert!(community >= 150);
+        assert_eq!(palettes()[0].palette.id, "onyx");
+        assert_eq!(palette_by_id("base16-nord").label, "Nord");
+        assert_eq!(palette_by_id("missing").id, "onyx");
+        // The built-in wins over a community scheme of the same name.
+        assert!(std::ptr::eq(palette_by_id("dracula"), &ALL_PALETTES[4]));
+    }
+
+    #[test]
+    fn search_matches_all_words_and_respects_filters() {
+        let hits = filter_palettes("gruv HARD", Some(PaletteKind::Base16), Some(true));
+        assert!(!hits.is_empty());
+        for e in hits {
+            assert!(e.palette.id.contains("gruv") && e.palette.id.contains("hard"));
+            assert!(e.palette.is_dark);
+        }
+        assert!(filter_palettes("zzzz-nothing", None, None).is_empty());
+    }
+
+    #[test]
+    fn loads_user_base16_files_and_skips_broken_ones() {
+        let dir = std::env::temp_dir().join(format!("oxidite-themes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml = oxidite_theme::base16::to_base16_yaml("Mine", &[rgb(1, 2, 3); 16]);
+        std::fs::write(dir.join("My Theme.yaml"), yaml).unwrap();
+        std::fs::write(dir.join("broken.yaml"), "name: x").unwrap();
+        let loaded = user_palettes(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].palette.id, "user-my-theme");
+        assert_eq!(loaded[0].palette.label, "Mine");
+    }
 }
