@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Settings has a searchable picker with hundreds of community ANSI and Base16 color schemes, and loads your own Base16 files.
+- Shortcuts are editable, including multi-key sequences such as `Ctrl+A` then `C` (Settings, "Actions").
+- Right-click a tab to rename, duplicate or color it, and to be notified when it finishes or prints.
+- Fixed: underline color sequences (`SGR 58`) no longer disturb text styling.
 - Windows shell menu now lists Developer Command Prompt and Developer PowerShell for each installed Visual Studio.
 - The active tab is marked by a bar under it; split tabs no longer draw their own underline.
 - Ctrl/Cmd+click opens URLs and IP addresses and shows file paths in the file manager; right-click paste is optional.
