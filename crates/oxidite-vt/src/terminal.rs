@@ -100,6 +100,8 @@ pub struct Terminal {
     pub bell_count: u64,
     /// Progress last reported through `OSC 9;4`, until cleared or the next prompt.
     pub progress: Option<Progress>,
+    /// Commands that started (`OSC 133 ; C`) and then finished (`OSC 133 ; D`).
+    pub commands_finished: u64,
     /// Flags marking which visible rows need redrawing.
     pub dirty_rows: Vec<bool>,
     /// Whether the cursor is currently configured to blink.
@@ -176,6 +178,7 @@ impl Terminal {
             cwd: None,
             bell_count: 0,
             progress: None,
+            commands_finished: 0,
             dirty_rows: vec![true; actual_rows],
             cursor_blinking: true,
             command_state: CommandState::default(),
@@ -448,6 +451,12 @@ impl Handler for Terminal {
                 return;
             }
         };
+        // Error and pause reports may omit the value; keep what was last shown.
+        let keeps_last = matches!(kind, ProgressKind::Error | ProgressKind::Paused);
+        let percent = match self.progress {
+            Some(last) if keeps_last && percent == 0 => last.percent,
+            _ => percent,
+        };
         self.progress = Some(Progress { kind, percent });
     }
 
@@ -646,6 +655,9 @@ impl Handler for Terminal {
     /// Marks the completion of a command with an optional exit code (`OSC 133 ; D`).
     fn shell_command_finished(&mut self, exit_code: Option<i32>) {
         const MAX_COMMAND_MARKERS: usize = 512;
+        if self.command_state == CommandState::Executing {
+            self.commands_finished = self.commands_finished.wrapping_add(1);
+        }
         self.command_state = CommandState::None;
         let line = self.current_abs_line();
         if let Some(mut cmd) = self.active_command.take() {
@@ -1136,5 +1148,28 @@ mod tests {
             assert_eq!(cell.fg, crate::grid::Color::Indexed(1));
             assert_eq!(cell.attrs, Attrs::default());
         }
+    }
+
+    #[test]
+    fn error_and_pause_without_a_percentage_keep_the_last_one() {
+        let mut term = Terminal::new(20, 3);
+        let mut parser = crate::parser::Parser::new();
+        parser.advance(&mut term, b"\x1b]9;4;1;60\x07\x1b]9;4;2\x07");
+        let p = term.progress.unwrap();
+        assert_eq!((p.kind, p.percent), (ProgressKind::Error, 60));
+        parser.advance(&mut term, b"\x1b]9;4;4;0\x07");
+        assert_eq!(term.progress.unwrap().percent, 60);
+        parser.advance(&mut term, b"\x1b]9;4;3\x07");
+        assert_eq!(term.progress.unwrap().kind, ProgressKind::Indeterminate);
+    }
+
+    #[test]
+    fn counts_only_commands_that_actually_started() {
+        let mut term = Terminal::new(20, 3);
+        let mut parser = crate::parser::Parser::new();
+        parser.advance(&mut term, b"\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;B\x07");
+        assert_eq!(term.commands_finished, 0);
+        parser.advance(&mut term, b"\x1b]133;C\x07out\x1b]133;D;0\x07\x1b]133;A\x07");
+        assert_eq!(term.commands_finished, 1);
     }
 }
