@@ -36,6 +36,7 @@ pub struct TopRibbonModel<'a> {
     pub settings_section: SettingsSection,
     pub new_modal_open: bool,
     pub always_show_tabs: bool,
+    pub tab_side: TabSide,
     pub tabs: &'a [TabChipModel<'a>],
     pub shell_profiles: &'a [ShellProfileInfo],
     pub show_git_dock: bool,
@@ -182,6 +183,231 @@ fn draw_tab_progress(
     );
 }
 
+/// Paints one tab in `t_rect`. Returns `(select, close)`.
+fn draw_tab(
+    ui: &mut egui::Ui,
+    t_rect: Rect,
+    idx: usize,
+    tab: &TabChipModel<'_>,
+    p: &UiPalette,
+    icon_atlas: &IconAtlas,
+) -> (bool, bool) {
+    let bar_col = match tab.link {
+        LinkState::Connected => p.acc32(),
+        LinkState::Retrying { .. } | LinkState::Connecting => p.warn32(),
+        LinkState::AuthRequired | LinkState::Closed => p.delbar32(),
+    };
+    let body_r = Rect::from_min_max(
+        t_rect.min,
+        Pos2::new(t_rect.right() - 28.0, t_rect.bottom()),
+    );
+    let body_resp = ui.interact(body_r, ui.id().with(("tab_btn", idx)), Sense::click());
+    let close_r = Rect::from_center_size(
+        Pos2::new(t_rect.right() - 15.0, t_rect.center().y),
+        Vec2::splat(22.0),
+    );
+    let close_resp = ui.interact(close_r, ui.id().with(("tab_close", idx)), Sense::click());
+
+    if tab.is_active {
+        ui.painter().rect_filled(t_rect, 0, p.bg32());
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                Pos2::new(t_rect.left(), t_rect.bottom() - 3.0),
+                Vec2::new(t_rect.width(), 3.0),
+            ),
+            0,
+            bar_col,
+        );
+    } else if body_resp.hovered() || close_resp.hovered() {
+        ui.painter().rect_filled(t_rect, 0, p.bg3_32());
+    }
+    design_system::hairline_v(
+        ui.painter(),
+        t_rect.right(),
+        t_rect.top(),
+        t_rect.bottom(),
+        p,
+    );
+
+    let badge_r = Rect::from_center_size(
+        Pos2::new(t_rect.left() + 18.0, t_rect.center().y),
+        Vec2::splat(16.0),
+    );
+    icons::draw_agent_badge(
+        ui.painter(),
+        badge_r,
+        icon_atlas,
+        tab.active_agent,
+        tab.shell_kind,
+        tab.is_ssh,
+        p,
+    );
+
+    if let Some(alert) = tab.alert {
+        ui.painter().circle_filled(
+            Pos2::new(close_r.left() - 5.0, t_rect.center().y),
+            3.0,
+            match alert {
+                TabAlert::Bell => p.warn32(),
+                TabAlert::Output => p.acc2_32(),
+            },
+        );
+    }
+    if let Some(progress) = tab.progress {
+        draw_tab_progress(ui.painter(), t_rect, progress, p);
+    }
+
+    let txt_r = Rect::from_min_max(
+        Pos2::new(badge_r.right() + 6.0, t_rect.top()),
+        Pos2::new(
+            close_r.left() - if tab.alert.is_some() { 12.0 } else { 4.0 },
+            t_rect.bottom(),
+        ),
+    );
+    let tab_font = if tab.is_active {
+        theme_sync::font_bold(13.0)
+    } else {
+        egui::FontId::proportional(13.0)
+    };
+    let shown_title = fit_text_width(ui, tab.title, &tab_font, txt_r.width());
+    ui.painter().with_clip_rect(txt_r).text(
+        Pos2::new(txt_r.left(), t_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        shown_title,
+        tab_font,
+        if tab.is_active { p.fg32() } else { p.mute32() },
+    );
+
+    if close_resp.hovered() {
+        ui.painter()
+            .rect_filled(close_r, CornerRadius::same(5), p.bg3_32());
+    }
+    let fg = p.fg32();
+    let close_col = if close_resp.hovered() {
+        fg
+    } else if tab.is_active {
+        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 215)
+    } else {
+        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 145)
+    };
+    let cc = close_r.center();
+    let arm = 4.2_f32;
+    let stroke_w = if close_resp.hovered() {
+        1.9_f32
+    } else {
+        1.65_f32
+    };
+    ui.painter().line_segment(
+        [
+            Pos2::new(cc.x - arm, cc.y - arm),
+            Pos2::new(cc.x + arm, cc.y + arm),
+        ],
+        Stroke::new(stroke_w, close_col),
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(cc.x + arm, cc.y - arm),
+            Pos2::new(cc.x - arm, cc.y + arm),
+        ],
+        Stroke::new(stroke_w, close_col),
+    );
+
+    let close = close_resp.clicked();
+    (!close && body_resp.clicked(), close)
+}
+
+/// Where the tabs are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabSide {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl TabSide {
+    pub const ALL: [(Self, &'static str, &'static str); 4] = [
+        (Self::Top, "top", "Top"),
+        (Self::Bottom, "bottom", "Bottom"),
+        (Self::Left, "left", "Left"),
+        (Self::Right, "right", "Right"),
+    ];
+
+    /// Unknown values fall back to the top.
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        Self::ALL
+            .iter()
+            .find(|(_, key, _)| *key == value)
+            .map_or(Self::Top, |(side, _, _)| *side)
+    }
+}
+
+const SIDE_TABS_W: f32 = 200.0;
+
+/// The tab strip when it is not in the top ribbon. Call after the ribbon so it takes its edge.
+pub fn show_tab_strip(
+    ctx: &egui::Context,
+    side: TabSide,
+    p: &UiPalette,
+    icon_atlas: &IconAtlas,
+    tabs: &[TabChipModel<'_>],
+) -> Option<TopRibbonAction> {
+    let frame = Frame::new().fill(p.bg2_32()).inner_margin(Margin::ZERO);
+    let tab_h = DesignTokens::TOP_RIBBON_H;
+    let mut action = None;
+    let mut strip = |ui: &mut egui::Ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let vertical = matches!(side, TabSide::Left | TabSide::Right);
+        let size = if vertical {
+            Vec2::new(SIDE_TABS_W, tab_h)
+        } else {
+            let count = tabs.len().max(1) as f32;
+            Vec2::new((ui.available_width() / count).clamp(92.0, 195.0), tab_h)
+        };
+        let mut list = |ui: &mut egui::Ui| {
+            for (idx, tab) in tabs.iter().enumerate() {
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                match draw_tab(ui, rect, idx, tab, p, icon_atlas) {
+                    (_, true) => action = Some(TopRibbonAction::CloseTab(idx)),
+                    (true, false) => action = Some(TopRibbonAction::SelectTab(idx)),
+                    (false, false) => {}
+                }
+            }
+        };
+        if vertical {
+            ScrollArea::vertical().show(ui, |ui| ui.vertical(&mut list));
+        } else {
+            ScrollArea::horizontal().show(ui, |ui| ui.horizontal(&mut list));
+        }
+    };
+    match side {
+        TabSide::Top => {}
+        TabSide::Bottom => {
+            egui::TopBottomPanel::bottom("oxidite-tabs-bottom")
+                .exact_height(tab_h)
+                .frame(frame)
+                .show(ctx, &mut strip);
+        }
+        TabSide::Left => {
+            egui::SidePanel::left("oxidite-tabs-left")
+                .exact_width(SIDE_TABS_W)
+                .resizable(false)
+                .frame(frame)
+                .show(ctx, &mut strip);
+        }
+        TabSide::Right => {
+            egui::SidePanel::right("oxidite-tabs-right")
+                .exact_width(SIDE_TABS_W)
+                .resizable(false)
+                .frame(frame)
+                .show(ctx, &mut strip);
+        }
+    }
+    action
+}
+
 fn show_tabbar_contents(
     ui: &mut egui::Ui,
     rest_rect: Rect,
@@ -214,7 +440,9 @@ fn show_tabbar_contents(
                 |ui| {
                     ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    if model.always_show_tabs || model.tabs.len() > 1 {
+                    if model.tab_side == TabSide::Top
+                        && (model.always_show_tabs || model.tabs.len() > 1)
+                    {
                         let mut switch_to = None;
                         let mut close_idx = None;
                         let n_tabs = model.tabs.len().max(1) as f32;
@@ -234,194 +462,15 @@ fn show_tabbar_contents(
                                         ui.horizontal_centered(|ui| {
                                             ui.spacing_mut().item_spacing.x = 0.0;
                                             for (idx, tab) in model.tabs.iter().enumerate() {
-                                                let bar_col = match tab.link {
-                                                    LinkState::Connected => p.acc32(),
-                                                    LinkState::Retrying { .. }
-                                                    | LinkState::Connecting => p.warn32(),
-                                                    LinkState::AuthRequired | LinkState::Closed => {
-                                                        p.delbar32()
-                                                    }
-                                                };
                                                 let (t_rect, _) = ui.allocate_exact_size(
                                                     Vec2::new(tab_w, DesignTokens::TOP_RIBBON_H),
                                                     Sense::hover(),
                                                 );
-
-                                                let body_r = Rect::from_min_max(
-                                                    t_rect.min,
-                                                    Pos2::new(
-                                                        t_rect.right() - 28.0,
-                                                        t_rect.bottom(),
-                                                    ),
-                                                );
-                                                let body_resp = ui.interact(
-                                                    body_r,
-                                                    ui.id().with(("tab_btn", idx)),
-                                                    Sense::click(),
-                                                );
-                                                let close_r = Rect::from_center_size(
-                                                    Pos2::new(
-                                                        t_rect.right() - 15.0,
-                                                        t_rect.center().y,
-                                                    ),
-                                                    Vec2::splat(22.0),
-                                                );
-                                                let close_resp = ui.interact(
-                                                    close_r,
-                                                    ui.id().with(("tab_close", idx)),
-                                                    Sense::click(),
-                                                );
-
-                                                if tab.is_active {
-                                                    ui.painter().rect_filled(t_rect, 0, p.bg32());
-                                                    ui.painter().rect_filled(
-                                                        Rect::from_min_size(
-                                                            Pos2::new(
-                                                                t_rect.left(),
-                                                                t_rect.bottom() - 3.0,
-                                                            ),
-                                                            Vec2::new(t_rect.width(), 3.0),
-                                                        ),
-                                                        0,
-                                                        bar_col,
-                                                    );
-                                                } else if body_resp.hovered()
-                                                    || close_resp.hovered()
-                                                {
-                                                    ui.painter().rect_filled(t_rect, 0, p.bg3_32());
-                                                }
-                                                design_system::hairline_v(
-                                                    ui.painter(),
-                                                    t_rect.right(),
-                                                    t_rect.top(),
-                                                    t_rect.bottom(),
-                                                    p,
-                                                );
-
-                                                let badge_r = Rect::from_center_size(
-                                                    Pos2::new(
-                                                        t_rect.left() + 18.0,
-                                                        t_rect.center().y,
-                                                    ),
-                                                    Vec2::splat(16.0),
-                                                );
-                                                icons::draw_agent_badge(
-                                                    ui.painter(),
-                                                    badge_r,
-                                                    icon_atlas,
-                                                    tab.active_agent,
-                                                    tab.shell_kind,
-                                                    tab.is_ssh,
-                                                    p,
-                                                );
-
-                                                if let Some(alert) = tab.alert {
-                                                    ui.painter().circle_filled(
-                                                        Pos2::new(
-                                                            close_r.left() - 5.0,
-                                                            t_rect.center().y,
-                                                        ),
-                                                        3.0,
-                                                        match alert {
-                                                            TabAlert::Bell => p.warn32(),
-                                                            TabAlert::Output => p.acc2_32(),
-                                                        },
-                                                    );
-                                                }
-                                                if let Some(progress) = tab.progress {
-                                                    draw_tab_progress(
-                                                        ui.painter(),
-                                                        t_rect,
-                                                        progress,
-                                                        p,
-                                                    );
-                                                }
-
-                                                let txt_r = Rect::from_min_max(
-                                                    Pos2::new(badge_r.right() + 6.0, t_rect.top()),
-                                                    Pos2::new(
-                                                        close_r.left()
-                                                            - if tab.alert.is_some() {
-                                                                12.0
-                                                            } else {
-                                                                4.0
-                                                            },
-                                                        t_rect.bottom(),
-                                                    ),
-                                                );
-                                                let tab_font = if tab.is_active {
-                                                    theme_sync::font_bold(13.0)
-                                                } else {
-                                                    egui::FontId::proportional(13.0)
-                                                };
-                                                let shown_title = fit_text_width(
-                                                    ui,
-                                                    tab.title,
-                                                    &tab_font,
-                                                    txt_r.width(),
-                                                );
-                                                ui.painter().with_clip_rect(txt_r).text(
-                                                    Pos2::new(txt_r.left(), t_rect.center().y),
-                                                    egui::Align2::LEFT_CENTER,
-                                                    shown_title,
-                                                    tab_font,
-                                                    if tab.is_active {
-                                                        p.fg32()
-                                                    } else {
-                                                        p.mute32()
-                                                    },
-                                                );
-
-                                                if close_resp.hovered() {
-                                                    ui.painter().rect_filled(
-                                                        close_r,
-                                                        CornerRadius::same(5),
-                                                        p.bg3_32(),
-                                                    );
-                                                }
-                                                let fg = p.fg32();
-                                                let close_col = if close_resp.hovered() {
-                                                    fg
-                                                } else if tab.is_active {
-                                                    Color32::from_rgba_unmultiplied(
-                                                        fg.r(),
-                                                        fg.g(),
-                                                        fg.b(),
-                                                        215,
-                                                    )
-                                                } else {
-                                                    Color32::from_rgba_unmultiplied(
-                                                        fg.r(),
-                                                        fg.g(),
-                                                        fg.b(),
-                                                        145,
-                                                    )
-                                                };
-                                                let cc = close_r.center();
-                                                let arm = 4.2_f32;
-                                                let stroke_w = if close_resp.hovered() {
-                                                    1.9_f32
-                                                } else {
-                                                    1.65_f32
-                                                };
-                                                ui.painter().line_segment(
-                                                    [
-                                                        Pos2::new(cc.x - arm, cc.y - arm),
-                                                        Pos2::new(cc.x + arm, cc.y + arm),
-                                                    ],
-                                                    Stroke::new(stroke_w, close_col),
-                                                );
-                                                ui.painter().line_segment(
-                                                    [
-                                                        Pos2::new(cc.x + arm, cc.y - arm),
-                                                        Pos2::new(cc.x - arm, cc.y + arm),
-                                                    ],
-                                                    Stroke::new(stroke_w, close_col),
-                                                );
-
-                                                if close_resp.clicked() {
+                                                let (switch, close) =
+                                                    draw_tab(ui, t_rect, idx, tab, p, icon_atlas);
+                                                if close {
                                                     close_idx = Some(idx);
-                                                } else if body_resp.clicked() {
+                                                } else if switch {
                                                     switch_to = Some(idx);
                                                 }
                                             }

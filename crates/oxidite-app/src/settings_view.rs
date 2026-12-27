@@ -7,6 +7,7 @@ use crate::host_control::{
 };
 use crate::icons::{self, IconName};
 use crate::theme_sync::{DesktopPrefs, to_color32};
+use crate::top_ribbon::TabSide;
 use crate::web_themes::{self, ALL_PALETTES, UiPalette};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, ScrollArea,
@@ -1629,6 +1630,34 @@ fn show_appearance_cards(
         "Display the welcome banner, quick commands, and repo summary inside panes.",
         96.0,
         |ui| pill_toggle(ui, p, &mut prefs.show_project_banner),
+    );
+    changed |= setting_card(
+        ui,
+        p,
+        "Tab bar position",
+        "Which edge of the window the tabs sit on.",
+        176.0,
+        |ui| {
+            let mut c = false;
+            let current = TabSide::parse(&prefs.tab_position);
+            egui::ComboBox::from_id_salt("set-tab-side")
+                .width(170.0)
+                .selected_text(
+                    TabSide::ALL
+                        .iter()
+                        .find(|(side, _, _)| *side == current)
+                        .map_or("Top", |(_, _, label)| *label),
+                )
+                .show_ui(ui, |ui| {
+                    for (side, key, label) in TabSide::ALL {
+                        if ui.selectable_label(side == current, label).clicked() {
+                            prefs.tab_position = key.to_string();
+                            c = true;
+                        }
+                    }
+                });
+            c
+        },
     );
     changed |= setting_card(
         ui,

@@ -21,7 +21,7 @@ use crate::split_tree::{DividerRect, PaneId, SplitAxis, SplitNode};
 use crate::ssh_modal::{NewSessionModalState, NewSessionRequest};
 use crate::terminal_view::{TerminalCanvas, TerminalRenderOpts};
 use crate::theme_sync::{self, DesktopPrefs};
-use crate::top_ribbon::{self, TabAlert, TabChipModel, TopRibbonAction, TopRibbonModel};
+use crate::top_ribbon::{self, TabAlert, TabChipModel, TabSide, TopRibbonAction, TopRibbonModel};
 use crate::web_themes::{self, ALL_PALETTES, UiPalette};
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Pos2,
@@ -2878,7 +2878,12 @@ impl OxiditeApp {
             .tabs
             .get(self.core.active_tab)
             .is_some_and(|t| t.tree.leaf_count() > 1);
+        let tab_side = TabSide::parse(&self.prefs.tab_position);
+        let strip_action = (tab_side != TabSide::Top
+            && (self.prefs.always_show_tabs || tab_chips.len() > 1))
+            .then_some(tab_side);
         let mut model = TopRibbonModel {
+            tab_side,
             show_sidebar: self.core.show_sidebar,
             focus_mode: self.core.focus_mode,
             settings_open: self.settings.open,
@@ -2898,9 +2903,12 @@ impl OxiditeApp {
             rib_more_open: &mut self.rib_more_open,
             profile_menu_open: &mut self.profile_menu_open,
         };
-        let Some(act) =
-            top_ribbon::show_top_ribbon(ctx, p, &self.icon_atlas, &self.setting_tex, &mut model)
-        else {
+        let ribbon_action =
+            top_ribbon::show_top_ribbon(ctx, p, &self.icon_atlas, &self.setting_tex, &mut model);
+        let strip_action = strip_action.and_then(|side| {
+            top_ribbon::show_tab_strip(ctx, side, p, &self.icon_atlas, &tab_chips)
+        });
+        let Some(act) = ribbon_action.or(strip_action) else {
             return;
         };
         match act {

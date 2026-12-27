@@ -28,6 +28,7 @@ pub struct UserSettings {
     pub tab_width_mode: String,
     pub tab_spacing: u16,
     pub new_tab_position: String,
+    pub tab_position: String,
     pub always_show_tabs: bool,
     pub use_active_title: bool,
     pub pane_animations: bool,
@@ -58,6 +59,7 @@ impl Default for UserSettings {
             tab_width_mode: "equal".to_string(),
             tab_spacing: 6,
             new_tab_position: "afterLast".to_string(),
+            tab_position: "top".to_string(),
             always_show_tabs: true,
             use_active_title: true,
             pane_animations: true,
@@ -116,6 +118,9 @@ impl UserSettings {
             self.new_tab_position = "afterLast".to_string();
         }
         self.tab_spacing = self.tab_spacing.clamp(2, 16);
+        if !["top", "bottom", "left", "right"].contains(&self.tab_position.as_str()) {
+            self.tab_position = "top".to_string();
+        }
         // Safe Unicode scalar boundary truncation (never panics on multi-byte UTF-8)
         if self.word_delimiters.chars().count() > 128 {
             self.word_delimiters = self.word_delimiters.chars().take(128).collect();

@@ -21,6 +21,7 @@ pub struct DesktopPrefs {
     pub sync_with_os: bool,
     pub dim_inactive_panes: bool,
     pub new_tab_position: String,
+    pub tab_position: String,
     pub always_show_tabs: bool,
     pub use_active_title: bool,
     pub tab_width_mode: String,
@@ -51,6 +52,7 @@ impl Default for DesktopPrefs {
             sync_with_os: false,
             dim_inactive_panes: false,
             new_tab_position: "afterLast".to_string(),
+            tab_position: "top".to_string(),
             always_show_tabs: true,
             use_active_title: true,
             tab_width_mode: "equal".to_string(),
@@ -133,6 +135,7 @@ impl DesktopPrefs {
             tab_width_mode: self.tab_width_mode.clone(),
             tab_spacing: self.tab_spacing,
             new_tab_position: self.new_tab_position.clone(),
+            tab_position: self.tab_position.clone(),
             always_show_tabs: self.always_show_tabs,
             use_active_title: self.use_active_title,
             pane_animations: self.pane_animations,
@@ -162,6 +165,7 @@ impl DesktopPrefs {
         self.tab_width_mode = dto.tab_width_mode.clone();
         self.tab_spacing = dto.tab_spacing;
         self.new_tab_position = dto.new_tab_position.clone();
+        self.tab_position = dto.tab_position.clone();
         self.always_show_tabs = dto.always_show_tabs;
         self.use_active_title = dto.use_active_title;
         self.pane_animations = dto.pane_animations;
