@@ -37,6 +37,10 @@ pub struct StyledSpan {
 pub struct RenderedLine {
     pub plain: String,
     pub spans: Vec<StyledSpan>,
+    /// Columns used by the row.
+    pub width: usize,
+    /// The row is full, so the next one may be the same line wrapped.
+    pub wraps: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -228,24 +232,75 @@ fn extract_row_lines(
         out.push(RenderedLine {
             plain: plain.trim_end().to_string(),
             spans,
+            width: len,
+            wraps: len >= grid.cols,
         });
     }
     out
+}
+
+fn looks_like_prompt_start(row: &str) -> bool {
+    let row = row.trim_start();
+    row.starts_with("PS ") || (row.contains('@') && row.contains(':'))
+}
+
+/// Extracts a block's rows, starting at the top of a prompt that wrapped above its first row.
+fn extract_block_rows(canvas: &TerminalCanvas, start: usize, end: usize) -> Vec<RenderedLine> {
+    let back = start.min(4);
+    let mut lines = extract_row_lines(canvas, start - back, end);
+    let mut first = back.min(lines.len());
+    let mut probe = first;
+    while probe > 0 && lines[probe - 1].wraps {
+        probe -= 1;
+        if looks_like_prompt_start(&lines[probe].plain) {
+            first = probe;
+            break;
+        }
+    }
+    lines.drain(..first);
+    lines
+}
+
+/// Whether the cursor waits just after a shell prompt, which means the last command has ended.
+/// The cursor position keeps progress output such as `user@host: 50%` from counting.
+fn back_at_prompt(lines: &[RenderedLine], cursor_col: usize) -> bool {
+    let Some(last) = lines.last() else {
+        return false;
+    };
+    let mut start = lines.len() - 1;
+    while start > 0 && lines[start - 1].wraps {
+        start -= 1;
+    }
+    let joined: String = lines[start..].iter().map(|l| l.plain.as_str()).collect();
+    cursor_col == last.width + 1 && is_prompt_line(&joined)
 }
 
 #[must_use]
 pub fn filter_block_lines(lines: Vec<RenderedLine>, sent_cmd: Option<&str>) -> Vec<RenderedLine> {
     let mut skipped_echo = false;
     let mut kept: VecDeque<RenderedLine> = VecDeque::new();
-    for line in lines {
-        if is_prompt_line(&line.plain) {
+    let mut i = 0;
+    while i < lines.len() {
+        // In a narrow pane the prompt and echoed command wrap, so test the rejoined line.
+        let mut end = i + 1;
+        let mut joined = lines[i].plain.clone();
+        if looks_like_prompt_start(&joined) {
+            while end < lines.len() && lines[end - 1].wraps {
+                joined.push_str(&lines[end].plain);
+                end += 1;
+            }
+        }
+        if is_prompt_line(&joined) {
+            i = end;
             continue;
         }
-        if !skipped_echo && is_echoed_command_line(&line.plain, sent_cmd) {
+        if !skipped_echo && is_echoed_command_line(&joined, sent_cmd) {
             skipped_echo = true;
+            i = end;
             continue;
         }
-        kept.push_back(line);
+        kept.push_back(lines[i].clone());
+        i += 1;
     }
     while kept.front().is_some_and(|l| l.plain.trim().is_empty()) {
         kept.pop_front();
@@ -370,7 +425,11 @@ impl CommandBlockList {
             active.start_abs_row = canvas.terminal.grid.scrollback_len();
         }
 
-        let raw = extract_row_lines(canvas, active.start_abs_row, end_abs);
+        let raw = extract_block_rows(canvas, active.start_abs_row, end_abs);
+        // A finished block is frozen, so a later resize cannot rewrite it from cut-off rows.
+        active.frozen = active.cmd.is_some()
+            && end_abs > active.start_abs_row
+            && back_at_prompt(&raw, canvas.terminal.grid.cursor.col);
         let filtered = filter_block_lines(raw, active.cmd.as_deref());
         let total = filtered.len();
         let (omitted, visible) = if total > MAX_LINES_PER_BLOCK {
@@ -697,6 +756,8 @@ mod tests {
         let mk = |s: &str| RenderedLine {
             plain: s.to_string(),
             spans: vec![],
+            width: s.len(),
+            wraps: false,
         };
         let lines = vec![
             mk("akash@host:~/Projects$ ls"),
@@ -706,5 +767,51 @@ mod tests {
         let out = filter_block_lines(lines, Some("ls"));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].plain, "Oxidite  daVinci");
+    }
+
+    fn meta() -> BlockMeta {
+        BlockMeta {
+            folder: None,
+            branch: None,
+            files: 0,
+            add: 0,
+            del: 0,
+        }
+    }
+
+    fn output(blocks: &CommandBlockList) -> Vec<&str> {
+        blocks.entries[0]
+            .lines
+            .iter()
+            .map(|l| l.plain.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_finished_block_survives_a_narrower_pane() {
+        let mut canvas = TerminalCanvas::new(80, 24);
+        let mut blocks = CommandBlockList::default();
+        canvas.feed_bytes(b"root@vm:/a/very/long/folder# ");
+        blocks.start_command("ls".into(), meta(), &canvas);
+        canvas.feed_bytes(b"ls\r\na.txt\r\nroot@vm:/a/very/long/folder# ");
+        blocks.sync_from_terminal(&canvas);
+        // The shell redraws its prompt, now wrapped, after the resize.
+        canvas.sync_grid_size(oxidite_proto::TermSize { cols: 20, rows: 24 });
+        canvas.feed_bytes(b"\r\nroot@vm:/a/very/long/folder# ");
+        blocks.sync_from_terminal(&canvas);
+        assert_eq!(output(&blocks), ["a.txt"]);
+    }
+
+    #[test]
+    fn a_wrapped_prompt_is_not_output() {
+        let mut canvas = TerminalCanvas::new(20, 24);
+        let mut blocks = CommandBlockList::default();
+        canvas.feed_bytes(b"root@vm:/a/very/long/folder# ");
+        // The command starts on the wrapped prompt's second row.
+        blocks.start_command("ls".into(), meta(), &canvas);
+        canvas.feed_bytes(b"ls\r\na.txt\r\nroot@vm:/a/very/long/folder# ");
+        blocks.sync_from_terminal(&canvas);
+        assert!(blocks.entries[0].frozen);
+        assert_eq!(output(&blocks), ["a.txt"]);
     }
 }
