@@ -730,6 +730,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         active_agent: None,
                         shell_kind: Some("zsh"),
                         is_ssh: false,
+                        alert: None,
+                        progress: None,
                     },
                     TabChipModel {
                         title: "prod-web-01",
@@ -738,6 +740,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         active_agent: Some("claude"),
                         shell_kind: None,
                         is_ssh: true,
+                        alert: None,
+                        progress: None,
                     },
                 ];
                 let mut prof_menu = false;
@@ -893,6 +897,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     active_agent: None,
                     shell_kind: Some("bash"),
                     is_ssh: false,
+                    alert: None,
+                    progress: None,
                 }];
                 let mut prof_menu = false;
                 let mut model = TopRibbonModel {
@@ -1030,6 +1036,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     active_agent: None,
                     shell_kind: Some("zsh"),
                     is_ssh: false,
+                    alert: None,
+                    progress: None,
                 }];
                 let mut model = TopRibbonModel {
                     show_sidebar: false,
@@ -1158,6 +1166,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     active_agent: None,
                     shell_kind: Some("ubuntu"),
                     is_ssh: false,
+                    alert: None,
+                    progress: None,
                 }];
                 let mut model = TopRibbonModel {
                     show_sidebar: false,

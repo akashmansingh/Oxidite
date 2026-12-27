@@ -18,6 +18,15 @@ pub struct TabChipModel<'a> {
     pub active_agent: Option<&'a str>,
     pub shell_kind: Option<&'a str>,
     pub is_ssh: bool,
+    pub alert: Option<TabAlert>,
+    pub progress: Option<oxidite_vt::terminal::Progress>,
+}
+
+/// Something happened in a tab that is not on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TabAlert {
+    Output,
+    Bell,
 }
 
 pub struct TopRibbonModel<'a> {
@@ -150,6 +159,27 @@ pub fn show_top_ribbon(
             });
         });
     action
+}
+
+/// A bar along the tab's top edge; the bottom edge is reserved for the active tab.
+fn draw_tab_progress(
+    painter: &egui::Painter,
+    tab: Rect,
+    progress: oxidite_vt::terminal::Progress,
+    p: &UiPalette,
+) {
+    use oxidite_vt::terminal::ProgressKind;
+    let (color, fraction) = match progress.kind {
+        ProgressKind::Normal => (p.acc2_32(), f32::from(progress.percent) / 100.0),
+        ProgressKind::Error => (p.delbar32(), f32::from(progress.percent.max(5)) / 100.0),
+        ProgressKind::Paused => (p.warn32(), f32::from(progress.percent) / 100.0),
+        ProgressKind::Indeterminate => (p.acc2_32().gamma_multiply(0.55), 1.0),
+    };
+    painter.rect_filled(
+        Rect::from_min_size(tab.min, Vec2::new(tab.width() * fraction, 3.0)),
+        0,
+        color,
+    );
 }
 
 fn show_tabbar_contents(
@@ -285,10 +315,37 @@ fn show_tabbar_contents(
                                                     p,
                                                 );
 
+                                                if let Some(alert) = tab.alert {
+                                                    ui.painter().circle_filled(
+                                                        Pos2::new(
+                                                            close_r.left() - 5.0,
+                                                            t_rect.center().y,
+                                                        ),
+                                                        3.0,
+                                                        match alert {
+                                                            TabAlert::Bell => p.warn32(),
+                                                            TabAlert::Output => p.acc2_32(),
+                                                        },
+                                                    );
+                                                }
+                                                if let Some(progress) = tab.progress {
+                                                    draw_tab_progress(
+                                                        ui.painter(),
+                                                        t_rect,
+                                                        progress,
+                                                        p,
+                                                    );
+                                                }
+
                                                 let txt_r = Rect::from_min_max(
                                                     Pos2::new(badge_r.right() + 6.0, t_rect.top()),
                                                     Pos2::new(
-                                                        close_r.left() - 4.0,
+                                                        close_r.left()
+                                                            - if tab.alert.is_some() {
+                                                                12.0
+                                                            } else {
+                                                                4.0
+                                                            },
                                                         t_rect.bottom(),
                                                     ),
                                                 );

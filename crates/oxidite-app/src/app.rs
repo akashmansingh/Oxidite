@@ -20,7 +20,7 @@ use crate::split_tree::{DividerRect, PaneId, SplitAxis, SplitNode};
 use crate::ssh_modal::{NewSessionModalState, NewSessionRequest};
 use crate::terminal_view::{TerminalCanvas, TerminalRenderOpts};
 use crate::theme_sync::{self, DesktopPrefs};
-use crate::top_ribbon::{self, TabChipModel, TopRibbonAction, TopRibbonModel};
+use crate::top_ribbon::{self, TabAlert, TabChipModel, TopRibbonAction, TopRibbonModel};
 use crate::web_themes::{self, ALL_PALETTES, UiPalette};
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Pos2,
@@ -77,6 +77,11 @@ struct PaneState {
     last_scanned_cwd: Option<String>,
     banner_dismissed: bool,
     pending_startup_cmd: Option<String>,
+    alert: Option<TabAlert>,
+    seen_bells: u64,
+    /// A bell not yet passed on to the window manager.
+    rang: bool,
+    created_at: Instant,
 }
 
 enum AppMsg {
@@ -392,6 +397,10 @@ impl OxiditeApp {
                 last_scanned_cwd: None,
                 banner_dismissed: false,
                 pending_startup_cmd: None,
+                alert: None,
+                seen_bells: 0,
+                rang: false,
+                created_at: Instant::now(),
             },
         );
         Some(pane_id)
@@ -699,6 +708,29 @@ impl OxiditeApp {
             },
             &label,
         );
+    }
+
+    /// Clears markers on the visible tab and flashes the taskbar for a bell while unfocused.
+    fn update_tab_alerts(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.focused);
+        let mut rang = false;
+        for pane in self.panes.values_mut() {
+            rang |= std::mem::take(&mut pane.rang);
+        }
+        if rang && !focused {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+        let mut visible = Vec::new();
+        if let Some(tab) = self.core.tabs.get(self.core.active_tab) {
+            tab.tree.collect_leaves(&mut visible);
+        }
+        for id in visible {
+            if let Some(pane) = self.panes.get_mut(&id) {
+                pane.alert = None;
+            }
+        }
     }
 
     fn broadcasting(&self) -> bool {
@@ -1601,6 +1633,23 @@ fn infer_shell_kind_from_id(id: &str, profiles: &[ShellProfileInfo]) -> Option<S
     None
 }
 
+/// Marks a pane that printed or rang. The first seconds after attaching are replay and prompt.
+fn note_activity(pane: &mut PaneState) {
+    let bells = pane.canvas.terminal.bell_count;
+    let rang = bells != pane.seen_bells;
+    pane.seen_bells = bells;
+    if pane.created_at.elapsed() < Duration::from_secs(3) {
+        return;
+    }
+    let alert = if rang {
+        pane.rang = true;
+        TabAlert::Bell
+    } else {
+        TabAlert::Output
+    };
+    pane.alert = pane.alert.max(Some(alert));
+}
+
 fn apply_session_event(pane: &mut PaneState, event: SessionEvent) {
     match event {
         SessionEvent::LinkChanged(link) => {
@@ -1625,6 +1674,8 @@ fn apply_session_event(pane: &mut PaneState, event: SessionEvent) {
             pane.bytes_rx = pane.bytes_rx.saturating_add(bytes.len() as u64);
             pane.canvas.feed_bytes(&bytes);
             pane.blocks.sync_from_terminal(&pane.canvas);
+            // Bells replayed from history are not news.
+            pane.seen_bells = pane.canvas.terminal.bell_count;
         }
         SessionEvent::Output { bytes, .. } => {
             pane.bytes_rx = pane.bytes_rx.saturating_add(bytes.len() as u64);
@@ -1633,6 +1684,7 @@ fn apply_session_event(pane: &mut PaneState, event: SessionEvent) {
             if pane.active_agent.is_none() && !pane.canvas.terminal.title.trim().is_empty() {
                 pane.title = pane.canvas.terminal.title.clone();
             }
+            note_activity(pane);
         }
         SessionEvent::State(state) => pane.session_state = state,
         SessionEvent::Title(title) => {
@@ -1740,6 +1792,7 @@ impl eframe::App for OxiditeApp {
         overlays::handle_borderless_window_resize(ctx);
         self.drain_messages();
         self.handle_shortcuts_and_input(ctx);
+        self.update_tab_alerts(ctx);
         // Reset after shortcut/input checks so widgets rendered this frame recompute focus cleanly.
         self.text_input_focused = false;
 
@@ -2579,6 +2632,8 @@ impl OxiditeApp {
             .enumerate()
             .map(|(idx, tab)| {
                 let fp = self.panes.get(&tab.focused_pane);
+                let mut leaves = Vec::new();
+                tab.tree.collect_leaves(&mut leaves);
                 let title = if self.prefs.use_active_title {
                     fp.map_or("shell", |pane| pane.title.as_str())
                 } else {
@@ -2591,6 +2646,15 @@ impl OxiditeApp {
                     active_agent: fp.and_then(|pane| pane.active_agent.as_deref()),
                     shell_kind: fp.and_then(|pane| pane.shell_kind.as_deref()),
                     is_ssh: fp.is_some_and(|pane| pane.is_ssh),
+                    alert: leaves
+                        .iter()
+                        .filter_map(|id| self.panes.get(id).and_then(|pane| pane.alert))
+                        .max(),
+                    progress: leaves.iter().find_map(|id| {
+                        self.panes
+                            .get(id)
+                            .and_then(|pane| pane.canvas.terminal.progress)
+                    }),
                 }
             })
             .collect();

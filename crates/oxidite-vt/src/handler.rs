@@ -154,6 +154,9 @@ pub trait Handler {
     /// Sets the current working directory from an OSC 7 escape sequence.
     fn set_working_directory(&mut self, _uri: &str) {}
 
+    /// `OSC 9;4`: taskbar-style progress. State 0 clears it.
+    fn set_progress(&mut self, _state: u8, _percent: u8) {}
+
     /// Marks the start of a shell command prompt (`OSC 133 ; A`).
     fn shell_prompt_start(&mut self) {}
 

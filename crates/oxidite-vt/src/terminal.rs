@@ -62,6 +62,21 @@ impl Default for Modes {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressKind {
+    Normal,
+    Error,
+    Indeterminate,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub kind: ProgressKind,
+    /// `0..=100`; meaningless while indeterminate.
+    pub percent: u8,
+}
+
 /// Full terminal state owning grid storage, alternate buffer, modes, and title.
 #[derive(Debug, Clone)]
 pub struct Terminal {
@@ -83,6 +98,8 @@ pub struct Terminal {
     pub cwd: Option<std::path::PathBuf>,
     /// Number of bell events received.
     pub bell_count: u64,
+    /// Progress last reported through `OSC 9;4`, until cleared or the next prompt.
+    pub progress: Option<Progress>,
     /// Flags marking which visible rows need redrawing.
     pub dirty_rows: Vec<bool>,
     /// Whether the cursor is currently configured to blink.
@@ -158,6 +175,7 @@ impl Terminal {
             attrs: Attrs::empty(),
             cwd: None,
             bell_count: 0,
+            progress: None,
             dirty_rows: vec![true; actual_rows],
             cursor_blinking: true,
             command_state: CommandState::default(),
@@ -419,6 +437,20 @@ impl Handler for Terminal {
         }
     }
 
+    fn set_progress(&mut self, state: u8, percent: u8) {
+        let kind = match state {
+            1 => ProgressKind::Normal,
+            2 => ProgressKind::Error,
+            3 => ProgressKind::Indeterminate,
+            4 => ProgressKind::Paused,
+            _ => {
+                self.progress = None;
+                return;
+            }
+        };
+        self.progress = Some(Progress { kind, percent });
+    }
+
     /// Sets the current working directory from an OSC 7 or OSC 9;9 sequence.
     ///
     /// Security: Rejects remote `file://<remote-host>/...` URIs and UNC paths (`\\...`, `//...`)
@@ -572,6 +604,7 @@ impl Handler for Terminal {
     /// Marks the start of a command prompt (`OSC 133 ; A`).
     fn shell_prompt_start(&mut self) {
         const MAX_COMMAND_MARKERS: usize = 512;
+        self.progress = None;
         if let Some(mut prev) = self.active_command.take() {
             if prev.end_line.is_none() {
                 prev.end_line = Some(self.current_abs_line());
@@ -1059,5 +1092,21 @@ mod tests {
             .map(|c| c.ch)
             .collect();
         assert_eq!(r3, "Prev");
+    }
+
+    #[test]
+    fn osc_9_4_progress_is_set_and_cleared() {
+        let mut term = Terminal::new(20, 5);
+        let mut parser = crate::parser::Parser::new();
+        parser.advance(&mut term, b"\x1b]9;4;1;40\x07");
+        assert_eq!(
+            term.progress,
+            Some(Progress {
+                kind: ProgressKind::Normal,
+                percent: 40
+            })
+        );
+        parser.advance(&mut term, b"\x1b]9;4;0\x07");
+        assert_eq!(term.progress, None);
     }
 }

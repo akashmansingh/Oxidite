@@ -91,6 +91,19 @@ impl vte::Perform for Dispatcher<'_> {
             let path_bytes = params[2..].join(&b';');
             let path = String::from_utf8_lossy(&path_bytes);
             self.handler.set_working_directory(&path);
+        } else if matches!(params.first().copied(), Some(b"9"))
+            && matches!(params.get(1).copied(), Some(b"4"))
+        {
+            let number = |idx: usize| {
+                params
+                    .get(idx)
+                    .and_then(|p| std::str::from_utf8(p).ok())
+                    .and_then(|p| p.parse::<u8>().ok())
+            };
+            if let Some(state) = number(2) {
+                self.handler
+                    .set_progress(state, number(3).unwrap_or(0).min(100));
+            }
         } else if matches!(params.first().copied(), Some(b"133")) && params.len() > 1 {
             match params[1] {
                 b"A" => self.handler.shell_prompt_start(),
