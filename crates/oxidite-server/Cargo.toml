@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 oxidite-pty = { path = "../oxidite-pty" }
+oxidite-theme = { path = "../oxidite-theme", default-features = false }
 oxidite-proto = { path = "../oxidite-proto" }
 oxidite-session = { path = "../oxidite-session" }
 oxidite-ssh = { path = "../oxidite-ssh" }

@@ -1302,6 +1302,22 @@ pub fn shell_kind_from_program(program: &str) -> Option<&'static str> {
     }
 }
 
+/// `wsl.exe` forwards only the variables named in `WSLENV`, so the color capability has to be
+/// listed there or programs inside the distro fall back to 256 colors.
+fn wslenv_with_color(existing: Option<&str>) -> String {
+    let mut entries: Vec<&str> = existing
+        .unwrap_or_default()
+        .split(':')
+        .filter(|e| !e.is_empty())
+        .collect();
+    for name in ["COLORTERM", "TERM_PROGRAM"] {
+        if !entries.iter().any(|e| e.split('/').next() == Some(name)) {
+            entries.push(name);
+        }
+    }
+    entries.join(":")
+}
+
 /// Spawns a shell on a PTY with the given size.
 pub fn spawn(cmd: ShellCommand, size: PtySize) -> Result<(PtyWriter, PtyReader), PtyError> {
     spawn_in_directory(cmd, size, None)
@@ -1335,6 +1351,10 @@ pub fn spawn_in_directory(
     builder.env("COLORTERM", "truecolor");
     builder.env("TERM_PROGRAM", "Oxidite");
     builder.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+    if cfg!(windows) {
+        let existing = std::env::var("WSLENV").ok();
+        builder.env("WSLENV", wslenv_with_color(existing.as_deref()));
+    }
     #[cfg(windows)]
     {
         // ConPTY and modern PowerShell utilities check for WT_SESSION to activate full VT capabilities.
@@ -1577,6 +1597,15 @@ mod tests {
         assert_eq!(
             shell_kind_from_command(&ShellCommand::new("cmd.exe")),
             Some("cmd")
+        );
+    }
+
+    #[test]
+    fn wslenv_forwards_truecolor_without_clobbering_or_duplicating() {
+        assert_eq!(wslenv_with_color(None), "COLORTERM:TERM_PROGRAM");
+        assert_eq!(
+            wslenv_with_color(Some("FOO/p:COLORTERM/u")),
+            "FOO/p:COLORTERM/u:TERM_PROGRAM"
         );
     }
 }

@@ -3306,6 +3306,7 @@ dependencies = [
  "oxidite-pty",
  "oxidite-session",
  "oxidite-ssh",
+ "oxidite-theme",
  "rand 0.8.8",
  "rustls-pki-types",
  "serde",

@@ -81,23 +81,38 @@ impl Default for UserSettings {
     }
 }
 
+/// Built-in palettes, shipped community schemes, and `user-*` Base16 files that only the
+/// desktop app can see.
+fn is_known_theme(id: &str) -> bool {
+    const BUILT_IN: [&str; 12] = [
+        "onyx",
+        "verdigris",
+        "cuprite",
+        "patina",
+        "dracula",
+        "gruvbox-dark",
+        "nord",
+        "one-dark",
+        "solarized-dark",
+        "solarized-light",
+        "high-contrast-dark",
+        "high-contrast-light",
+    ];
+    let is_user_file = id.len() <= 64
+        && id.strip_prefix("user-").is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+    BUILT_IN.contains(&id)
+        || is_user_file
+        || oxidite_theme::catalog::catalog().iter().any(|s| s.id == id)
+}
+
 impl UserSettings {
     pub fn sanitized(mut self) -> Self {
-        if !matches!(
-            self.theme.as_str(),
-            "onyx"
-                | "verdigris"
-                | "cuprite"
-                | "patina"
-                | "dracula"
-                | "gruvbox-dark"
-                | "nord"
-                | "one-dark"
-                | "solarized-dark"
-                | "solarized-light"
-                | "high-contrast-dark"
-                | "high-contrast-light"
-        ) {
+        if !is_known_theme(&self.theme) {
             self.theme = "onyx".to_string();
         }
         self.font_size = self.font_size.clamp(10, 28);
@@ -305,5 +320,23 @@ mod tests {
         }
         .sanitized();
         assert!((clamped.line_height - 2.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn keeps_community_and_user_themes() {
+        for (theme, kept) in [
+            ("base16-nord", true),
+            ("user-mine", true),
+            ("nord", true),
+            ("user-../x", false),
+            ("nope", false),
+        ] {
+            let s = UserSettings {
+                theme: theme.into(),
+                ..Default::default()
+            }
+            .sanitized();
+            assert_eq!(s.theme == theme, kept, "{theme}");
+        }
     }
 }

@@ -484,6 +484,14 @@ async fn establish_ssh_channel(
     .map_err(|_| "Timed out requesting SSH PTY".to_string())?
     .map_err(|e| format!("Failed to request SSH PTY: {e}"))?;
 
+    // Advertise 24-bit color. Servers that do not `AcceptEnv COLORTERM` ignore the request,
+    // so no reply is asked for and a failure is not fatal.
+    let _ = tokio::time::timeout(
+        SSH_RPC_TIMEOUT,
+        channel.set_env(false, "COLORTERM", "truecolor"),
+    )
+    .await;
+
     match config.multiplexer {
         Multiplexer::Tmux => {
             let cmd = tmux_or_fallback_shell_command(&session_id.to_string());
