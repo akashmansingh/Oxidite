@@ -1,5 +1,8 @@
 //! Color themes, RGB representation, and palette presets.
 
+pub mod base16;
+pub mod catalog;
+
 use std::fmt;
 use std::str::FromStr;
 
