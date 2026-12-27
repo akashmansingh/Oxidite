@@ -12,6 +12,8 @@ mod host_control;
 mod hotkey;
 mod icons;
 mod input;
+mod keybinding_editor;
+mod keymap;
 mod layout;
 mod links;
 mod linux_desktop;

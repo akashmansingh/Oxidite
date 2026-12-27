@@ -11,7 +11,8 @@ use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
 use crate::host_control;
 use crate::hotkey::WindowSummon;
 use crate::icons::{self, IconAtlas, IconName};
-use crate::input::{self, AppAction};
+use crate::input;
+use crate::keymap::{self, AppAction, Chord, Keymap, Matcher};
 use crate::layout::{self, SavedLayout, SavedNode, SavedPane, SshTarget};
 use crate::links;
 use crate::overlays::{self, StatusBarAction, StatusBarModel};
@@ -169,6 +170,7 @@ pub struct OxiditeApp {
     rib_more_open: bool,
     profile_menu_open: bool,
     text_input_focused: bool,
+    chords: Matcher,
     side_w_last: f32,
     chg_w_last: f32,
 
@@ -272,6 +274,7 @@ impl OxiditeApp {
             rib_more_open: false,
             profile_menu_open: false,
             text_input_focused: false,
+            chords: Matcher::default(),
             side_w_last: 240.0,
             chg_w_last: 275.0,
             bootstrap: None,
@@ -1588,11 +1591,39 @@ impl OxiditeApp {
                     pane.canvas.scroll_lines(page);
                 }
             }
+            // Needs the chord that was typed; handled where keys are read.
+            AppAction::SendPrefix => {}
             AppAction::ScrollPageDown => {
                 if let Some(pane) = self.active_pane_mut() {
                     let page = (pane.canvas.terminal.grid.rows / 2).max(1) as isize;
                     pane.canvas.scroll_lines(-page);
                 }
+            }
+        }
+    }
+
+    /// Types a sequence's first chord into the shell, for `Ctrl+A` `Ctrl+A` style bindings.
+    fn send_prefix(&self, chord: Chord) {
+        let modifiers = egui::Modifiers {
+            alt: chord.alt,
+            ctrl: chord.ctrl,
+            shift: chord.shift,
+            mac_cmd: false,
+            command: chord.ctrl,
+        };
+        for pid in self.core.input_targets() {
+            let Some(pane) = self.panes.get(&pid) else {
+                continue;
+            };
+            // Same rules as typing: not into prompts, read-only panes or the composer.
+            if pane.prompt.is_some() || pane.attach_mode == AttachMode::Viewer || !pane.is_raw() {
+                continue;
+            }
+            let app_cursor = pane.canvas.app_cursor_keys();
+            if let Some(bytes) = input::encode_key(chord.key, modifiers, app_cursor)
+                && let Some(ref h) = pane.handle
+            {
+                let _ = h.try_input(bytes);
             }
         }
     }
@@ -1613,38 +1644,39 @@ impl OxiditeApp {
             self.palette.open || self.new_modal.open || self.settings.open || self.help_open;
         let (events, cur_modifiers) = ctx.input(|i| (i.events.clone(), i.modifiers));
 
-        let mut actions = Vec::new();
-        for ev in &events {
-            if let egui::Event::Copy = ev
-                && cur_modifiers.shift
-            {
-                if !any_modal_open {
-                    actions.push(AppAction::CopySelection);
-                }
-                continue;
-            }
-            if let egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } = ev
-                && let Some(act) = input::match_shortcut(*key, *modifiers)
-            {
-                if any_modal_open
-                    && !matches!(
-                        act,
-                        AppAction::ToggleCommandPalette | AppAction::OpenSettings
-                    )
-                {
-                    continue;
-                }
-                actions.push(act);
-            }
+        let now = Instant::now();
+        let timeout = Duration::from_millis(self.prefs.chord_timeout_ms);
+        self.chords.expire(now, timeout);
+        // The keybinding recorder owns the keyboard while it is listening.
+        let (actions, events) = if self.settings.is_recording() {
+            self.chords.reset();
+            (Vec::new(), events)
+        } else {
+            let map = Keymap::new(&self.prefs.keymap);
+            let (actions, kept) =
+                keymap::process_events(&mut self.chords, &map, events, cur_modifiers, now, |act| {
+                    !any_modal_open
+                        || matches!(
+                            act,
+                            AppAction::ToggleCommandPalette | AppAction::OpenSettings
+                        )
+                });
+            // Text fields drawn later this frame must not see consumed keys either.
+            ctx.input_mut(|i| i.events.clone_from(&kept));
+            (actions, kept)
+        };
+        if self.chords.indicator().is_some() {
+            ctx.request_repaint_after(timeout);
         }
         let had_action = !actions.is_empty();
-        for act in actions {
-            self.execute_action(act, ctx);
+        for (act, first) in actions {
+            if act == AppAction::SendPrefix {
+                if !any_modal_open {
+                    self.send_prefix(first);
+                }
+            } else {
+                self.execute_action(act, ctx);
+            }
         }
 
         if any_modal_open || self.text_input_focused {
@@ -1729,15 +1761,6 @@ impl OxiditeApp {
                     continue;
                 }
                 if matches!(ev, egui::Event::Cut) && (cur_modifiers.shift || has_key_x) {
-                    continue;
-                }
-                if had_action
-                    && let egui::Event::Key { key, modifiers, .. } = ev
-                    && input::match_shortcut(*key, *modifiers).is_some()
-                {
-                    continue;
-                }
-                if had_action && matches!(ev, egui::Event::Text(_)) {
                     continue;
                 }
                 if let egui::Event::Paste(raw) = ev {
@@ -2278,6 +2301,7 @@ impl eframe::App for OxiditeApp {
             viewers_cnt,
             can_reclaim,
             ui_zoom: self.ui_zoom,
+            pending_keys: self.chords.indicator(),
         };
         if let Some(act) = overlays::show_status_bar(ctx, p, &bar_model) {
             match act {
@@ -2696,7 +2720,8 @@ impl eframe::App for OxiditeApp {
             }
         }
 
-        overlays::show_help_modal(ctx, p, &mut self.help_open);
+        let map = Keymap::new(&self.prefs.keymap);
+        overlays::show_help_modal(ctx, p, &map, &mut self.help_open);
 
         let s_tx = self.settings_tx.clone();
         let base_str = self

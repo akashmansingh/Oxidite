@@ -7,6 +7,7 @@ use crate::host_control::{
 };
 use crate::hotkey::{HOTKEYS, QUAKE_EDGES};
 use crate::icons::{self, IconName};
+use crate::keybinding_editor::{self, Recorder};
 use crate::theme_picker::{self, ThemePickerState};
 use crate::theme_sync::{DesktopPrefs, to_color32};
 use crate::top_ribbon::TabSide;
@@ -92,6 +93,7 @@ pub struct SettingsViewState {
     pub action_output: Option<String>,
     pub last_latency_ms: Option<u64>,
     pub theme_picker: ThemePickerState,
+    pub recorder: Option<Recorder>,
 }
 
 impl Default for SettingsViewState {
@@ -131,11 +133,18 @@ impl Default for SettingsViewState {
             action_output: None,
             last_latency_ms: None,
             theme_picker: ThemePickerState::default(),
+            recorder: None,
         }
     }
 }
 
 impl SettingsViewState {
+    /// True while the keybinding editor is listening for keys.
+    #[must_use]
+    pub fn is_recording(&self) -> bool {
+        self.open && self.recorder.is_some()
+    }
+
     pub fn open_section(
         &mut self,
         section: SettingsSection,
@@ -339,10 +348,14 @@ impl SettingsViewState {
         token: &str,
         tx: &std_mpsc::Sender<SettingsBgEvent>,
     ) -> Option<String> {
+        if !self.open || self.section != SettingsSection::Shortcuts {
+            self.recorder = None;
+        }
         if !self.open {
             return None;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // While recording, Esc cancels the recording instead.
+        if self.recorder.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.open = false;
             return None;
         }
@@ -676,7 +689,14 @@ impl SettingsViewState {
                                         show_interaction_cards(ui, palette, prefs, rt, rest);
                                     }
                                     SettingsSection::Shortcuts => {
-                                        show_shortcuts_section(ui, palette);
+                                        if keybinding_editor::show(
+                                            ui,
+                                            palette,
+                                            prefs,
+                                            &mut self.recorder,
+                                        ) {
+                                            prefs.save_to_disk();
+                                        }
                                     }
                                     SettingsSection::Gateway => {
                                         self.show_gateway_section(
@@ -1743,54 +1763,6 @@ fn show_interaction_cards(
     );
     if changed {
         persist_settings(prefs, rt, rest);
-    }
-}
-
-fn show_shortcuts_section(ui: &mut egui::Ui, p: &UiPalette) {
-    let items = [
-        ("New Session (Local / SSH)", "Ctrl+Shift+T / Alt+Shift+N"),
-        ("Open Shell Profile (1–9)", "Ctrl+Alt+1 .. Ctrl+Alt+9"),
-        ("Split Terminal Right", "Ctrl+Shift+D / Alt+Shift+D"),
-        ("Split Terminal Down", "Ctrl+Shift+E / Alt+Shift+S"),
-        ("Search Scrollback", "Ctrl+Shift+F"),
-        ("Command Palette", "Ctrl+K / Ctrl+Shift+P"),
-        ("Toggle Workspaces Sidebar", "Ctrl+Shift+B"),
-        ("Toggle Changes / Git Dock", "Ctrl+Shift+G"),
-        ("Toggle Focus Mode", "Ctrl+Shift+Z / Alt+Shift+Z"),
-        ("Toggle Raw Terminal / Composer", "Ctrl+Shift+L"),
-        ("Copy / Paste Selection", "Ctrl+Shift+C / Ctrl+Shift+V"),
-        (
-            "Font Size Zoom In / Out / Reset",
-            "Ctrl++ / Ctrl+- / Ctrl+0",
-        ),
-        ("Open Settings", "Ctrl+,"),
-    ];
-    let card_w = ui.available_width();
-    for (desc, keys) in items {
-        Frame::new()
-            .fill(p.bg3_32())
-            .stroke(Stroke::new(1.0_f32, p.line32()))
-            .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::symmetric(14, 9))
-            .show(ui, |ui| {
-                ui.set_width((card_w - 28.0).max(160.0));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(desc).size(13.0).color(p.fg32()));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        Frame::new()
-                            .fill(p.bg2_32())
-                            .stroke(Stroke::new(1.0_f32, p.line32()))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(keys).monospace().size(11.5).color(p.acc32()),
-                                );
-                            });
-                    });
-                });
-            });
-        ui.add_space(5.0);
     }
 }
 

@@ -3,6 +3,7 @@
 //! Translates the 12 UI palettes (`web_themes::UiPalette`) and `oxidite-theme`
 //! tokens into `egui` colors and visuals, resolving VT 16/256/truecolor cells identically.
 
+use crate::keymap::KeymapOverrides;
 use crate::web_themes::{self, UiPalette};
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Vec2,
@@ -46,6 +47,10 @@ pub struct DesktopPrefs {
     pub detect_urls: bool,
     pub right_click_paste: bool,
     pub show_project_banner: bool,
+    /// Key bindings that differ from the defaults. Local only: not part of the gateway copy.
+    pub keymap: KeymapOverrides,
+    /// How long an unfinished multi-chord shortcut waits for its next key.
+    pub chord_timeout_ms: u64,
 }
 
 impl Default for DesktopPrefs {
@@ -80,6 +85,8 @@ impl Default for DesktopPrefs {
             detect_urls: true,
             right_click_paste: false,
             show_project_banner: false,
+            keymap: KeymapOverrides::new(),
+            chord_timeout_ms: 1500,
         }
     }
 }
@@ -116,6 +123,7 @@ impl DesktopPrefs {
         }
         self.line_height = self.line_height.clamp(1.0, 2.0);
         self.tab_spacing = self.tab_spacing.clamp(2, 16);
+        self.chord_timeout_ms = self.chord_timeout_ms.clamp(300, 10_000);
         self
     }
 
@@ -588,5 +596,20 @@ mod tests {
         let prefs = DesktopPrefs::default();
         assert_eq!(prefs.theme_name, "onyx");
         assert_eq!(prefs.palette().acc32(), Color32::from_rgb(0x5b, 0x8c, 0xff));
+    }
+
+    #[test]
+    fn old_preferences_load_and_the_keymap_round_trips() {
+        let old: DesktopPrefs = serde_json::from_str(r#"{"theme_name":"nord"}"#).unwrap();
+        assert!(old.keymap.is_empty() && old.chord_timeout_ms == 1500);
+        let mut prefs = old;
+        prefs
+            .keymap
+            .insert("new_tab".into(), vec!["Ctrl+A C".into()]);
+        prefs.chord_timeout_ms = 1;
+        let json = serde_json::to_string(&prefs).unwrap();
+        let back: DesktopPrefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.keymap, prefs.keymap);
+        assert_eq!(back.sanitized().chord_timeout_ms, 300);
     }
 }

@@ -3,6 +3,7 @@
 use crate::core_state::ActivityItem;
 use crate::design_system::{self, DesignTokens};
 use crate::icons::{self, IconAtlas};
+use crate::keymap::{ACTIONS, AppAction, Keymap, sequence_label};
 use crate::theme_sync;
 use crate::web_themes::UiPalette;
 use eframe::egui::{
@@ -23,6 +24,8 @@ pub struct StatusBarModel<'a> {
     pub viewers_cnt: usize,
     pub can_reclaim: bool,
     pub ui_zoom: f32,
+    /// Chords typed so far of an unfinished shortcut.
+    pub pending_keys: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,6 +312,10 @@ pub fn show_status_bar(
                         .size(11.5)
                         .color(p.fg32()),
                 );
+                if let Some(keys) = &model.pending_keys {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(keys).monospace().size(11.5).color(p.warn32()));
+                }
 
                 if model.viewers_cnt > 0 || model.viewer_mode {
                     let pill_txt = if model.viewer_mode {
@@ -481,7 +488,7 @@ pub fn show_activity_sidebar(
 }
 
 /// Renders the Keyboard Shortcuts reference modal.
-pub fn show_help_modal(ctx: &egui::Context, p: &UiPalette, help_open: &mut bool) {
+pub fn show_help_modal(ctx: &egui::Context, p: &UiPalette, map: &Keymap, help_open: &mut bool) {
     if !*help_open {
         return;
     }
@@ -523,33 +530,26 @@ pub fn show_help_modal(ctx: &egui::Context, p: &UiPalette, help_open: &mut bool)
                     .color(p.fg32()),
             );
             ui.add_space(10.0);
-            for (keys, desc) in [
-                ("Ctrl+K / Ctrl+Shift+P", "Command palette"),
-                ("Alt+Shift+N / Ctrl+Shift+T", "New session / Quick shell"),
-                (
-                    "Ctrl+Alt+1..9",
-                    "Open shell profile (PowerShell, CMD, WSL…)",
-                ),
-                ("Ctrl+Shift+D / Alt+Shift+D", "Split terminal right"),
-                ("Ctrl+Shift+E / Alt+Shift+S", "Split terminal down"),
-                ("Ctrl+Shift+F", "Search scrollback"),
-                ("Ctrl+Shift+Z / Alt+Shift+Z", "Focus mode"),
-                ("Ctrl+Shift+B", "Toggle Workspaces sidebar"),
-                ("Ctrl+Shift+G", "Toggle Changes dock"),
-                ("Ctrl+Shift+L", "Toggle Raw terminal / Composer (per pane)"),
-                ("Ctrl+Shift+I", "Type into all panes of the tab"),
-                ("Ctrl+= / Ctrl+- / Ctrl+0", "Zoom in / out / reset to 70%"),
-                ("Ctrl+,", "Settings & Appearance"),
-                ("Ctrl+Shift+C / V", "Copy selection / Paste"),
-            ] {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(keys).monospace().size(12.0).color(p.acc32()));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(desc).size(12.5).color(p.fg32()));
-                    });
+            let rows = ACTIONS
+                .iter()
+                .filter(|a| !matches!(a.0, AppAction::OpenShellProfile(2..)))
+                .filter_map(|(action, _, desc, _)| {
+                    let keys: Vec<_> = map.of(*action).map(|s| sequence_label(s)).collect();
+                    (!keys.is_empty()).then(|| (keys.join(" / "), *desc))
                 });
-                ui.add_space(4.0);
-            }
+            egui::ScrollArea::vertical()
+                .max_height(help_h - 100.0)
+                .show(ui, |ui| {
+                    for (keys, desc) in rows {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(keys).monospace().size(12.0).color(p.acc32()));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(desc).size(12.5).color(p.fg32()));
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
             ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Done").clicked() {

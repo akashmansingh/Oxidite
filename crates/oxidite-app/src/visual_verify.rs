@@ -679,6 +679,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         viewers_cnt: 0,
                         can_reclaim: false,
                         ui_zoom: SNAPSHOT_ZOOM,
+                        pending_keys: None,
                     },
                 );
                 draw_sample_left_sidebar(ctx, p, &activity);
@@ -781,6 +782,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         viewers_cnt: 0,
                         can_reclaim: false,
                         ui_zoom: SNAPSHOT_ZOOM,
+                        pending_keys: None,
                     },
                 );
                 draw_sample_left_sidebar(ctx, p, &activity);
@@ -938,6 +940,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         viewers_cnt: 0,
                         can_reclaim: false,
                         ui_zoom: SNAPSHOT_ZOOM,
+                        pending_keys: None,
                     },
                 );
                 egui::CentralPanel::default()
@@ -1075,6 +1078,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         viewers_cnt: 0,
                         can_reclaim: false,
                         ui_zoom: SNAPSHOT_ZOOM,
+                        pending_keys: None,
                     },
                 );
                 egui::SidePanel::right("oxidite-chg")
@@ -1207,6 +1211,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         viewers_cnt: 0,
                         can_reclaim: false,
                         ui_zoom: SNAPSHOT_ZOOM,
+                        pending_keys: None,
                     },
                 );
                 egui::CentralPanel::default()
@@ -1372,6 +1377,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         viewers_cnt: 0,
                         can_reclaim: false,
                         ui_zoom: SNAPSHOT_ZOOM,
+                        pending_keys: None,
                     },
                 );
                 draw_sample_left_sidebar(ctx, p, &activity);
