@@ -4,6 +4,7 @@
 use crate::keymap::{
     self, ACTIONS, AppAction, Keymap, KeymapOverrides, MAX_CHORDS, Sequence, sequence_label,
 };
+use crate::settings_ui::card_frame;
 use crate::theme_sync::DesktopPrefs;
 use crate::web_themes::UiPalette;
 use eframe::egui::{self, Align, CornerRadius, Event, Key, Layout, Margin, RichText, Stroke};
@@ -163,13 +164,10 @@ pub fn show(
     let width = ui.available_width();
     for (action, ..) in ACTIONS {
         let action = *action;
-        egui::Frame::new()
-            .fill(p.bg3_32())
-            .stroke(Stroke::new(1.0_f32, p.line32()))
-            .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::symmetric(14, 8))
+        card_frame(p)
+            .inner_margin(Margin::symmetric(16, 8))
             .show(ui, |ui| {
-                ui.set_width((width - 28.0).max(160.0));
+                ui.set_width((width - 34.0).max(160.0));
                 let mut removed = None;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(label_of(action)).size(13.0).color(p.fg32()));

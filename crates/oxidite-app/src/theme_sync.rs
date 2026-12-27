@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DesktopPrefs {
     pub theme_name: String,
@@ -51,6 +51,31 @@ pub struct DesktopPrefs {
     pub keymap: KeymapOverrides,
     /// How long an unfinished multi-chord shortcut waits for its next key.
     pub chord_timeout_ms: u64,
+    // Everything below is local only, like the keymap.
+    pub trim_block_selection: bool,
+    /// `strip`, `mru` or `traditional`.
+    pub tab_switcher: String,
+    pub focus_follows_mouse: bool,
+    pub scroll_opacity: bool,
+    /// Background opacity in percent.
+    pub window_opacity: u8,
+    pub search_url: String,
+    pub color_selection_keys: bool,
+    pub warn_close_multiple: bool,
+    pub warn_large_paste: bool,
+    /// `bracketed`, `always` or `never`.
+    pub warn_paste_newlines: String,
+    /// Shell profile id for new tabs; empty follows the gateway's default.
+    pub default_profile: String,
+    /// `restore` or `default`.
+    pub on_start: String,
+    /// Window size in terminal cells at launch; 0 keeps the usual size.
+    pub launch_cols: u16,
+    pub launch_rows: u16,
+    /// `default`, `maximized` or `fullscreen`.
+    pub launch_mode: String,
+    /// `x,y` of the window at launch; empty lets the system decide.
+    pub launch_position: String,
 }
 
 impl Default for DesktopPrefs {
@@ -87,6 +112,22 @@ impl Default for DesktopPrefs {
             show_project_banner: false,
             keymap: KeymapOverrides::new(),
             chord_timeout_ms: 1500,
+            trim_block_selection: true,
+            tab_switcher: "strip".to_string(),
+            focus_follows_mouse: false,
+            scroll_opacity: false,
+            window_opacity: 100,
+            search_url: "https://www.bing.com/search?q=%22%s%22".to_string(),
+            color_selection_keys: false,
+            warn_close_multiple: true,
+            warn_large_paste: true,
+            warn_paste_newlines: "bracketed".to_string(),
+            default_profile: String::new(),
+            on_start: "restore".to_string(),
+            launch_cols: 0,
+            launch_rows: 0,
+            launch_mode: "default".to_string(),
+            launch_position: String::new(),
         }
     }
 }
@@ -99,6 +140,21 @@ impl DesktopPrefs {
             .and_then(|s| serde_json::from_str::<Self>(&s).ok())
             .map(Self::sanitized)
             .unwrap_or_default()
+    }
+
+    /// The window must be created see-through for any of these to show.
+    #[must_use]
+    pub fn wants_transparency(&self, backdrop_supported: bool) -> bool {
+        (backdrop_supported && self.window_backdrop)
+            || self.scroll_opacity
+            || self.window_opacity < 100
+    }
+
+    #[must_use]
+    pub fn launch_point(&self) -> Option<[f32; 2]> {
+        let (x, y) = self.launch_position.split_once(',')?;
+        let parse = |v: &str| v.trim().parse::<i16>().ok().map(f32::from);
+        Some([parse(x)?, parse(y)?])
     }
 
     pub fn save_to_disk(&self) {
@@ -124,6 +180,13 @@ impl DesktopPrefs {
         self.line_height = self.line_height.clamp(1.0, 2.0);
         self.tab_spacing = self.tab_spacing.clamp(2, 16);
         self.chord_timeout_ms = self.chord_timeout_ms.clamp(300, 10_000);
+        self.window_opacity = self.window_opacity.clamp(30, 100);
+        if self.launch_cols != 0 {
+            self.launch_cols = self.launch_cols.clamp(40, 500);
+        }
+        if self.launch_rows != 0 {
+            self.launch_rows = self.launch_rows.clamp(10, 200);
+        }
         self
     }
 

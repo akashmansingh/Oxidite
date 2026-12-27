@@ -5,6 +5,7 @@ mod blocks;
 mod composer;
 mod core_state;
 mod design_system;
+mod dialogs;
 mod diff_pane;
 mod gateway;
 mod git_dock;
@@ -12,6 +13,7 @@ mod host_control;
 mod hotkey;
 mod icons;
 mod input;
+mod interaction;
 mod keybinding_editor;
 mod keymap;
 mod layout;
@@ -22,10 +24,12 @@ mod notify;
 mod overlays;
 mod palette;
 mod project_banner;
+mod settings_ui;
 mod settings_view;
 mod smart_tabs;
 mod split_tree;
 mod ssh_modal;
+mod startup;
 mod tailscale_install;
 mod terminal_view;
 mod theme_picker;
@@ -91,10 +95,16 @@ fn main() -> eframe::Result {
     }
 
     // A window can only be made see-through when it is created.
-    let see_through =
-        window_fx::SUPPORTED && theme_sync::DesktopPrefs::load_from_disk().window_backdrop;
+    let prefs = theme_sync::DesktopPrefs::load_from_disk();
+    let see_through = prefs.wants_transparency(window_fx::SUPPORTED);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_maximized(prefs.launch_mode == "maximized")
+        .with_fullscreen(prefs.launch_mode == "fullscreen");
+    if let Some(position) = prefs.launch_point() {
+        viewport = viewport.with_position(position);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: viewport
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([720.0, 460.0])
             .with_title("Oxidite")

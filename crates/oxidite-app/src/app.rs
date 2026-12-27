@@ -5,6 +5,7 @@ use crate::blocks::{BlockMeta, CommandBlockList};
 use crate::composer::{ComposerContext, ComposerEvent, ComposerState};
 use crate::core_state::{self, FindBarState, LeftRailTab, TabMeta, TabWorkspace, WorkspaceCore};
 use crate::design_system;
+use crate::dialogs;
 use crate::diff_pane::{self, DiffPaneAction};
 use crate::gateway::{self, GatewayBootstrap};
 use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
@@ -12,6 +13,7 @@ use crate::host_control;
 use crate::hotkey::WindowSummon;
 use crate::icons::{self, IconAtlas, IconName};
 use crate::input;
+use crate::interaction;
 use crate::keymap::{self, AppAction, Chord, Keymap, Matcher};
 use crate::layout::{self, SavedLayout, SavedNode, SavedPane, SshTarget};
 use crate::links;
@@ -208,6 +210,20 @@ pub struct OxiditeApp {
     summon: WindowSummon,
     /// The system is drawing a translucent background behind the window.
     see_through: bool,
+    /// The system blur is active behind the window.
+    backdrop: bool,
+    surface_alpha: u8,
+    /// A paste waiting for the user's go-ahead.
+    pending_paste: Option<PendingPaste>,
+    confirm_close: Option<CloseRequest>,
+    close_confirmed: bool,
+    /// Tabs by their first pane, most recently used first.
+    tab_order: Vec<PaneId>,
+    switcher: Option<Switcher>,
+    wheel_carry: f32,
+    launch_size_pending: bool,
+    open_default_tab: bool,
+    started: Instant,
     new_modal: NewSessionModalState,
     find_bar: FindBarState,
     help_open: bool,
@@ -223,6 +239,23 @@ pub struct OxiditeApp {
     open_dir: Option<PathBuf>,
 }
 
+struct PendingPaste {
+    text: String,
+    reason: String,
+}
+
+#[derive(Clone, Copy)]
+enum CloseRequest {
+    Window,
+    /// The tab whose first pane this is.
+    Tab(PaneId),
+}
+
+struct Switcher {
+    tabs: Vec<PaneId>,
+    index: usize,
+}
+
 impl OxiditeApp {
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>, open_dir: Option<PathBuf>) -> Self {
@@ -230,10 +263,14 @@ impl OxiditeApp {
         cc.egui_ctx.set_zoom_factor(DEFAULT_UI_ZOOM);
         let prefs = DesktopPrefs::load_from_disk();
         // Surfaces are only made translucent once the system has agreed to draw behind them.
-        let see_through = window_fx::SUPPORTED && prefs.window_backdrop && window_fx::apply(cc);
-        if see_through {
-            web_themes::set_surface_alpha(window_fx::SURFACE_ALPHA);
-        }
+        let backdrop = window_fx::SUPPORTED && prefs.window_backdrop && window_fx::apply(cc);
+        // Matches what `main` asked of the window when it was created.
+        let see_through = prefs.wants_transparency(window_fx::SUPPORTED);
+        let surface_alpha = surface_alpha(&prefs, see_through, backdrop);
+        web_themes::set_surface_alpha(surface_alpha);
+        let restore = prefs.on_start == "restore";
+        let launch_size_pending =
+            prefs.launch_mode == "default" && (prefs.launch_cols > 0 || prefs.launch_rows > 0);
         let pal = prefs.palette();
         let vt_theme = pal.to_oxidite_theme();
         theme_sync::apply_web_palette_visuals(&cc.egui_ctx, pal);
@@ -307,6 +344,17 @@ impl OxiditeApp {
             git_polled_at: Instant::now(),
             summon: WindowSummon::default(),
             see_through,
+            backdrop,
+            surface_alpha,
+            pending_paste: None,
+            confirm_close: None,
+            close_confirmed: false,
+            tab_order: Vec::new(),
+            switcher: None,
+            wheel_carry: 0.0,
+            launch_size_pending,
+            open_default_tab: !restore,
+            started: Instant::now(),
             new_modal: NewSessionModalState::default(),
             find_bar: FindBarState::default(),
             help_open: false,
@@ -317,7 +365,7 @@ impl OxiditeApp {
             },
             toast: None,
             last_status_msg: "Connecting to Oxidite gateway…".to_string(),
-            pending_layout: Some(layout::load(&layout_path())),
+            pending_layout: restore.then(|| layout::load(&layout_path())),
             saved_layout_json: String::new(),
             layout_checked_at: Instant::now(),
             open_dir,
@@ -351,12 +399,17 @@ impl OxiditeApp {
     }
 
     fn set_theme_by_name(&mut self, name: &str) {
+        self.apply_theme(name);
+        self.persist_prefs();
+    }
+
+    /// Shows a theme without saving it, for the preview in Settings.
+    fn apply_theme(&mut self, name: &str) {
         let pal = web_themes::palette_by_id(name);
         self.prefs.theme_name = pal.id.to_string();
         self.palette_theme = pal;
         self.vt_theme = pal.to_oxidite_theme();
         theme_sync::apply_web_palette_visuals(&self.ctx, pal);
-        self.persist_prefs();
     }
 
     fn active_pane_id(&self) -> Option<PaneId> {
@@ -553,13 +606,21 @@ impl OxiditeApp {
         self.spawn_new_tab_target(
             SessionTarget::Create {
                 backend: BackendSpec::LocalPty {
-                    shell: None,
+                    shell: self.default_profile(),
                     cwd: None,
                 },
                 size,
             },
             "shell",
         );
+    }
+
+    /// The profile chosen on the Startup page, unless it is no longer installed.
+    fn default_profile(&self) -> Option<String> {
+        let id = &self.prefs.default_profile;
+        let known =
+            self.shell_profiles.is_empty() || self.shell_profiles.iter().any(|s| &s.id == id);
+        (!id.is_empty() && known).then(|| id.clone())
     }
 
     fn spawn_shell_profile_tab(&mut self, profile_id: String, label: String) {
@@ -790,6 +851,272 @@ impl OxiditeApp {
             }
         }
         self.poll_sessions_now();
+    }
+
+    fn tab_ids(&self) -> Vec<PaneId> {
+        self.core.tabs.iter().map(|t| t.tree.first_leaf()).collect()
+    }
+
+    fn select_tab_by_id(&mut self, id: PaneId) {
+        if let Some(index) = self.tab_ids().iter().position(|t| *t == id) {
+            self.core.active_tab = index;
+        }
+    }
+
+    /// Keeps the most-recently-used order and closes the switcher once Ctrl is let go.
+    fn track_tabs(&mut self, ctx: &egui::Context) {
+        let ids = self.tab_ids();
+        if let Some(switcher) = &self.switcher {
+            let (held, escape) = ctx.input(|i| {
+                (
+                    i.modifiers.ctrl || i.modifiers.command,
+                    i.key_pressed(Key::Escape),
+                )
+            });
+            if escape {
+                self.switcher = None;
+            } else if !held {
+                let id = switcher.tabs[switcher.index];
+                self.switcher = None;
+                self.select_tab_by_id(id);
+            } else {
+                return;
+            }
+        }
+        self.tab_order.retain(|t| ids.contains(t));
+        if let Some(active) = ids.get(self.core.active_tab) {
+            self.tab_order.retain(|t| t != active);
+            self.tab_order.insert(0, *active);
+        }
+    }
+
+    fn cycle_tab(&mut self, forward: bool, ctx: &egui::Context) {
+        let ids = self.tab_ids();
+        let held = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        // Without a held key there is nothing to release, so switch at once.
+        if self.prefs.tab_switcher == "traditional" || !held {
+            if !ids.is_empty() {
+                self.core.active_tab = interaction::step(self.core.active_tab, ids.len(), forward);
+            }
+            return;
+        }
+        if self.switcher.is_none() {
+            let mut tabs = ids.clone();
+            if self.prefs.tab_switcher == "mru" {
+                tabs = self.tab_order.clone();
+                tabs.extend(ids.iter().filter(|t| !self.tab_order.contains(t)));
+            }
+            let active = ids.get(self.core.active_tab);
+            let index = tabs.iter().position(|t| Some(t) == active).unwrap_or(0);
+            if !tabs.is_empty() {
+                self.switcher = Some(Switcher { tabs, index });
+            }
+        }
+        if let Some(switcher) = &mut self.switcher {
+            switcher.index = interaction::step(switcher.index, switcher.tabs.len(), forward);
+        }
+    }
+
+    fn request_close_tab(&mut self, index: usize) {
+        let Some(tab) = self.core.tabs.get(index) else {
+            return;
+        };
+        if self.prefs.warn_close_multiple && tab.tree.leaf_count() > 1 {
+            self.confirm_close = Some(CloseRequest::Tab(tab.tree.first_leaf()));
+        } else {
+            self.close_tab(index);
+        }
+    }
+
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.prefs.warn_close_multiple
+            && self.core.tabs.len() > 1
+            && !self.close_confirmed
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = Some(CloseRequest::Window);
+        }
+    }
+
+    /// The paste in this frame's events that the warning settings want confirmed.
+    fn paste_to_confirm(&self, events: &[egui::Event], plain_ctrl_v: bool) -> Option<PendingPaste> {
+        if plain_ctrl_v {
+            return None;
+        }
+        let raw = events.iter().find_map(|e| match e {
+            egui::Event::Paste(text) => Some(text),
+            _ => None,
+        })?;
+        let text = self.trimmed_paste(raw);
+        let reason = self.core.input_targets().iter().find_map(|pid| {
+            let pane = self.panes.get(pid)?;
+            if pane.prompt.is_some() || pane.attach_mode == AttachMode::Viewer {
+                return None;
+            }
+            interaction::paste_warning(
+                text,
+                pane.canvas.bracketed_paste(),
+                self.prefs.warn_large_paste,
+                &self.prefs.warn_paste_newlines,
+            )
+        })?;
+        Some(PendingPaste {
+            text: text.to_string(),
+            reason,
+        })
+    }
+
+    fn trimmed_paste<'a>(&self, raw: &'a str) -> &'a str {
+        if self.prefs.trim_paste_whitespace {
+            raw.trim_end_matches(['\r', '\n', ' ', '\t'])
+        } else {
+            raw
+        }
+    }
+
+    fn send_paste(&mut self, text: &str) {
+        for pid in self.core.input_targets() {
+            let Some(pane) = self.panes.get_mut(&pid) else {
+                continue;
+            };
+            if pane.prompt.is_some() || pane.attach_mode == AttachMode::Viewer {
+                continue;
+            }
+            let bytes = input::encode_paste(text, pane.canvas.bracketed_paste());
+            pane.canvas.scroll_to_bottom();
+            if let Some(ref h) = pane.handle {
+                let _ = h.try_input(bytes);
+            }
+        }
+    }
+
+    /// Grows or shrinks the window so its first pane has the chosen columns and rows.
+    fn apply_launch_size(&mut self, ui: &egui::Ui) {
+        if !self.launch_size_pending {
+            return;
+        }
+        // Too late to move the window under the user's hands.
+        if self.started.elapsed() > Duration::from_secs(15) {
+            self.launch_size_pending = false;
+            return;
+        }
+        let ids = self.tab_ids();
+        let lone = ids.len() == 1 && self.core.tabs[0].tree.leaf_count() == 1;
+        let window = ui.ctx().input(|i| i.viewport().inner_rect);
+        // The first frames still run at the old zoom, so give the layout a moment.
+        if !lone || self.started.elapsed() < Duration::from_millis(600) {
+            return;
+        }
+        let (Some(window), Some(pane)) = (window, self.panes.get_mut(&ids[0])) else {
+            return;
+        };
+        let now = pane.canvas.current_size();
+        let (cell_w, cell_h) =
+            pane.canvas
+                .cell_size(ui, self.prefs.font_size, self.prefs.line_height);
+        let extra = |want: u16, have: u16, cell: f32| {
+            if want == 0 {
+                0.0
+            } else {
+                (f32::from(want) - f32::from(have)) * cell
+            }
+        };
+        let size = window.size()
+            + egui::vec2(
+                extra(self.prefs.launch_cols, now.cols, cell_w),
+                extra(self.prefs.launch_rows, now.rows, cell_h),
+            );
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        self.launch_size_pending = false;
+    }
+
+    fn show_dialogs(&mut self, ctx: &egui::Context, p: &UiPalette) {
+        if let Some(pending) = &self.pending_paste {
+            // The first few lines, each cut short so the dialog stays small.
+            let mut preview: Vec<String> = pending
+                .text
+                .lines()
+                .take(5)
+                .map(|line| line.chars().take(56).collect())
+                .collect();
+            if pending.text.lines().nth(5).is_some() {
+                preview.push("…".to_string());
+            }
+            let preview = preview.join("\n");
+            let body = format!(
+                "Check this before it goes to the shell: {}.",
+                pending.reason
+            );
+            match dialogs::confirm(ctx, p, "Paste this text?", &body, Some(&preview), "Paste") {
+                Some(true) => {
+                    if let Some(pending) = self.pending_paste.take() {
+                        self.send_paste(&pending.text);
+                    }
+                }
+                Some(false) => self.pending_paste = None,
+                None => {}
+            }
+        }
+        if let Some(request) = self.confirm_close {
+            let (title, body) = match request {
+                CloseRequest::Window => (
+                    "Close Oxidite?",
+                    format!(
+                        "{} tabs are open. Their sessions keep running on the gateway.",
+                        self.core.tabs.len()
+                    ),
+                ),
+                CloseRequest::Tab(_) => (
+                    "Close this tab?",
+                    "It has several panes. Their shells will be ended.".to_string(),
+                ),
+            };
+            match dialogs::confirm(ctx, p, title, &body, None, "Close") {
+                Some(true) => {
+                    self.confirm_close = None;
+                    match request {
+                        CloseRequest::Window => {
+                            self.close_confirmed = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        CloseRequest::Tab(id) => {
+                            if let Some(index) = self.tab_ids().iter().position(|t| *t == id) {
+                                self.close_tab(index);
+                            }
+                        }
+                    }
+                }
+                Some(false) => self.confirm_close = None,
+                None => {}
+            }
+        }
+        if let Some(switcher) = &self.switcher {
+            let titles: Vec<String> = switcher
+                .tabs
+                .iter()
+                .map(|id| {
+                    let tab = self.core.tabs.iter().find(|t| t.tree.first_leaf() == *id);
+                    tab.and_then(|t| {
+                        t.meta.title.clone().or_else(|| {
+                            self.panes
+                                .get(&t.focused_pane)
+                                .map(|pane| pane.title.clone())
+                        })
+                    })
+                    .unwrap_or_else(|| "shell".to_string())
+                })
+                .collect();
+            let chosen = switcher.tabs.get(switcher.index).copied();
+            if let Some(index) = dialogs::tab_switcher(ctx, p, &titles, switcher.index) {
+                let id = switcher.tabs[index];
+                self.switcher = None;
+                self.select_tab_by_id(id);
+            } else if chosen.is_none() {
+                self.switcher = None;
+            }
+        }
     }
 
     fn focus_next_pane(&mut self) {
@@ -1493,6 +1820,9 @@ impl OxiditeApp {
                     self.remote_sessions = list;
                     self.restore_layout();
                     self.open_requested_folder();
+                    if std::mem::take(&mut self.open_default_tab) && self.core.tabs.is_empty() {
+                        self.spawn_local_tab();
+                    }
                 }
                 AppMsg::RemoteSessions(Err(_)) => {}
                 AppMsg::GitDock(ev) => {
@@ -1539,10 +1869,12 @@ impl OxiditeApp {
                 }
                 AppMsg::ShellProfilesLoaded(profiles) => {
                     self.shell_profiles = profiles.clone();
+                    self.settings.shell_profiles = profiles.clone();
                     self.new_modal.shell_profiles = profiles;
                 }
                 AppMsg::RemoteSettingsLoaded(dto) => {
                     self.prefs.apply_server_dto(&dto);
+                    self.settings.forget_baseline();
                     let pal = self.prefs.palette();
                     self.palette_theme = pal;
                     self.vt_theme = pal.to_oxidite_theme();
@@ -1645,6 +1977,35 @@ impl OxiditeApp {
             AppAction::SplitVertical => self.split_active_pane(SplitAxis::Vertical),
             AppAction::ToggleZoomPane => self.core.toggle_focus_mode(),
             AppAction::NextPane => self.focus_next_pane(),
+            AppAction::NextTab => self.cycle_tab(true, ctx),
+            AppAction::PreviousTab => self.cycle_tab(false, ctx),
+            AppAction::SearchWeb => {
+                let selected = self.active_pane().and_then(|p| p.canvas.selected_text());
+                match selected {
+                    Some(text) => match interaction::search_url(&self.prefs.search_url, &text) {
+                        Some(url) => {
+                            let _ = host_control::open_url_in_default_browser(&url);
+                        }
+                        None => self.set_toast("The search address needs http(s) and %s"),
+                    },
+                    None => self.set_toast("Select text in the terminal view first"),
+                }
+            }
+            AppAction::HighlightSelection => {
+                if !self.prefs.color_selection_keys {
+                    self.set_toast("Turn on coloring in Settings, Interaction");
+                } else if !self
+                    .active_pane_mut()
+                    .is_some_and(|p| p.canvas.highlight_selection())
+                {
+                    self.set_toast("Select text in the terminal view first");
+                }
+            }
+            AppAction::ClearHighlights => {
+                if let Some(pane) = self.active_pane_mut() {
+                    pane.canvas.clear_highlights();
+                }
+            }
             AppAction::ToggleCommandPalette => self.palette.toggle(),
             AppAction::ToggleSidebar => self.core.show_sidebar = !self.core.show_sidebar,
             AppAction::ToggleDiffPane => {
@@ -1797,6 +2158,8 @@ impl OxiditeApp {
         }
 
         let any_modal_open = self.palette.open
+            || self.pending_paste.is_some()
+            || self.confirm_close.is_some()
             || self.new_modal.open
             || self.settings.open
             || self.help_open
@@ -1838,7 +2201,8 @@ impl OxiditeApp {
             }
         }
 
-        if any_modal_open || self.text_input_focused {
+        // Ctrl is still down, so nothing typed now is meant for the shell.
+        if any_modal_open || self.text_input_focused || self.switcher.is_some() {
             return;
         }
         if self.active_pane().is_none_or(|p| p.prompt.is_some()) {
@@ -1901,6 +2265,11 @@ impl OxiditeApp {
         });
 
         let trim_paste = self.prefs.trim_paste_whitespace;
+        let mut events = events;
+        if let Some(held) = self.paste_to_confirm(&events, plain_ctrl_v) {
+            self.pending_paste = Some(held);
+            events.retain(|e| !matches!(e, egui::Event::Paste(_)));
+        }
         for pid in self.core.input_targets() {
             let Some(pane) = self.panes.get_mut(&pid) else {
                 continue;
@@ -2338,6 +2707,19 @@ fn pick_files_native() -> Vec<PathBuf> {
     Vec::new()
 }
 
+/// How solid the window background is drawn: the opacity setting, on top of the system blur.
+fn surface_alpha(prefs: &DesktopPrefs, see_through: bool, backdrop: bool) -> u8 {
+    if !see_through {
+        return u8::MAX;
+    }
+    let base = if backdrop {
+        window_fx::SURFACE_ALPHA
+    } else {
+        u8::MAX
+    };
+    (u16::from(base) * u16::from(prefs.window_opacity) / 100) as u8
+}
+
 impl eframe::App for OxiditeApp {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         if self.see_through {
@@ -2352,8 +2734,16 @@ impl eframe::App for OxiditeApp {
             ctx.set_zoom_factor(self.ui_zoom);
         }
         overlays::handle_borderless_window_resize(ctx);
+        self.handle_close_request(ctx);
+        let alpha = surface_alpha(&self.prefs, self.see_through, self.backdrop);
+        if alpha != self.surface_alpha {
+            self.surface_alpha = alpha;
+            web_themes::set_surface_alpha(alpha);
+            theme_sync::apply_web_palette_visuals(ctx, self.palette_theme);
+        }
         self.drain_messages();
         self.sync_pane_modes();
+        self.track_tabs(ctx);
         self.handle_shortcuts_and_input(ctx);
         self.update_tab_alerts(ctx);
         self.save_layout_if_changed();
@@ -2928,9 +3318,11 @@ impl eframe::App for OxiditeApp {
             &base_str,
             tok_str,
             &s_tx,
+            &self.icon_atlas,
         ) {
-            self.set_theme_by_name(&new_theme);
+            self.apply_theme(&new_theme);
         }
+        self.show_dialogs(ctx, p);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -3294,7 +3686,7 @@ impl OxiditeApp {
             }
             TopRibbonAction::ToggleSidebar => self.core.toggle_sidebar_preserving_focus(),
             TopRibbonAction::SelectTab(i) => self.core.active_tab = i,
-            TopRibbonAction::CloseTab(i) => self.close_tab(i),
+            TopRibbonAction::CloseTab(i) => self.request_close_tab(i),
             TopRibbonAction::Tab(i, command) => self.run_tab_command(i, command),
             TopRibbonAction::SpawnLocalTab => self.spawn_local_tab(),
             TopRibbonAction::SpawnShellProfile { id, label } => {
@@ -3483,6 +3875,8 @@ impl OxiditeApp {
         let mut pending_copy = None;
         let mut pending_banner_act: Option<BannerAction> = None;
         let mut zoom_steps = 0_i8;
+        let mut opacity_steps = 0_i8;
+        let mut hovered_pane = None;
         let broadcasting = self.broadcasting();
         let mut open_url = None;
         let mut open_path: Option<Result<PathBuf, String>> = None;
@@ -3542,6 +3936,51 @@ impl OxiditeApp {
             } else {
                 rect
             };
+
+            if ui.rect_contains_pointer(inner_rect) {
+                let (wheel, shift, moving, pressed) = ctx.input(|i| {
+                    let mut shift = false;
+                    let wheel: f32 = i
+                        .events
+                        .iter()
+                        .filter_map(|e| match e {
+                            egui::Event::MouseWheel {
+                                unit,
+                                delta,
+                                modifiers,
+                            } if modifiers.ctrl || modifiers.command => {
+                                shift = modifiers.shift;
+                                // Some systems turn Shift + wheel into a sideways scroll.
+                                let moved = delta.x + delta.y;
+                                Some(match unit {
+                                    egui::MouseWheelUnit::Point => {
+                                        moved / interaction::POINTS_PER_NOTCH
+                                    }
+                                    _ => moved,
+                                })
+                            }
+                            _ => None,
+                        })
+                        .sum();
+                    // Only a real movement counts, so a resting pointer never steals focus.
+                    let moved = i
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::PointerMoved(_)));
+                    (wheel, shift, moved, i.pointer.any_down())
+                });
+                let step = interaction::wheel_step(&mut self.wheel_carry, wheel);
+                if step != 0 {
+                    if !shift && self.prefs.ctrl_scroll_zoom {
+                        zoom_steps = step;
+                    } else if shift && self.prefs.scroll_opacity {
+                        opacity_steps = step;
+                    }
+                }
+                if self.prefs.focus_follows_mouse && moving && !pressed && !is_active_pane {
+                    hovered_pane = Some(pane_id);
+                }
+            }
 
             if !self.find_bar.open {
                 pane.blocks.clear_find();
@@ -3624,7 +4063,8 @@ impl OxiditeApp {
                         is_active_pane,
                         dim_inactive_panes: self.prefs.dim_inactive_panes && multiple_panes,
                         auto_copy_selection: self.prefs.auto_copy_selection,
-                        ctrl_scroll_zoom: self.prefs.ctrl_scroll_zoom,
+                        word_delimiters: &self.prefs.word_delimiters,
+                        trim_block_selection: self.prefs.trim_block_selection,
                         cursor_style: &self.prefs.cursor_style,
                         cursor_blink: self.prefs.cursor_blink,
                         detect_urls: self.prefs.detect_urls,
@@ -3643,9 +4083,6 @@ impl OxiditeApp {
                 }
                 if let Some(copied) = out.auto_copied_text {
                     pending_copy = Some(copied);
-                }
-                if out.zoom_delta != 0 {
-                    zoom_steps = out.zoom_delta;
                 }
                 if out.opened_url.is_some() {
                     open_url = out.opened_url;
@@ -3848,6 +4285,22 @@ impl OxiditeApp {
             );
         }
 
+        // Typing follows the pointer too, unless a search or commit box is in use.
+        if let Some(pid) = hovered_pane
+            && !self.find_bar.open
+            && !self.git_dock.commit_msg_focused
+        {
+            // Otherwise the composer that still has the keyboard would take the focus back.
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            if let Some(pane) = self.panes.get_mut(&pid) {
+                pane.composer.request_focus = true;
+            }
+            new_focused = Some(pid);
+        }
         if let Some(pid) = new_focused
             && let Some(tab_mut) = self.core.tabs.get_mut(tab_idx)
         {
@@ -3870,6 +4323,7 @@ impl OxiditeApp {
                 self.core.focus_mode = false;
             }
         }
+        self.apply_launch_size(ui);
         if let Some(pid) = close_pane_req {
             self.close_pane(tab_idx, pid);
         }
@@ -3881,6 +4335,16 @@ impl OxiditeApp {
             let delta = if zoom_steps > 0 { 1.0 } else { -1.0 };
             self.prefs.font_size = (self.prefs.font_size + delta).clamp(10.0, 28.0);
             self.persist_prefs();
+        }
+        if opacity_steps != 0 {
+            let next = i16::from(self.prefs.window_opacity) + i16::from(opacity_steps) * 5;
+            self.prefs.window_opacity = next.clamp(30, 100) as u8;
+            self.persist_prefs();
+            self.set_toast(if self.see_through {
+                format!("Opacity {}%", self.prefs.window_opacity)
+            } else {
+                "Opacity takes effect after a restart".to_string()
+            });
         }
         if let Some(url) = open_url {
             let _ = host_control::open_url_in_default_browser(&url);

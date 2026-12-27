@@ -4,6 +4,7 @@
 //! metric measurement cached across frames and syncing dynamic resize dimensions to the server.
 
 use crate::icons::IconAtlas;
+use crate::interaction;
 use crate::links::{self, Link};
 use crate::theme_sync::{resolve_vt_color, to_color32};
 use crate::web_themes::UiPalette;
@@ -34,6 +35,8 @@ pub struct GridCoord {
 pub struct TerminalSelection {
     pub anchor: GridCoord,
     pub focus: GridCoord,
+    /// A rectangle of cells rather than a run of text.
+    pub block: bool,
 }
 
 impl TerminalSelection {
@@ -46,9 +49,18 @@ impl TerminalSelection {
         }
     }
 
+    fn columns(self) -> (usize, usize) {
+        let (a, b) = (self.anchor.col, self.focus.col);
+        (a.min(b), a.max(b))
+    }
+
     #[must_use]
     pub fn contains(self, row: usize, col: usize) -> bool {
         let (start, end) = self.ordered();
+        if self.block {
+            let (left, right) = self.columns();
+            return (start.row..=end.row).contains(&row) && (left..=right).contains(&col);
+        }
         let cur = GridCoord { row, col };
         cur >= start && cur <= end
     }
@@ -62,11 +74,12 @@ pub struct TerminalRenderOpts<'a> {
     pub is_active_pane: bool,
     pub dim_inactive_panes: bool,
     pub auto_copy_selection: bool,
-    pub ctrl_scroll_zoom: bool,
     pub cursor_style: &'a str,
     pub cursor_blink: bool,
     pub detect_urls: bool,
     pub right_click_paste: bool,
+    pub word_delimiters: &'a str,
+    pub trim_block_selection: bool,
     pub search_query: &'a str,
     pub palette: &'a UiPalette,
     pub atlas: &'a IconAtlas,
@@ -77,7 +90,6 @@ pub struct CanvasOutput {
     pub resized_to: Option<TermSize>,
     pub clicked: bool,
     pub auto_copied_text: Option<String>,
-    pub zoom_delta: i8,
     pub opened_url: Option<String>,
     pub opened_path: Option<String>,
     pub paste_requested: bool,
@@ -90,6 +102,9 @@ pub struct TerminalCanvas {
     cached_metrics: Option<(u32, u32, u32, f32, f32)>,
     last_sent_size: TermSize,
     selecting: bool,
+    /// Text the user asked to have colored, with its color index.
+    highlights: Vec<(String, usize)>,
+    trim_block: bool,
 }
 
 impl TerminalCanvas {
@@ -108,6 +123,8 @@ impl TerminalCanvas {
             cached_metrics: None,
             last_sent_size: TermSize { rows, cols },
             selecting: false,
+            highlights: Vec::new(),
+            trim_block: true,
         }
     }
 
@@ -117,6 +134,34 @@ impl TerminalCanvas {
         self.terminal = Terminal::with_scrollback(cols, rows, DEFAULT_SCROLLBACK);
         self.parser = Parser::new();
         self.selection = None;
+    }
+
+    /// Colors every occurrence of the selected text. Returns false with nothing selected.
+    pub fn highlight_selection(&mut self) -> bool {
+        let Some(text) = self.selected_text() else {
+            return false;
+        };
+        let text = text.lines().next().unwrap_or_default().trim().to_string();
+        if text.is_empty() {
+            return false;
+        }
+        self.highlights.retain(|(t, _)| *t != text);
+        if self.highlights.len() >= MAX_HIGHLIGHTS {
+            self.highlights.remove(0);
+        }
+        let color = self.highlights.last().map_or(0, |(_, c)| c + 1);
+        self.highlights.push((text, color));
+        self.selection = None;
+        true
+    }
+
+    pub fn clear_highlights(&mut self) {
+        self.highlights.clear();
+    }
+
+    /// Width and height of one cell, in points.
+    pub fn cell_size(&mut self, ui: &egui::Ui, font_size: f32, line_height: f32) -> (f32, f32) {
+        self.measure_cell(ui, font_size, line_height)
     }
 
     pub fn feed_bytes(&mut self, bytes: &[u8]) {
@@ -277,8 +322,17 @@ impl TerminalCanvas {
             let Some(row) = self.terminal.grid.display_row(r) else {
                 continue;
             };
-            let c_start = if r == start.row { start.col } else { 0 };
-            let c_end = if r == end.row {
+            let (left, right) = sel.columns();
+            let c_start = if sel.block {
+                left
+            } else if r == start.row {
+                start.col
+            } else {
+                0
+            };
+            let c_end = if sel.block {
+                right.min(self.terminal.grid.cols.saturating_sub(1))
+            } else if r == end.row {
                 end.col.min(self.terminal.grid.cols.saturating_sub(1))
             } else {
                 self.terminal.grid.cols.saturating_sub(1)
@@ -294,7 +348,10 @@ impl TerminalCanvas {
                     line.push(cell.ch);
                 }
             }
-            lines.push(line.trim_end().to_string());
+            if !sel.block || self.trim_block {
+                line.truncate(line.trim_end().len());
+            }
+            lines.push(line);
         }
         if lines.is_empty() {
             None
@@ -407,15 +464,11 @@ impl TerminalCanvas {
             output.resized_to = Some(self.last_sent_size);
         }
 
+        self.trim_block = opts.trim_block_selection;
         if response.hovered() {
-            let (scroll_delta, modifiers) =
-                ui.input(|i| (i.smooth_scroll_delta.y + i.raw_scroll_delta.y, i.modifiers));
-            if opts.ctrl_scroll_zoom
-                && (modifiers.ctrl || modifiers.command)
-                && scroll_delta.abs() > 1.0
-            {
-                output.zoom_delta = if scroll_delta > 0.0 { 1 } else { -1 };
-            } else if scroll_delta.abs() > 1.0 {
+            // Ctrl/Cmd + wheel never reaches here: egui reports it as a zoom, not a scroll.
+            let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y + i.raw_scroll_delta.y);
+            if scroll_delta.abs() > 1.0 {
                 let lines = (scroll_delta / cell_h).round() as isize;
                 if lines != 0 {
                     self.terminal.grid.scroll_display(lines);
@@ -440,6 +493,7 @@ impl TerminalCanvas {
             self.selection = Some(TerminalSelection {
                 anchor: coord,
                 focus: coord,
+                block: ui.input(|i| i.modifiers.alt),
             });
             self.selecting = true;
         } else if self.selecting
@@ -452,6 +506,32 @@ impl TerminalCanvas {
             self.selecting = false;
             if opts.auto_copy_selection {
                 output.auto_copied_text = self.selected_text().filter(|s| !s.is_empty());
+            }
+        } else if response.double_clicked()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let at = coord_from_pos(pos);
+            if let Some(row) = self.terminal.grid.display_row(at.row) {
+                let line: Vec<char> = row
+                    .cells
+                    .iter()
+                    .map(|c| if c.is_wide_continuation() { '_' } else { c.ch })
+                    .collect();
+                let (from, to) = interaction::word_at(&line, at.col, opts.word_delimiters);
+                self.selection = Some(TerminalSelection {
+                    anchor: GridCoord {
+                        row: at.row,
+                        col: from,
+                    },
+                    focus: GridCoord {
+                        row: at.row,
+                        col: to,
+                    },
+                    block: false,
+                });
+                if opts.auto_copy_selection {
+                    output.auto_copied_text = self.selected_text().filter(|s| !s.is_empty());
+                }
             }
         } else if response.clicked() && !ui.input(|i| i.modifiers.shift) {
             if ui.input(|i| i.modifiers.ctrl || i.modifiers.command)
@@ -529,6 +609,21 @@ impl TerminalCanvas {
                 }
             }
 
+            let mut colored: Vec<Option<Color32>> = Vec::new();
+            if !self.highlights.is_empty() {
+                let line: Vec<char> = row.cells.iter().map(|c| c.ch).collect();
+                colored = vec![None; line.len()];
+                for (text, index) in &self.highlights {
+                    let needle: Vec<char> = text.chars().collect();
+                    let color = highlight_color(*index);
+                    for (at, window) in line.windows(needle.len()).enumerate() {
+                        if window == needle.as_slice() {
+                            colored[at..at + needle.len()].fill(Some(color));
+                        }
+                    }
+                }
+            }
+
             // Pass 1: Coalesce contiguous same-color background rectangles per row.
             let mut run_start: Option<(usize, Color32)> = None;
             for c in 0..grid_cols {
@@ -541,6 +636,8 @@ impl TerminalCanvas {
                     to_color32(theme.selection_bg)
                 } else if matched {
                     opts.palette.warn32()
+                } else if let Some(Some(color)) = colored.get(c) {
+                    *color
                 } else {
                     let inverse = cell.attrs.contains(Attrs::INVERSE);
                     if inverse {
@@ -636,6 +733,8 @@ impl TerminalCanvas {
                 let inverse = cell.attrs.contains(Attrs::INVERSE);
                 let mut fg = if !selected && matched {
                     opts.palette.bg32()
+                } else if !selected && matches!(colored.get(c), Some(Some(_))) {
+                    Color32::BLACK
                 } else if inverse {
                     resolve_vt_color(cell.bg, theme.background, theme)
                 } else {
@@ -834,6 +933,19 @@ impl TerminalCanvas {
     }
 }
 
+const MAX_HIGHLIGHTS: usize = 8;
+
+fn highlight_color(index: usize) -> Color32 {
+    const COLORS: [(u8, u8, u8); 4] = [
+        (240, 200, 70),
+        (110, 210, 140),
+        (110, 180, 250),
+        (230, 140, 220),
+    ];
+    let (r, g, b) = COLORS[index % COLORS.len()];
+    Color32::from_rgb(r, g, b)
+}
+
 fn row_plain_text(row: &oxidite_vt::grid::Row) -> String {
     let mut s = String::with_capacity(row.cells.len());
     for cell in &row.cells {
@@ -900,8 +1012,23 @@ mod tests {
         canvas.selection = Some(TerminalSelection {
             anchor: GridCoord { row: 1, col: 5 },
             focus: GridCoord { row: 0, col: 0 },
+            block: false,
         });
         let text = canvas.selected_text().unwrap();
         assert_eq!(text, "hello world\nsecond");
+    }
+
+    #[test]
+    fn rectangles_select_the_same_columns_on_every_row() {
+        let mut canvas = TerminalCanvas::new(20, 5);
+        canvas.feed_bytes(b"ab cd\r\nx");
+        canvas.selection = Some(TerminalSelection {
+            anchor: GridCoord { row: 0, col: 0 },
+            focus: GridCoord { row: 1, col: 2 },
+            block: true,
+        });
+        assert_eq!(canvas.selected_text().unwrap(), "ab\nx");
+        canvas.trim_block = false;
+        assert_eq!(canvas.selected_text().unwrap(), "ab \nx  ");
     }
 }

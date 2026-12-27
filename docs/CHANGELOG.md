@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Every Settings page uses the same cards, switches and dropdowns, with "Save" and "Discard changes" at the bottom.
+- New "Startup" page: default profile, what opens at start, launch on sign-in, launch size, mode and position.
+- New interaction settings: rectangular selection (Alt+drag), word delimiters, a web search for the selection (`Ctrl+Shift+S`), colored selections, focus on hover, window opacity and `Ctrl+Tab` tab switching.
+- Oxidite now asks before closing several tabs or a split tab, and before pasting large or multi-line text into the shell.
+- Fixed: `Ctrl` + scroll now changes the font size, and double-click selects a word in the terminal view.
 - Settings has a searchable picker with hundreds of community ANSI and Base16 color schemes, and loads your own Base16 files.
 - Shortcuts are editable, including multi-key sequences such as `Ctrl+A` then `C` (Settings, "Actions").
 - Right-click a tab to rename, duplicate or color it, and to be notified when it finishes or prints.

@@ -721,6 +721,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     "http://127.0.0.1:3030",
                     "",
                     &settings_tx,
+                    &assets.icon_atlas,
                 );
             }))
         }

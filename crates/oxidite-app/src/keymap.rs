@@ -42,6 +42,11 @@ pub enum AppAction {
     ZoomReset,
     ScrollPageUp,
     ScrollPageDown,
+    NextTab,
+    PreviousTab,
+    SearchWeb,
+    HighlightSelection,
+    ClearHighlights,
     /// Types the first chord of the sequence into the shell (`Ctrl+A` `Ctrl+A`).
     SendPrefix,
 }
@@ -56,6 +61,31 @@ pub const ACTIONS: &[(AppAction, &str, &str, &[&str])] = {
             "new_session",
             "New session (local / SSH)",
             &["Ctrl+Shift+N", "Alt+Shift+N"],
+        ),
+        (A::NextTab, "next_tab", "Next tab", &["Ctrl+Tab"]),
+        (
+            A::PreviousTab,
+            "previous_tab",
+            "Previous tab",
+            &["Ctrl+Shift+Tab"],
+        ),
+        (
+            A::SearchWeb,
+            "search_web",
+            "Search the web for the selection",
+            &["Ctrl+Shift+S"],
+        ),
+        (
+            A::HighlightSelection,
+            "color_selection",
+            "Color the selected text (experimental)",
+            &["Alt+Shift+H"],
+        ),
+        (
+            A::ClearHighlights,
+            "clear_colors",
+            "Clear colored text",
+            &["Alt+Shift+U"],
         ),
         (A::CloseTab, "close_pane", "Close pane", &["Ctrl+Shift+W"]),
         (
