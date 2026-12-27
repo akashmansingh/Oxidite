@@ -11,6 +11,7 @@ mod git_dock;
 mod host_control;
 mod icons;
 mod input;
+mod layout;
 mod links;
 mod linux_desktop;
 mod markdown;

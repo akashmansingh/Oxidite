@@ -60,6 +60,20 @@ impl SplitNode {
         }
     }
 
+    /// Gives the leaf `old` the id `new`, keeping its place in the layout.
+    pub fn replace_leaf(&mut self, old: PaneId, new: PaneId) -> bool {
+        match self {
+            Self::Leaf(id) if *id == old => {
+                *id = new;
+                true
+            }
+            Self::Leaf(_) => false,
+            Self::Branch { first, second, .. } => {
+                first.replace_leaf(old, new) || second.replace_leaf(old, new)
+            }
+        }
+    }
+
     pub fn split_leaf(&mut self, target: PaneId, new_pane: PaneId, axis: SplitAxis) -> bool {
         match self {
             Self::Leaf(id) if *id == target => {

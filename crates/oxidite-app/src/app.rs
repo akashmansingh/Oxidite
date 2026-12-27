@@ -11,6 +11,7 @@ use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
 use crate::host_control;
 use crate::icons::{self, IconAtlas, IconName};
 use crate::input::{self, AppAction};
+use crate::layout::{self, SavedLayout, SavedNode, SavedPane};
 use crate::links;
 use crate::overlays::{self, StatusBarAction, StatusBarModel};
 use crate::palette::{PaletteCommand, PaletteEntry, PaletteState};
@@ -81,6 +82,8 @@ struct PaneState {
     seen_bells: u64,
     /// A bell not yet passed on to the window manager.
     rang: bool,
+    /// Set while a restored shell is starting, in case its old directory is refused.
+    restoring: Option<SavedPane>,
     created_at: Instant,
 }
 
@@ -161,6 +164,10 @@ pub struct OxiditeApp {
     settings: SettingsViewState,
     toast: Option<(String, Instant)>,
     last_status_msg: String,
+    /// Layout from the last run, taken once the gateway has listed its sessions.
+    pending_layout: Option<SavedLayout>,
+    saved_layout_json: String,
+    layout_checked_at: Instant,
 }
 
 impl OxiditeApp {
@@ -247,6 +254,9 @@ impl OxiditeApp {
             },
             toast: None,
             last_status_msg: "Connecting to Oxidite gateway…".to_string(),
+            pending_layout: Some(layout::load(&layout_path())),
+            saved_layout_json: String::new(),
+            layout_checked_at: Instant::now(),
         }
     }
 
@@ -400,6 +410,7 @@ impl OxiditeApp {
                 alert: None,
                 seen_bells: 0,
                 rang: false,
+                restoring: None,
                 created_at: Instant::now(),
             },
         );
@@ -733,6 +744,163 @@ impl OxiditeApp {
         }
     }
 
+    /// Reattaches panes whose sessions are still running and reopens local shells that are not.
+    fn restore_layout(&mut self) {
+        let Some(saved) = self.pending_layout.take() else {
+            return;
+        };
+        if !self.core.tabs.is_empty() {
+            return;
+        }
+        let live: Vec<String> = self
+            .remote_sessions
+            .iter()
+            .filter(|s| {
+                let state = s.state.to_string().to_ascii_lowercase();
+                !state.contains("exited") && !state.contains("failed")
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        let mut opened = 0;
+        for tab in &saved.tabs {
+            let tree = tab.restore(&mut |pane| {
+                if opened >= layout::MAX_RESTORED_PANES {
+                    return None;
+                }
+                let id = self.reopen_pane(pane, &live)?;
+                opened += 1;
+                Some(id)
+            });
+            if let Some(tree) = tree {
+                let focused_pane = tree.first_leaf();
+                self.core.tabs.push(TabWorkspace {
+                    tree,
+                    focused_pane,
+                    zoomed: false,
+                    broadcast: false,
+                });
+            }
+        }
+        self.core.active_tab = saved.active_tab;
+        self.core.clamp_active_tab();
+    }
+
+    fn reopen_pane(&mut self, saved: &SavedPane, live: &[String]) -> Option<PaneId> {
+        let size = self.initial_pane_size();
+        let running = saved
+            .session
+            .as_ref()
+            .filter(|id| live.contains(id))
+            .and_then(|id| Uuid::parse_str(id).ok());
+        let target = match running {
+            Some(session_id) => SessionTarget::Attach {
+                session_id,
+                mode: AttachMode::Writer,
+                last_offset: None,
+            },
+            // An ended SSH session would need credentials again, so it stays closed.
+            None if saved.ssh => return None,
+            None => SessionTarget::Create {
+                backend: BackendSpec::LocalPty {
+                    shell: saved.shell.clone(),
+                    cwd: saved
+                        .cwd
+                        .clone()
+                        .filter(|dir| std::path::Path::new(dir).is_dir()),
+                },
+                size,
+            },
+        };
+        let creating = matches!(target, SessionTarget::Create { .. });
+        let id = self.spawn_pane(target, &saved.title, size)?;
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.requested_shell = saved.shell.clone();
+            pane.is_ssh = saved.ssh;
+            // Keep the directory in the saved layout until the shell reports its own.
+            pane.canvas.terminal.cwd = saved.cwd.as_ref().map(PathBuf::from);
+            pane.restoring = (creating && saved.cwd.is_some()).then(|| saved.clone());
+        }
+        Some(id)
+    }
+
+    /// The gateway refuses some directories (system folders, outside the workspace roots), so a
+    /// restored shell that fails that way starts again in the default one.
+    fn retry_restored_pane(&mut self, old: PaneId) {
+        let Some(saved) = self.panes.get_mut(&old).and_then(|p| p.restoring.take()) else {
+            return;
+        };
+        let without_cwd = SavedPane {
+            session: None,
+            cwd: None,
+            ..saved
+        };
+        let Some(new) = self.reopen_pane(&without_cwd, &[]) else {
+            return;
+        };
+        for tab in &mut self.core.tabs {
+            if tab.tree.replace_leaf(old, new) && tab.focused_pane == old {
+                tab.focused_pane = new;
+            }
+        }
+        if let Some(handle) = self.panes.remove(&old).and_then(|p| p.handle) {
+            self.rt.spawn(async move {
+                let _ = handle.kill().await;
+            });
+        }
+    }
+
+    /// `None` until the previous layout has been handled, so it is never overwritten early.
+    fn layout_json(&self) -> Option<String> {
+        if self.pending_layout.is_some() {
+            return None;
+        }
+        let saved_pane = |id: PaneId| {
+            self.panes
+                .get(&id)
+                .map_or_else(SavedPane::default, |p| SavedPane {
+                    session: p.session_id.map(|sid| sid.to_string()),
+                    shell: p.requested_shell.clone(),
+                    cwd: p
+                        .canvas
+                        .terminal
+                        .cwd
+                        .as_ref()
+                        .map(|c| c.display().to_string()),
+                    ssh: p.is_ssh,
+                    title: p.title.clone(),
+                })
+        };
+        let layout = SavedLayout {
+            active_tab: self.core.active_tab,
+            tabs: self
+                .core
+                .tabs
+                .iter()
+                .map(|t| SavedNode::capture(&t.tree, &saved_pane))
+                .collect(),
+        };
+        serde_json::to_string(&layout).ok()
+    }
+
+    fn save_layout_if_changed(&mut self) {
+        let wait = Duration::from_secs(2).saturating_sub(self.layout_checked_at.elapsed());
+        if !wait.is_zero() {
+            // An idle window repaints rarely, so ask for the frame that will save this change.
+            self.ctx.request_repaint_after(wait);
+            return;
+        }
+        self.layout_checked_at = Instant::now();
+        let Some(json) = self.layout_json() else {
+            return;
+        };
+        if json != self.saved_layout_json {
+            self.saved_layout_json.clone_from(&json);
+            self.rt.spawn_blocking(move || {
+                let _ = layout::save(&layout_path(), &json);
+            });
+        }
+    }
+
     fn broadcasting(&self) -> bool {
         self.core
             .tabs
@@ -858,6 +1026,7 @@ impl OxiditeApp {
                     let mut startup_dispatch: Option<(SessionClientHandle, TermSize, String)> =
                         None;
                     let mut trigger_scan = false;
+                    let mut refused = false;
                     if let Some(pane) = self.panes.get_mut(&pane_id) {
                         let pane_sid_str = pane.session_id.map(|id| id.to_string());
                         match &event {
@@ -878,6 +1047,7 @@ impl OxiditeApp {
                                 ));
                             }
                             SessionEvent::Created(id) => {
+                                pane.restoring = None;
                                 created_sid = Some(id.to_string());
                                 trigger_scan = !pane.is_ssh;
                                 if let (Some(cmd), Some(h)) =
@@ -912,6 +1082,8 @@ impl OxiditeApp {
                             }
                             _ => {}
                         }
+                        refused =
+                            pane.restoring.is_some() && matches!(event, SessionEvent::Error { .. });
                         apply_session_event(pane, event);
                     }
                     if let Some((handle, sz, cmd)) = startup_dispatch {
@@ -920,6 +1092,9 @@ impl OxiditeApp {
                             tokio::time::sleep(Duration::from_millis(120)).await;
                             let _ = handle.input(cmd.into_bytes()).await;
                         });
+                    }
+                    if refused {
+                        self.retry_restored_pane(pane_id);
                     }
                     if trigger_scan {
                         self.spawn_project_scan_for_pane(pane_id);
@@ -997,6 +1172,7 @@ impl OxiditeApp {
                         self.spawn_project_scan_for_pane(pid);
                     }
                     self.remote_sessions = list;
+                    self.restore_layout();
                 }
                 AppMsg::RemoteSessions(Err(_)) => {}
                 AppMsg::GitDock(ev) => {
@@ -1650,6 +1826,10 @@ fn note_activity(pane: &mut PaneState) {
     pane.alert = pane.alert.max(Some(alert));
 }
 
+fn layout_path() -> PathBuf {
+    crate::gateway::oxidite_data_dir().join("layout.json")
+}
+
 fn apply_session_event(pane: &mut PaneState, event: SessionEvent) {
     match event {
         SessionEvent::LinkChanged(link) => {
@@ -1793,6 +1973,7 @@ impl eframe::App for OxiditeApp {
         self.drain_messages();
         self.handle_shortcuts_and_input(ctx);
         self.update_tab_alerts(ctx);
+        self.save_layout_if_changed();
         // Reset after shortcut/input checks so widgets rendered this frame recompute focus cleanly.
         self.text_input_focused = false;
 
@@ -2353,6 +2534,9 @@ impl eframe::App for OxiditeApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(json) = self.layout_json() {
+            let _ = layout::save(&layout_path(), &json);
+        }
         let handles: Vec<SessionClientHandle> =
             self.panes.drain().filter_map(|(_, p)| p.handle).collect();
         self.core.tabs.clear();
