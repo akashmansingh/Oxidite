@@ -1,6 +1,6 @@
 //! Keyboard and clipboard input encoder translating `egui` events into VT byte streams.
 
-use eframe::egui::{Event, Key, Modifiers};
+use eframe::egui::{Event, ImeEvent, Key, Modifiers};
 
 /// Formats pasted text for the PTY/SSH stream, wrapping in bracketed paste markers when enabled.
 #[must_use]
@@ -17,6 +17,29 @@ pub fn encode_paste(text: &str, bracketed_paste: bool) -> Vec<u8> {
     } else {
         normalized.into_bytes()
     }
+}
+
+/// Applies input-method events: `preedit` holds the text still being composed, a finished
+/// composition becomes typed text, and the keys steering the composition are swallowed.
+#[must_use]
+pub fn compose(preedit: &mut String, events: Vec<Event>) -> Vec<Event> {
+    let mut out = Vec::with_capacity(events.len());
+    for event in events {
+        match event {
+            Event::Ime(ImeEvent::Preedit(text)) => *preedit = text,
+            Event::Ime(ImeEvent::Commit(text)) => {
+                preedit.clear();
+                if !text.is_empty() {
+                    out.push(Event::Text(text));
+                }
+            }
+            Event::Ime(ImeEvent::Disabled) => preedit.clear(),
+            Event::Ime(ImeEvent::Enabled) => {}
+            Event::Key { .. } | Event::Text(_) if !preedit.is_empty() => {}
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Encodes one `egui::Event` into VT bytes for the active session, returning `None` if unhandled.
@@ -222,6 +245,25 @@ fn single_ascii_key(key: Key, shift: bool) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composition_reaches_the_shell_only_when_committed() {
+        let enter = Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut preedit = String::new();
+        let typing = vec![Event::Ime(ImeEvent::Preedit("にほ".into())), enter.clone()];
+        assert!(compose(&mut preedit, typing).is_empty());
+        assert_eq!(preedit, "にほ");
+        let done = vec![Event::Ime(ImeEvent::Commit("日本".into()))];
+        assert_eq!(compose(&mut preedit, done), [Event::Text("日本".into())]);
+        assert!(preedit.is_empty());
+        assert_eq!(compose(&mut preedit, vec![enter.clone()]), [enter]);
+    }
 
     #[test]
     fn encodes_arrows_and_ctrl_c() {

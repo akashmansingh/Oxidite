@@ -1857,6 +1857,21 @@ fn show_terminal_cards(ui: &mut egui::Ui, p: &UiPalette, prefs: &mut DesktopPref
 }
 
 fn show_interaction_cards(ui: &mut egui::Ui, p: &UiPalette, prefs: &mut DesktopPrefs) {
+    heading(ui, p, "Keyboard input");
+    setting_card(
+        ui,
+        p,
+        "Default IME input mode",
+        "How Chinese, Japanese, Korean and other composed text is typed in the terminal view.",
+        250.0,
+        |ui| {
+            let choices = [
+                ("system", "Use the system input method"),
+                ("direct", "Direct keys only"),
+            ];
+            dropdown(ui, p, "set-ime-mode", 230.0, &choices, &mut prefs.ime_mode)
+        },
+    );
     heading(ui, p, "Clipboard");
     setting_card(
         ui,

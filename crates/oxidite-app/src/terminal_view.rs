@@ -81,6 +81,8 @@ pub struct TerminalRenderOpts<'a> {
     pub right_click_paste: bool,
     pub word_delimiters: &'a str,
     pub copy_formats: &'a str,
+    /// Let the system input method compose text over the terminal.
+    pub ime: bool,
     pub trim_block_selection: bool,
     pub search_query: &'a str,
     pub palette: &'a UiPalette,
@@ -107,6 +109,8 @@ pub struct TerminalCanvas {
     /// Text the user asked to have colored, with its color index.
     highlights: Vec<(String, usize)>,
     trim_block: bool,
+    /// Text an input method is still composing.
+    pub preedit: String,
 }
 
 impl TerminalCanvas {
@@ -127,6 +131,7 @@ impl TerminalCanvas {
             selecting: false,
             highlights: Vec::new(),
             trim_block: true,
+            preedit: String::new(),
         }
     }
 
@@ -984,6 +989,42 @@ impl TerminalCanvas {
             if self.terminal.grid.display_offset() > 0 {
                 draw_jump(bot_btn_rect, br.hovered(), &opts.atlas.jump_bottom);
             }
+        }
+
+        // Asking for an input method here lets CJK and other composed text be typed.
+        let typing_here =
+            opts.ime && opts.focused && opts.is_active_pane && ui.memory(|m| m.focused().is_none());
+        if typing_here {
+            let cursor = &self.terminal.grid.cursor;
+            let at = Pos2::new(
+                inner.left() + cursor.col as f32 * cell_w,
+                inner.top() + cursor.row as f32 * cell_h,
+            );
+            if !self.preedit.is_empty() {
+                let galley = painter.layout_no_wrap(
+                    self.preedit.clone(),
+                    FontId::new(opts.font_size, FontFamily::Monospace),
+                    to_color32(theme.foreground),
+                );
+                let back = Rect::from_min_size(at, Vec2::new(galley.size().x, cell_h));
+                painter.rect_filled(back, CornerRadius::ZERO, to_color32(theme.selection_bg));
+                painter.galley(at, galley, to_color32(theme.foreground));
+                painter.line_segment(
+                    [back.left_bottom(), back.right_bottom()],
+                    Stroke::new(1.0_f32, to_color32(theme.cursor)),
+                );
+            }
+            // egui works in layer coordinates; the window wants them on screen.
+            let to_screen = ui
+                .ctx()
+                .layer_transform_to_global(ui.layer_id())
+                .unwrap_or_default();
+            ui.output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    rect: to_screen * inner,
+                    cursor_rect: to_screen * Rect::from_min_size(at, Vec2::new(cell_w, cell_h)),
+                });
+            });
         }
 
         if !opts.is_active_pane && opts.dim_inactive_panes {

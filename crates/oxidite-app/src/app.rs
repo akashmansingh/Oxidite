@@ -2299,7 +2299,10 @@ impl OxiditeApp {
         });
 
         let trim_paste = self.prefs.trim_paste_whitespace;
-        let mut events = events;
+        let mut events = match self.active_pane_mut() {
+            Some(pane) => input::compose(&mut pane.canvas.preedit, events),
+            None => events,
+        };
         if let Some(held) = self.paste_to_confirm(&events, plain_ctrl_v) {
             self.pending_paste = Some(held);
             events.retain(|e| !matches!(e, egui::Event::Paste(_)));
@@ -4099,6 +4102,7 @@ impl OxiditeApp {
                         auto_copy_selection: self.prefs.auto_copy_selection,
                         word_delimiters: &self.prefs.word_delimiters,
                         copy_formats: &self.prefs.copy_formats,
+                        ime: self.prefs.ime_mode != "direct",
                         trim_block_selection: self.prefs.trim_block_selection,
                         cursor_style: &self.prefs.cursor_style,
                         cursor_blink: self.prefs.cursor_blink,

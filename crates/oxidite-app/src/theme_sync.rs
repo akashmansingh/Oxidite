@@ -55,6 +55,8 @@ pub struct DesktopPrefs {
     pub trim_block_selection: bool,
     /// `plain`, `html`, `rtf` or `both`.
     pub copy_formats: String,
+    /// `system` or `direct`.
+    pub ime_mode: String,
     /// `strip`, `mru` or `traditional`.
     pub tab_switcher: String,
     pub focus_follows_mouse: bool,
@@ -116,6 +118,7 @@ impl Default for DesktopPrefs {
             chord_timeout_ms: 1500,
             trim_block_selection: true,
             copy_formats: "plain".to_string(),
+            ime_mode: "system".to_string(),
             tab_switcher: "strip".to_string(),
             focus_follows_mouse: false,
             scroll_opacity: false,
