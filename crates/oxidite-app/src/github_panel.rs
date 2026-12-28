@@ -21,6 +21,7 @@ enum Reply {
 pub struct GithubPanel {
     session: Option<String>,
     cwd: Option<String>,
+    branch: String,
     overview: GithubOverview,
     reply: Option<Receiver<Reply>>,
     message: Option<String>,
@@ -181,6 +182,7 @@ impl GithubPanel {
         atlas: &IconAtlas,
         session: Option<&str>,
         cwd: Option<&str>,
+        branch: &str,
         rt: &Runtime,
         rest: Option<&RestClient>,
         ctx: &egui::Context,
@@ -191,7 +193,9 @@ impl GithubPanel {
         };
         let mut reload = false;
         let normalized_cwd = cwd.map(str::to_string);
-        if self.session.as_deref() != Some(session) || self.cwd != normalized_cwd {
+        // An empty branch means "not known yet", which is not a change.
+        let switched = !branch.is_empty() && !self.branch.is_empty() && self.branch != branch;
+        if self.session.as_deref() != Some(session) || self.cwd != normalized_cwd || switched {
             let keep_open = self.issues_panel_open && self.session.as_deref() == Some(session);
             *self = Self {
                 session: Some(session.to_string()),
@@ -200,6 +204,9 @@ impl GithubPanel {
                 ..Self::default()
             };
             reload = true;
+        }
+        if !branch.is_empty() {
+            self.branch = branch.to_string();
         }
         self.poll();
         let busy = self.reply.is_some();

@@ -785,8 +785,17 @@ impl GitDockState {
             .as_deref()
             .filter(|s| !s.is_empty())
             .or(self.loaded_cwd.as_deref());
-        self.github
-            .show(ui, palette, atlas, active_sid, cwd_now, rt, rest, ctx);
+        self.github.show(
+            ui,
+            palette,
+            atlas,
+            active_sid,
+            cwd_now,
+            &self.branches.current,
+            rt,
+            rest,
+            ctx,
+        );
 
         // Top .ptabs row (`Changes <count>` | `History`), height 40px
         let tab_h = 40.0;
