@@ -1,6 +1,7 @@
 //! Right-side Git Changes/History dock and left-sidebar Worktree browser.
 
 use crate::diff_pane::{self, DiffRow, FileViewerState};
+use crate::github_panel::GithubPanel;
 use crate::icons::{self, IconName};
 use crate::web_themes::UiPalette;
 use eframe::egui::{
@@ -113,6 +114,7 @@ pub struct GitDockState {
     pub fetch_menu_open: bool,
     pub commit_menu_open: bool,
     pub commit_msg_focused: bool,
+    pub github: GithubPanel,
     pub loaded_session: Option<String>,
     pub loaded_cwd: Option<String>,
     pub busy: bool,
@@ -589,7 +591,18 @@ impl GitDockState {
             let s_c = sid.to_string();
             let tx_c = tx.clone();
             let ctx_c = ctx.clone();
-            if crate::markdown::is_supported_image_ext(&file_path) {
+            if crate::file_editor::is_media(&file_path) {
+                self.status_banner = None;
+                rt.spawn(async move {
+                    if let Ok(bytes) = r_c.fs_read_bytes(&s_c, &file_path).await {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::host_control::open_media(&file_path, &bytes)
+                        })
+                        .await;
+                    }
+                    ctx_c.request_repaint();
+                });
+            } else if crate::markdown::is_supported_image_ext(&file_path) {
                 self.file_viewer.open_image_loading(&file_path);
                 if self.file_viewer.loading {
                     self.file_viewer.images.insert_loading(file_path.clone());
@@ -764,6 +777,8 @@ impl GitDockState {
         ctx: &egui::Context,
     ) -> Option<GitDockAction> {
         let mut action = None;
+
+        self.github.show(ui, palette, active_sid, rt, rest, ctx);
 
         // Top .ptabs row (`Changes <count>` | `History`), height 40px
         let tab_h = 40.0;

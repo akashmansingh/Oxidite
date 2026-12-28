@@ -1,5 +1,7 @@
 //! Side-by-side syntax-tinted Git Diff viewer and File previewer.
 
+use crate::file_editor::{self, Tool};
+use crate::icons::IconAtlas;
 use crate::icons::{self, IconName};
 use crate::markdown::{MdImageCache, MdImageEntry};
 use crate::web_themes::UiPalette;
@@ -358,6 +360,8 @@ pub enum DiffPaneAction {
     CloseFile,
     InsertFilePath(String),
     OpenUrl(String),
+    Edit(String),
+    OpenWith(Tool, String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -447,9 +451,10 @@ pub fn show_center_pane(
     diff_rows: &[DiffRow],
     file_state: &mut FileViewerState,
     md_ctx: Option<MdRenderCtx<'_>>,
+    atlas: &IconAtlas,
 ) -> Option<DiffPaneAction> {
     if file_state.open {
-        return show_file_viewer(ui, palette, file_state, md_ctx);
+        return show_file_viewer(ui, palette, file_state, md_ctx, atlas);
     }
     show_diff_viewer(ui, palette, diff_path, diff_rows)
 }
@@ -730,6 +735,7 @@ fn show_file_viewer(
     palette: &UiPalette,
     state: &mut FileViewerState,
     md_ctx: Option<MdRenderCtx<'_>>,
+    atlas: &IconAtlas,
 ) -> Option<DiffPaneAction> {
     let mut action = None;
     let image_only_path = state.image_path.clone();
@@ -759,6 +765,13 @@ fn show_file_viewer(
         && (title.to_ascii_lowercase().ends_with(".md")
             || title.to_ascii_lowercase().ends_with(".markdown"));
 
+    let table = if image_only_path.is_none() {
+        file_editor::table_delimiter(&title)
+    } else {
+        None
+    };
+    let has_preview = is_md || table.is_some();
+
     let header_h = 44.0;
     let (h_rect, _) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), header_h),
@@ -778,7 +791,7 @@ fn show_file_viewer(
             ui.horizontal_centered(|ui| {
                 let (ico_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
                 icons::draw_icon(ui.painter(), ico_r, IconName::File, palette.fg32());
-                let right_reserve = if is_md { 220.0 } else { 124.0 };
+                let right_reserve = if has_preview { 320.0 } else { 224.0 };
                 let title_w = (h_rect.width() - right_reserve - 44.0).max(80.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(title_w, 36.0),
@@ -831,7 +844,16 @@ fn show_file_viewer(
                         action = Some(DiffPaneAction::InsertFilePath(full_path.clone()));
                     }
 
-                    if is_md {
+                    if image_only_path.is_none() && !full_path.is_empty() {
+                        if ui.button(RichText::new("Edit").size(12.0)).clicked() {
+                            action = Some(DiffPaneAction::Edit(full_path.clone()));
+                        }
+                        if let Some(tool) = file_editor::open_with_buttons(ui, atlas) {
+                            action = Some(DiffPaneAction::OpenWith(tool, full_path.clone()));
+                        }
+                    }
+
+                    if has_preview {
                         Frame::new()
                             .fill(palette.bg2_32())
                             .stroke(Stroke::new(1.0_f32, palette.line32()))
@@ -938,7 +960,9 @@ fn show_file_viewer(
         return action;
     };
 
-    if is_md && state.mode == FileViewMode::Rendered {
+    if let Some(delimiter) = table.filter(|_| state.mode == FileViewMode::Rendered) {
+        file_editor::show_table(ui, palette, &preview.content, delimiter);
+    } else if is_md && state.mode == FileViewMode::Rendered {
         ScrollArea::vertical()
             .id_salt(("file_md", &preview.path))
             .auto_shrink([false, false])
@@ -1003,7 +1027,7 @@ fn show_file_viewer(
                                 .inner_margin(Margin::symmetric(8, 4))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        RichText::new("Preview truncated at 256 KiB")
+                                        RichText::new("Preview truncated at 2 MiB")
                                             .monospace()
                                             .size(11.5)
                                             .color(palette.mute32()),

@@ -29,6 +29,12 @@ pub struct IconAtlas {
     pub search: TextureHandle,
     pub pane_max: TextureHandle,
     pub pane_min: TextureHandle,
+    pub rail_workspaces: TextureHandle,
+    pub rail_files: TextureHandle,
+    pub rail_devices: TextureHandle,
+    pub vscode: TextureHandle,
+    pub neovim: TextureHandle,
+    pub opencode: TextureHandle,
 }
 
 fn load_rgba_tex(ctx: &egui::Context, name: &str, size: usize, bytes: &[u8]) -> TextureHandle {
@@ -160,6 +166,42 @@ impl IconAtlas {
                 32,
                 include_bytes!("../icons/ico-pane-min.rgba"),
             ),
+            rail_workspaces: load_rgba_tex(
+                ctx,
+                "oxidite-rail-workspaces",
+                48,
+                include_bytes!("../icons/rail-workspaces.rgba"),
+            ),
+            rail_files: load_rgba_tex(
+                ctx,
+                "oxidite-rail-files",
+                48,
+                include_bytes!("../icons/rail-files.rgba"),
+            ),
+            rail_devices: load_rgba_tex(
+                ctx,
+                "oxidite-rail-devices",
+                48,
+                include_bytes!("../icons/rail-devices.rgba"),
+            ),
+            vscode: load_rgba_tex(
+                ctx,
+                "oxidite-logo-vscode",
+                48,
+                include_bytes!("../icons/logo-vscode.rgba"),
+            ),
+            neovim: load_rgba_tex(
+                ctx,
+                "oxidite-logo-neovim",
+                48,
+                include_bytes!("../icons/logo-neovim.rgba"),
+            ),
+            opencode: load_rgba_tex(
+                ctx,
+                "oxidite-logo-opencode",
+                48,
+                include_bytes!("../icons/logo-opencode.rgba"),
+            ),
         }
     }
 }
@@ -170,7 +212,6 @@ pub enum IconName {
     GitDiff,
     Expand,
     Devices,
-    Sessions,
     Folder,
     Branch,
     File,
@@ -298,11 +339,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) 
             );
             painter.line_segment([p16(5.5, 14.0), p16(10.5, 14.0)], stroke);
             painter.line_segment([p16(8.0, 11.0), p16(8.0, 14.0)], stroke);
-        }
-        IconName::Sessions => {
-            painter.line_segment([p16(2.5, 4.0), p16(13.5, 4.0)], stroke);
-            painter.line_segment([p16(2.5, 8.0), p16(13.5, 8.0)], stroke);
-            painter.line_segment([p16(2.5, 12.0), p16(9.5, 12.0)], stroke);
         }
         IconName::Folder => {
             painter.add(Shape::closed_line(

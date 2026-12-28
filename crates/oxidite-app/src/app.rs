@@ -7,6 +7,7 @@ use crate::core_state::{self, FindBarState, LeftRailTab, TabMeta, TabWorkspace, 
 use crate::design_system;
 use crate::dialogs;
 use crate::diff_pane::{self, DiffPaneAction};
+use crate::file_editor::{Editor, EditorAction, Tool};
 use crate::gateway::{self, GatewayBootstrap};
 use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
 use crate::grid_snap::{self, GridSnap};
@@ -92,6 +93,7 @@ struct PaneState {
     last_scanned_cwd: Option<String>,
     banner_dismissed: bool,
     pending_startup_cmd: Option<String>,
+    seen_editor_requests: u64,
     alert: Option<TabAlert>,
     /// Output arrived since the pane was last seen.
     new_unread: bool,
@@ -190,6 +192,8 @@ pub struct OxiditeApp {
     text_input_focused: bool,
     /// Tab being renamed (by one of its panes) and the edit buffer.
     renaming: Option<(PaneId, String)>,
+    /// The file editor; it outlives tab switches so unsaved text is never dropped.
+    editor: Option<Editor>,
     chords: Matcher,
     side_w_last: f32,
     chg_w_last: f32,
@@ -343,6 +347,7 @@ impl OxiditeApp {
             text_input_focused: false,
             chords: Matcher::default(),
             renaming: None,
+            editor: None,
             side_w_last: 240.0,
             chg_w_last: 275.0,
             bootstrap: None,
@@ -573,6 +578,7 @@ impl OxiditeApp {
                 last_scanned_cwd: None,
                 banner_dismissed: false,
                 pending_startup_cmd: None,
+                seen_editor_requests: 0,
                 alert: None,
                 new_unread: false,
                 watch: JobWatch::default(),
@@ -1386,6 +1392,100 @@ impl OxiditeApp {
         {
             new.meta = meta;
         }
+    }
+
+    fn active_session_id(&self) -> Option<String> {
+        let sid = self.active_pane()?.session_id?;
+        Some(sid.to_string())
+    }
+
+    /// Returns false when another file has unsaved changes.
+    fn open_editor(
+        &mut self,
+        session: String,
+        path: String,
+        done_marker: Option<String>,
+        ctx: &egui::Context,
+    ) -> bool {
+        if self.editor.as_ref().is_some_and(|e| e.buffer.dirty()) {
+            self.set_toast("Save or discard the open file first");
+            return false;
+        }
+        let Some(rest) = self.rest.clone() else {
+            return false;
+        };
+        self.close_editor(ctx);
+        let mut editor = Editor::open(&self.rt, rest, ctx.clone(), session, path);
+        editor.done_marker = done_marker;
+        self.editor = Some(editor);
+        self.core.focus_mode = false;
+        true
+    }
+
+    /// Closes the editor and releases a shell that is waiting for it.
+    fn close_editor(&mut self, ctx: &egui::Context) {
+        let Some(editor) = self.editor.take() else {
+            return;
+        };
+        if let Some(marker) = editor.done_marker
+            && let Some(rest) = self.rest.clone()
+        {
+            let ctx = ctx.clone();
+            self.rt.spawn(async move {
+                let _ = rest.fs_write(&editor.session, &marker, "", None).await;
+                ctx.request_repaint();
+            });
+        }
+        self.git_dock.file_viewer.close();
+    }
+
+    fn poll_editor_requests(&mut self, ctx: &egui::Context) {
+        let mut request = None;
+        for pane in self.panes.values_mut() {
+            let count = pane.canvas.terminal.editor_requests;
+            if count == pane.seen_editor_requests {
+                continue;
+            }
+            pane.seen_editor_requests = count;
+            // History replayed on attach must not reopen old requests.
+            if pane.created_at.elapsed() < Duration::from_secs(3) {
+                continue;
+            }
+            if let (Some((nonce, path)), Some(sid)) =
+                (pane.canvas.terminal.editor_request.clone(), pane.session_id)
+            {
+                request = Some((sid.to_string(), nonce, path));
+            }
+        }
+        if let Some((session, nonce, path)) = request {
+            let marker = format!("{path}.oxidite-done-{nonce}");
+            self.open_editor(session, path, Some(marker), ctx);
+        }
+    }
+
+    /// Runs an external tool on `path` in a new tab on the gateway.
+    fn open_with(&mut self, tool: Tool, path: &str) {
+        // The command is typed into a shell: a newline in a name would start a second one.
+        if path.chars().any(char::is_control) {
+            self.set_toast("This file name cannot be passed to a shell safely");
+            return;
+        }
+        let cwd = std::path::Path::new(path)
+            .parent()
+            .map(|d| d.display().to_string());
+        let size = self.initial_pane_size();
+        let command = tool.command(&quote_shell_path(path));
+        self.spawn_new_tab_target_with_cmd(
+            SessionTarget::Create {
+                backend: BackendSpec::LocalPty {
+                    shell: self.default_profile(),
+                    cwd,
+                },
+                size,
+            },
+            tool.label(),
+            Some(command),
+        );
     }
 
     fn show_rename_dialog(&mut self, ctx: &egui::Context) {
@@ -2912,6 +3012,7 @@ impl eframe::App for OxiditeApp {
         self.sync_pane_modes();
         self.track_tabs(ctx);
         self.handle_shortcuts_and_input(ctx);
+        self.poll_editor_requests(ctx);
         self.update_tab_alerts(ctx);
         self.save_layout_if_changed();
         // Reset after shortcut/input checks so widgets rendered this frame recompute focus cleanly.
@@ -3106,12 +3207,15 @@ impl eframe::App for OxiditeApp {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(hdr_inner), |ui| {
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if icons::icon_button(
+                            if icons::texture_icon_button(
                                 ui,
-                                IconName::Sessions,
-                                Vec2::splat(26.0),
-                                15.0,
-                                self.core.left_rail == LeftRailTab::Workspaces,
+                                &self.icon_atlas.rail_workspaces,
+                                icons::TextureIconStyle {
+                                    btn_size: Vec2::splat(26.0),
+                                    icon_px: 17.0,
+                                    pressed: self.core.left_rail == LeftRailTab::Workspaces,
+                                    tint_fg: true,
+                                },
                                 p,
                                 "Workspaces",
                             )
@@ -3119,12 +3223,15 @@ impl eframe::App for OxiditeApp {
                             {
                                 self.core.left_rail = LeftRailTab::Workspaces;
                             }
-                            if icons::icon_button(
+                            if icons::texture_icon_button(
                                 ui,
-                                IconName::Folder,
-                                Vec2::splat(26.0),
-                                15.0,
-                                self.core.left_rail == LeftRailTab::Worktree,
+                                &self.icon_atlas.rail_files,
+                                icons::TextureIconStyle {
+                                    btn_size: Vec2::splat(26.0),
+                                    icon_px: 17.0,
+                                    pressed: self.core.left_rail == LeftRailTab::Worktree,
+                                    tint_fg: true,
+                                },
                                 p,
                                 "Files / Worktree",
                             )
@@ -3132,13 +3239,16 @@ impl eframe::App for OxiditeApp {
                             {
                                 self.core.left_rail = LeftRailTab::Worktree;
                             }
-                            if icons::icon_button(
+                            if icons::texture_icon_button(
                                 ui,
-                                IconName::Devices,
-                                Vec2::splat(26.0),
-                                15.0,
-                                self.settings.open
-                                    && self.settings.section == SettingsSection::Devices,
+                                &self.icon_atlas.rail_devices,
+                                icons::TextureIconStyle {
+                                    btn_size: Vec2::splat(26.0),
+                                    icon_px: 17.0,
+                                    pressed: self.settings.open
+                                        && self.settings.section == SettingsSection::Devices,
+                                    tint_fg: true,
+                                },
                                 p,
                                 "Machines & paired devices",
                             )
@@ -3263,13 +3373,16 @@ impl eframe::App for OxiditeApp {
                 });
             self.chg_w_last = chg_resp.response.rect.width().max(chg_min);
             self.text_input_focused |= self.git_dock.commit_msg_focused;
+            self.text_input_focused |= self.git_dock.github.typing;
             if let Some(GitDockAction::EnsureDiffVisible) = dock_action {
                 self.core.show_diff_pane = true;
             }
         }
 
         // 4. Center-Right Diff & File Viewer (#diffpane / #filepane)
-        if (self.core.show_diff_pane || self.git_dock.file_viewer.open) && !self.core.focus_mode {
+        let wants_center =
+            self.core.show_diff_pane || self.git_dock.file_viewer.open || self.editor.is_some();
+        if wants_center && !self.core.focus_mode {
             let side_used = if self.core.show_sidebar {
                 self.side_w_last
             } else {
@@ -3284,6 +3397,7 @@ impl eframe::App for OxiditeApp {
             let diff_min = 240.0_f32.min(diff_max);
             let def_w = (screen_w * 0.34).clamp(diff_min, diff_max.min(640.0));
             let mut center_action = None;
+            let mut editor_action = None;
             egui::SidePanel::right("oxidite-diffpane")
                 .resizable(true)
                 .default_width(def_w)
@@ -3321,17 +3435,41 @@ impl eframe::App for OxiditeApp {
                                 tx: &self.git_tx,
                                 ctx,
                             });
-                    center_action = diff_pane::show_center_pane(
-                        ui,
-                        p,
-                        self.git_dock.selected_diff_path.as_deref(),
-                        &self.git_dock.diff_rows,
-                        &mut self.git_dock.file_viewer,
-                        md_ctx,
-                    );
+                    if let Some(editor) = self.editor.as_mut() {
+                        Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| {
+                            editor_action =
+                                editor.show(ui, p, &self.icon_atlas, &self.rt, self.rest.as_ref());
+                        });
+                        self.text_input_focused |= ui.ctx().wants_keyboard_input();
+                    } else {
+                        center_action = diff_pane::show_center_pane(
+                            ui,
+                            p,
+                            self.git_dock.selected_diff_path.as_deref(),
+                            &self.git_dock.diff_rows,
+                            &mut self.git_dock.file_viewer,
+                            md_ctx,
+                            &self.icon_atlas,
+                        );
+                    }
                 });
+            match editor_action {
+                Some(EditorAction::Close) => self.close_editor(ctx),
+                Some(EditorAction::OpenWith(tool)) => {
+                    if let Some(path) = self.editor.as_ref().map(|e| e.path.clone()) {
+                        self.open_with(tool, &path);
+                    }
+                }
+                None => {}
+            }
             if let Some(act) = center_action {
                 match act {
+                    DiffPaneAction::Edit(path) => {
+                        if let Some(sid) = self.active_session_id() {
+                            self.open_editor(sid, path, None, ctx);
+                        }
+                    }
+                    DiffPaneAction::OpenWith(tool, path) => self.open_with(tool, &path),
                     DiffPaneAction::CloseDiff | DiffPaneAction::CloseFile => {
                         self.core.show_diff_pane = false;
                     }

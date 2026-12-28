@@ -1518,3 +1518,27 @@ pub fn open_url_in_default_browser(url: &str) -> Result<(), String> {
         Ok(())
     }
 }
+
+/// Plays audio or video fetched from the gateway in the system player.
+pub fn open_media(remote_path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    if !crate::file_editor::is_media(remote_path) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // The remote name is not reused: only its allowlisted extension.
+    let extension = remote_path.rsplit('.').next().unwrap_or_default();
+    let path = std::env::temp_dir().join(format!(
+        "oxidite-media-{}.{}",
+        uuid::Uuid::new_v4(),
+        extension.to_ascii_lowercase()
+    ));
+    std::fs::write(&path, bytes)?;
+    let program = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = std::process::Command::new(program).arg(&path).spawn()?;
+    child.wait().map(|_| ())
+}

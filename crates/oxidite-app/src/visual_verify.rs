@@ -11,7 +11,7 @@ use crate::core_state::TabMeta;
 use crate::design_system;
 use crate::diff_pane::{self, FileViewMode, FileViewerState};
 use crate::git_dock::{GitDockEvent, GitDockState};
-use crate::icons::{self, IconAtlas, IconName};
+use crate::icons::{self, IconAtlas};
 use crate::keybinding_editor::Recorder;
 use crate::keymap::AppAction;
 use crate::overlays::{self, StatusBarModel};
@@ -53,6 +53,7 @@ pub const SNAPSHOT_FILES: &[&str] = &[
     "08_settings_appearance.png",
     "09_settings_shortcuts.png",
     "10_smart_tabs.png",
+    "11_file_editor.png",
 ];
 
 #[derive(Clone)]
@@ -482,6 +483,7 @@ fn draw_sample_left_sidebar(
     ctx: &egui::Context,
     p: &UiPalette,
     activity_log: &VecDeque<ActivityItem>,
+    atlas: &crate::icons::IconAtlas,
 ) {
     egui::SidePanel::left("oxidite-side")
         .resizable(false)
@@ -507,30 +509,39 @@ fn draw_sample_left_sidebar(
                         |ui| {
                             ui.horizontal_centered(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                let _ = icons::icon_button(
+                                let _ = icons::texture_icon_button(
                                     ui,
-                                    IconName::Sessions,
-                                    Vec2::splat(26.0),
-                                    15.0,
-                                    true,
+                                    &atlas.rail_workspaces,
+                                    icons::TextureIconStyle {
+                                        btn_size: Vec2::splat(26.0),
+                                        icon_px: 17.0,
+                                        pressed: true,
+                                        tint_fg: true,
+                                    },
                                     p,
                                     "Workspaces",
                                 );
-                                let _ = icons::icon_button(
+                                let _ = icons::texture_icon_button(
                                     ui,
-                                    IconName::Folder,
-                                    Vec2::splat(26.0),
-                                    15.0,
-                                    false,
+                                    &atlas.rail_files,
+                                    icons::TextureIconStyle {
+                                        btn_size: Vec2::splat(26.0),
+                                        icon_px: 17.0,
+                                        pressed: false,
+                                        tint_fg: true,
+                                    },
                                     p,
                                     "Files / Worktree",
                                 );
-                                let _ = icons::icon_button(
+                                let _ = icons::texture_icon_button(
                                     ui,
-                                    IconName::Devices,
-                                    Vec2::splat(26.0),
-                                    15.0,
-                                    false,
+                                    &atlas.rail_devices,
+                                    icons::TextureIconStyle {
+                                        btn_size: Vec2::splat(26.0),
+                                        icon_px: 17.0,
+                                        pressed: false,
+                                        tint_fg: true,
+                                    },
                                     p,
                                     "Machines & paired devices",
                                 );
@@ -704,7 +715,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         pending_keys: None,
                     },
                 );
-                draw_sample_left_sidebar(ctx, p, &activity);
+                draw_sample_left_sidebar(ctx, p, &activity, &assets.icon_atlas);
                 egui::CentralPanel::default()
                     .frame(design_system::panel_frame(p.bg32()))
                     .show(ctx, |ui| {
@@ -723,6 +734,32 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     &settings_tx,
                     &assets.icon_atlas,
                 );
+            }))
+        }
+        "11_file_editor.png" => {
+            let p = web_themes::palette_by_id("onyx");
+            let file = FsReadResponse {
+                path: "/work/oxidite/src/main.rs".into(),
+                name: "main.rs".into(),
+                content: "// Entry point\nfn main() {\n    let port = 7878;\n    println!(\"listening on {port}\");\n}\n".into(),
+                truncated: false,
+                lossy: false,
+            };
+            let mut editor = crate::file_editor::Editor::from_file("demo".into(), &file);
+            editor.buffer.text.push_str("// edited\n");
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .map_err(|e| e.to_string())?;
+            Ok(render_headless_ui(p, |ctx, assets| {
+                egui::CentralPanel::default()
+                    .frame(design_system::panel_frame(p.bg32()))
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                let _ = editor.show(ui, p, &assets.icon_atlas, &rt, None);
+                            });
+                    });
             }))
         }
         "10_smart_tabs.png" => {
@@ -862,7 +899,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         pending_keys: None,
                     },
                 );
-                draw_sample_left_sidebar(ctx, p, &activity);
+                draw_sample_left_sidebar(ctx, p, &activity, &assets.icon_atlas);
                 egui::SidePanel::right("oxidite-chg")
                     .resizable(false)
                     .exact_width(275.0)
@@ -1089,6 +1126,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     name: "README.md".to_string(),
                     content: md_text.to_string(),
                     truncated: false,
+                    lossy: false,
                 }),
                 image_path: None,
                 images: Default::default(),
@@ -1180,7 +1218,15 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                 egui::CentralPanel::default()
                     .frame(design_system::panel_frame(p.bg32()))
                     .show(ctx, |ui| {
-                        let _ = diff_pane::show_center_pane(ui, p, None, &[], &mut viewer, None);
+                        let _ = diff_pane::show_center_pane(
+                            ui,
+                            p,
+                            None,
+                            &[],
+                            &mut viewer,
+                            None,
+                            &assets.icon_atlas,
+                        );
                     });
             }))
         }
@@ -1463,7 +1509,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         pending_keys: None,
                     },
                 );
-                draw_sample_left_sidebar(ctx, p, &activity);
+                draw_sample_left_sidebar(ctx, p, &activity, &assets.icon_atlas);
                 egui::CentralPanel::default()
                     .frame(design_system::panel_frame(p.bg32()))
                     .show(ctx, |ui| {

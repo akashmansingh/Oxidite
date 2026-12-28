@@ -263,6 +263,24 @@ pub struct FsReadResponse {
     pub name: String,
     pub content: String,
     pub truncated: bool,
+    #[serde(default)]
+    pub lossy: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GithubItem {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GithubOverview {
+    pub available: bool,
+    pub message: String,
+    pub pull_request: Option<GithubItem>,
+    #[serde(default)]
+    pub issues: Vec<GithubItem>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -712,6 +730,71 @@ impl RestClient {
         } else {
             Err(parse_api_error(status, &body))
         }
+    }
+
+    /// Saves a file. `expected` is the content the edit started from; `None` creates a file.
+    pub async fn fs_write(
+        &self,
+        session_id: &str,
+        file_path: &str,
+        content: &str,
+        expected: Option<&str>,
+    ) -> Result<(), ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            session: &'a str,
+            path: &'a str,
+            content: &'a str,
+            expected: Option<&'a str>,
+        }
+        let body = Body {
+            session: session_id,
+            path: file_path,
+            content,
+            expected,
+        };
+        let (status, response) = self
+            .request_json("POST", "/api/v1/fs/write", Some(&body), true)
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(parse_api_error(status, &response))
+        }
+    }
+
+    pub async fn github_overview(&self, session_id: &str) -> Result<GithubOverview, ClientError> {
+        self.get_json(&format!(
+            "/api/v1/github/overview?session={}",
+            encode_path_seg(session_id)
+        ))
+        .await
+    }
+
+    pub async fn github_create_pr(
+        &self,
+        session_id: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<GitOpResponse, ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            session: &'a str,
+            title: &'a str,
+            body: &'a str,
+            draft: bool,
+        }
+        self.post_json(
+            "/api/v1/github/pr",
+            &Body {
+                session: session_id,
+                title,
+                body,
+                draft,
+            },
+        )
+        .await
     }
 
     pub async fn git_changes(&self, session_id: &str) -> Result<GitChangesResponse, ClientError> {

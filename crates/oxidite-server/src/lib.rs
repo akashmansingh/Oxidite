@@ -10,8 +10,10 @@ pub mod cluster_adoption;
 pub mod complete_api;
 pub mod device_connections;
 pub mod devices;
+pub mod files_api;
 pub mod git_api;
 pub mod git_network;
+pub mod github_api;
 pub mod lease_keeper;
 pub mod metrics;
 pub mod origin_guard;
@@ -279,6 +281,15 @@ pub fn create_app(state: AppState) -> Router {
             .route("/fs/list", get(fs_list_handler))
             .route("/fs/read", get(fs_read_handler))
             .route("/fs/raw", get(fs_raw_handler))
+            // JSON escaping can grow a file several times over.
+            .route(
+                "/fs/write",
+                post(files_api::fs_write_handler).layer(axum::extract::DefaultBodyLimit::max(
+                    files_api::MAX_FILE_BYTES * 6,
+                )),
+            )
+            .route("/github/overview", get(github_api::overview_handler))
+            .route("/github/pr", post(github_api::create_pr_handler))
             .route("/project/scan", get(api_project_scan))
             .route("/git/changes", get(git_api::git_changes_handler))
             .route("/git/diff", get(git_api::git_diff_handler))
@@ -1030,6 +1041,8 @@ pub struct FsReadResponse {
     pub name: String,
     pub content: String,
     pub truncated: bool,
+    /// Not valid UTF-8: `content` has replacement characters and must not be saved back.
+    pub lossy: bool,
 }
 
 async fn fs_list_handler(
@@ -1142,7 +1155,7 @@ async fn fs_read_handler(
     headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<FsListQuery>,
 ) -> Result<Json<FsReadResponse>, StatusCode> {
-    const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+    const MAX_PREVIEW_BYTES: usize = files_api::MAX_FILE_BYTES;
     let canon = resolve_readable_workspace_file(&state, peer.map(|c| c.0), &headers, &q).await?;
     let res = tokio::task::spawn_blocking(move || -> Result<FsReadResponse, StatusCode> {
         use std::io::Read;
@@ -1158,6 +1171,7 @@ async fn fs_read_handler(
         if buf.contains(&0) {
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
+        let lossy = std::str::from_utf8(&buf).is_err();
         let content = String::from_utf8_lossy(&buf).into_owned();
         let path_str = canon.to_string_lossy().into_owned();
         let name = canon
@@ -1170,6 +1184,7 @@ async fn fs_read_handler(
             name,
             content,
             truncated,
+            lossy,
         })
     })
     .await
@@ -1196,6 +1211,12 @@ async fn fs_raw_handler(
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
         "gif" => "image/gif",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
         _ => return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
     };
     let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, StatusCode> {

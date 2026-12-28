@@ -2,6 +2,7 @@
 
 use crate::core_state::TabMeta;
 use crate::design_system::{self, DesignTokens};
+use crate::file_editor::Tool;
 use crate::i18n::tr;
 use crate::icons::{self, IconAtlas, IconName};
 use crate::settings_view::SettingsSection;
@@ -248,15 +249,19 @@ fn draw_tab(
         Pos2::new(t_rect.left() + 18.0, t_rect.center().y),
         Vec2::splat(16.0),
     );
-    icons::draw_agent_badge(
-        ui.painter(),
-        badge_r,
-        icon_atlas,
-        tab.active_agent,
-        tab.shell_kind,
-        tab.is_ssh,
-        p,
-    );
+    if let Some(tool) = Tool::from_process(&tab.process) {
+        icons::draw_tex_icon(ui.painter(), badge_r, tool.logo(icon_atlas), Color32::WHITE);
+    } else {
+        icons::draw_agent_badge(
+            ui.painter(),
+            badge_r,
+            icon_atlas,
+            tab.active_agent,
+            tab.shell_kind,
+            tab.is_ssh,
+            p,
+        );
+    }
 
     if let Some(alert) = tab.alert {
         ui.painter().circle_filled(
