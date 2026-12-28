@@ -1,0 +1,15 @@
+#!/bin/sh
+# Opens a file in Oxidite's editor and waits until the editor is closed.
+# Use it as the shell's editor:  export EDITOR=/path/to/oxidite-edit
+set -eu
+[ $# -ge 1 ] || { echo "usage: oxidite-edit FILE" >&2; exit 2; }
+for arg in "$@"; do file=$arg; done
+case $file in /*) ;; *) file=$PWD/$file ;; esac
+[ -e "$file" ] || : >"$file"
+nonce=$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 16)
+done_file=$file.oxidite-done-$nonce
+trap 'rm -f "$done_file"' EXIT
+trap 'exit 130' INT TERM HUP
+printf '\033]5522;edit;%s;%s\007' "$nonce" "$file" >/dev/tty
+echo "Waiting for Oxidite's editor to close (Ctrl+C to cancel)..." >&2
+while [ ! -e "$done_file" ]; do sleep 0.3; done

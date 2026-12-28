@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Edit gateway files in a built-in editor with Markdown and CSV previews, and use it as your shell's `$EDITOR`.
+- Open files in Neovim, VS Code or OpenCode, and see their logos on tabs.
+- The Changes dock shows the branch's pull request and open issues, and can create a pull request (needs `gh`).
+- New icons for the Workspaces, Files and Devices buttons.
 - Copy from the terminal view as HTML, RTF or both, keeping colors.
 - Settings, pop-up questions and the top menus can be shown in Spanish, French or German.
 - New launches can open in the last used window, and `oxidite -e program` runs a program.

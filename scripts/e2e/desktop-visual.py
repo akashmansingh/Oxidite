@@ -25,6 +25,7 @@ EXPECTED_SNAPSHOTS = [
     "08_settings_appearance.png",
     "09_settings_shortcuts.png",
     "10_smart_tabs.png",
+    "11_file_editor.png",
 ]
 EXPECTED_W = 1280
 EXPECTED_H = 800
