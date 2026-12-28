@@ -235,6 +235,42 @@ pub enum EditorAction {
     OpenWith(Tool),
 }
 
+/// At most this many shells can be queued behind the open file.
+const MAX_WAITING: usize = 8;
+
+/// A shell's `$EDITOR` request: the file to open and the file that releases the shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditRequest {
+    pub session: String,
+    pub path: String,
+    pub done_marker: String,
+}
+
+/// Requests that arrived while the editor was busy, oldest first.
+#[derive(Debug, Default)]
+pub struct EditQueue(std::collections::VecDeque<EditRequest>);
+
+impl EditQueue {
+    /// Returns false when the queue is full.
+    pub fn push(&mut self, request: EditRequest) -> bool {
+        let room = self.0.len() < MAX_WAITING;
+        if room {
+            self.0.push_back(request);
+        }
+        room
+    }
+
+    /// The next request, once the editor can be replaced.
+    pub fn next(&mut self, busy: bool) -> Option<EditRequest> {
+        if busy { None } else { self.0.pop_front() }
+    }
+
+    /// Empties the queue, to release every shell when the app quits.
+    pub fn drain(&mut self) -> impl Iterator<Item = EditRequest> + '_ {
+        self.0.drain(..)
+    }
+}
+
 pub struct Editor {
     pub session: String,
     pub path: String,
@@ -286,6 +322,26 @@ impl Editor {
             confirm_close: false,
             done_marker: None,
         }
+    }
+
+    /// Whether opening another file now would lose text or cut a waiting shell loose.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.buffer.dirty() || self.done_marker.is_some()
+    }
+
+    /// Polls load progress for a shell `$EDITOR` request and returns the error if loading failed
+    /// so the caller can release the blocked shell instead of leaving it hung.
+    pub fn poll_waiting_load_abort(&mut self) -> Option<String> {
+        self.poll();
+        if self.done_marker.is_some() && self.buffer.read_only == Some("Not loaded") {
+            return self
+                .status
+                .as_ref()
+                .map(|(msg, _)| msg.clone())
+                .or_else(|| Some("file could not be loaded".to_string()));
+        }
+        None
     }
 
     /// Applies finished loads and saves.
@@ -547,5 +603,51 @@ mod tests {
         assert_eq!(Tool::VsCode.command("'a b'"), "code -- 'a b'");
         assert_eq!(Tool::OpenCode.command("'a'"), "opencode");
         assert_eq!(Tool::from_process("nvim"), Some(Tool::Neovim));
+    }
+
+    #[test]
+    fn a_waiting_shell_or_unsaved_text_keeps_the_editor() {
+        let mut editor = Editor::from_file("s".into(), &file("a"));
+        assert!(!editor.is_busy());
+        editor.done_marker = Some("/w/a.done".into());
+        assert!(editor.is_busy());
+        editor.done_marker = None;
+        editor.buffer.text.push('b');
+        assert!(editor.is_busy());
+    }
+
+    #[test]
+    fn requests_wait_their_turn_in_order() {
+        let request = |path: &str| EditRequest {
+            session: "s".into(),
+            path: path.into(),
+            done_marker: format!("{path}.done"),
+        };
+        let mut queue = EditQueue::default();
+        assert!(queue.push(request("a")) && queue.push(request("b")));
+        assert_eq!(queue.next(true), None);
+        assert_eq!(queue.next(false), Some(request("a")));
+        assert_eq!(queue.next(false), Some(request("b")));
+        for i in 0..MAX_WAITING {
+            assert!(queue.push(request(&i.to_string())));
+        }
+        assert!(!queue.push(request("overflow")));
+    }
+
+    #[test]
+    fn waiting_editor_aborts_on_load_error_while_manual_open_stays_open() {
+        let (tx, rx) = channel();
+        let mut waiting =
+            Editor::with_pending("s".into(), "/tmp/crontab.1".into(), Pending::Loading(rx));
+        waiting.done_marker = Some("/tmp/crontab.1.oxidite-done-1".into());
+        tx.send(Err("HTTP 403".into())).unwrap();
+        assert_eq!(waiting.poll_waiting_load_abort(), Some("HTTP 403".into()));
+
+        let (tx2, rx2) = channel();
+        let mut manual =
+            Editor::with_pending("s".into(), "/tmp/crontab.1".into(), Pending::Loading(rx2));
+        tx2.send(Err("HTTP 403".into())).unwrap();
+        assert_eq!(manual.poll_waiting_load_abort(), None);
+        assert_eq!(manual.buffer.read_only, Some("Not loaded"));
     }
 }

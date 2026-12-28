@@ -189,6 +189,8 @@ pub const TABLE: &[[&str; 4]] = &[
     ["Check this before it goes to the shell: {}.", "Revísalo antes de enviarlo al shell: {}.", "Vérifiez avant l'envoi au shell : {}.", "Vor dem Senden an die Shell prüfen: {}."],
     ["Close Oxidite?", "¿Cerrar Oxidite?", "Fermer Oxidite ?", "Oxidite schließen?"],
     ["{} tabs are open. Their sessions keep running on the gateway.", "Hay {} pestañas abiertas. Sus sesiones siguen en el gateway.", "{} onglets sont ouverts. Leurs sessions continuent sur la passerelle.", "{} Tabs sind offen. Ihre Sitzungen laufen auf dem Gateway weiter."],
+    ["Discard unsaved changes?", "¿Descartar los cambios sin guardar?", "Abandonner les modifications non enregistrées ?", "Ungespeicherte Änderungen verwerfen?"],
+    ["The open file has changes that are not saved.", "El archivo abierto tiene cambios sin guardar.", "Le fichier ouvert contient des modifications non enregistrées.", "Die geöffnete Datei hat ungespeicherte Änderungen."],
     ["Close this tab?", "¿Cerrar esta pestaña?", "Fermer cet onglet ?", "Diesen Tab schließen?"],
     ["It has several panes. Their shells will be ended.", "Tiene varios paneles. Sus shells se cerrarán.", "Il contient plusieurs volets. Leurs shells seront arrêtés.", "Er hat mehrere Bereiche. Ihre Shells werden beendet."],
     ["Copied selection", "Selección copiada", "Sélection copiée", "Auswahl kopiert"],

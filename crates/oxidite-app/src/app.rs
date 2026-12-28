@@ -7,7 +7,7 @@ use crate::core_state::{self, FindBarState, LeftRailTab, TabMeta, TabWorkspace, 
 use crate::design_system;
 use crate::dialogs;
 use crate::diff_pane::{self, DiffPaneAction};
-use crate::file_editor::{Editor, EditorAction, Tool};
+use crate::file_editor::{EditQueue, EditRequest, Editor, EditorAction, Tool};
 use crate::gateway::{self, GatewayBootstrap};
 use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
 use crate::grid_snap::{self, GridSnap};
@@ -161,6 +161,7 @@ enum AppMsg {
     /// The formats could not be put on the clipboard, so only the text goes.
     CopyFailed(String),
     ShareLinkReady(Result<String, String>),
+    EditorMarkerWriteFailed(String),
     RemoteSettingsLoaded(oxidite_client::UserSettingsDto),
     WorktreeCreated(Result<(String, String, BackendSpec), String>),
     FilesChosenForAttach(Vec<PathBuf>),
@@ -205,6 +206,7 @@ pub struct OxiditeApp {
     renaming: Option<(PaneId, String)>,
     /// The file editor; it outlives tab switches so unsaved text is never dropped.
     editor: Option<Editor>,
+    edit_queue: EditQueue,
     chords: Matcher,
     /// Keys held in the previous frame, to read a quickly tapped copy shortcut.
     held_before: egui::Modifiers,
@@ -281,6 +283,8 @@ struct PendingPaste {
 #[derive(Clone, Copy)]
 enum CloseRequest {
     Window,
+    /// Quitting would discard the editor's unsaved text.
+    UnsavedFile,
     /// The tab whose first pane this is.
     Tab(PaneId),
 }
@@ -367,6 +371,7 @@ impl OxiditeApp {
             held_before: egui::Modifiers::NONE,
             renaming: None,
             editor: None,
+            edit_queue: EditQueue::default(),
             side_w_last: 240.0,
             chg_w_last: 275.0,
             bootstrap: None,
@@ -1007,6 +1012,13 @@ impl OxiditeApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             return;
         }
+        // Asked whatever the warning settings say: this is the only copy of the text.
+        if self.editor.as_ref().is_some_and(|e| e.buffer.dirty()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            self.confirm_close = Some(CloseRequest::UnsavedFile);
+            return;
+        }
         if self.prefs.warn_close_multiple && self.core.tabs.len() > 1 && !self.close_confirmed {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_close = Some(CloseRequest::Window);
@@ -1220,6 +1232,10 @@ impl OxiditeApp {
                     tr("{} tabs are open. Their sessions keep running on the gateway.")
                         .replace("{}", &self.core.tabs.len().to_string()),
                 ),
+                CloseRequest::UnsavedFile => (
+                    "Discard unsaved changes?",
+                    tr("The open file has changes that are not saved.").to_string(),
+                ),
                 CloseRequest::Tab(_) => (
                     "Close this tab?",
                     tr("It has several panes. Their shells will be ended.").to_string(),
@@ -1231,6 +1247,10 @@ impl OxiditeApp {
                     match request {
                         CloseRequest::Window => {
                             self.close_confirmed = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        CloseRequest::UnsavedFile => {
+                            self.close_editor(ctx);
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         CloseRequest::Tab(id) => {
@@ -1476,7 +1496,23 @@ impl OxiditeApp {
         Some(sid.to_string())
     }
 
-    /// Returns false when another file has unsaved changes.
+    fn session_handle(&self, session_id: &str) -> Option<SessionClientHandle> {
+        let target = Uuid::parse_str(session_id).ok()?;
+        self.panes
+            .values()
+            .find(|p| p.session_id == Some(target))
+            .and_then(|p| p.handle.clone())
+    }
+
+    fn cancel_waiting_shell(&self, session_id: &str) {
+        if let Some(handle) = self.session_handle(session_id) {
+            self.rt.spawn(async move {
+                let _ = handle.input(vec![0x03]).await;
+            });
+        }
+    }
+
+    /// Returns false when the open file cannot be replaced yet.
     fn open_editor(
         &mut self,
         session: String,
@@ -1484,8 +1520,8 @@ impl OxiditeApp {
         done_marker: Option<String>,
         ctx: &egui::Context,
     ) -> bool {
-        if self.editor.as_ref().is_some_and(|e| e.buffer.dirty()) {
-            self.set_toast("Save or discard the open file first");
+        if self.editor.as_ref().is_some_and(Editor::is_busy) {
+            self.set_toast("Save and close the open file first");
             return false;
         }
         let Some(rest) = self.rest.clone() else {
@@ -1507,9 +1543,20 @@ impl OxiditeApp {
         if let Some(marker) = editor.done_marker
             && let Some(rest) = self.rest.clone()
         {
+            let handle = self.session_handle(&editor.session);
+            let tx_c = self.tx.clone();
+            let path = editor.path;
             let ctx = ctx.clone();
             self.rt.spawn(async move {
-                let _ = rest.fs_write(&editor.session, &marker, "", None).await;
+                if rest
+                    .fs_write(&editor.session, &marker, "", None)
+                    .await
+                    .is_err()
+                    && let Some(h) = handle
+                {
+                    let _ = h.input(vec![0x03]).await;
+                    let _ = tx_c.send(AppMsg::EditorMarkerWriteFailed(path));
+                }
                 ctx.request_repaint();
             });
         }
@@ -1517,7 +1564,21 @@ impl OxiditeApp {
     }
 
     fn poll_editor_requests(&mut self, ctx: &egui::Context) {
-        let mut request = None;
+        if let Some(err) = self
+            .editor
+            .as_mut()
+            .and_then(Editor::poll_waiting_load_abort)
+            && let Some(aborted) = self.editor.take()
+        {
+            self.cancel_waiting_shell(&aborted.session);
+            self.git_dock.file_viewer.close();
+            self.set_toast(format!(
+                "Cannot open {} ({err}) — cancelled waiting shell",
+                aborted.path
+            ));
+        }
+
+        let mut arrived = Vec::new();
         for pane in self.panes.values_mut() {
             let count = pane.canvas.terminal.editor_requests;
             if count == pane.seen_editor_requests {
@@ -1531,13 +1592,65 @@ impl OxiditeApp {
             if let (Some((nonce, path)), Some(sid)) =
                 (pane.canvas.terminal.editor_request.clone(), pane.session_id)
             {
-                request = Some((sid.to_string(), nonce, path));
+                arrived.push(EditRequest {
+                    session: sid.to_string(),
+                    done_marker: format!("{path}.oxidite-done-{nonce}"),
+                    path,
+                });
             }
         }
-        if let Some((session, nonce, path)) = request {
-            let marker = format!("{path}.oxidite-done-{nonce}");
-            self.open_editor(session, path, Some(marker), ctx);
+        let busy = self.editor.as_ref().is_some_and(Editor::is_busy);
+        for request in arrived {
+            if !self.edit_queue.push(request) {
+                self.set_toast("Too many shells are waiting for the editor");
+            } else if busy {
+                self.set_toast("A shell is waiting: close the open file to continue");
+            }
         }
+        if let Some(next) = self.edit_queue.next(busy) {
+            self.open_editor(next.session, next.path, Some(next.done_marker), ctx);
+        }
+    }
+
+    /// Releases every waiting shell before the process ends (falls back to Ctrl+C if the marker
+    /// lies outside allowed gateway folders).
+    fn release_waiting_shells(&mut self) {
+        let Some(rest) = self.rest.clone() else {
+            return;
+        };
+        let mut waiting: Vec<(String, String)> = self
+            .edit_queue
+            .drain()
+            .map(|r| (r.session, r.done_marker))
+            .collect();
+        if let Some(editor) = self.editor.take()
+            && let Some(marker) = editor.done_marker
+        {
+            waiting.push((editor.session, marker));
+        }
+        if waiting.is_empty() {
+            return;
+        }
+        let items: Vec<(String, String, Option<SessionClientHandle>)> = waiting
+            .into_iter()
+            .map(|(session, marker)| {
+                let handle = self.session_handle(&session);
+                (session, marker, handle)
+            })
+            .collect();
+        self.rt.block_on(async {
+            for (session, marker, handle) in items {
+                let write = rest.fs_write(&session, &marker, "", None);
+                let wrote = matches!(
+                    tokio::time::timeout(Duration::from_secs(2), write).await,
+                    Ok(Ok(()))
+                );
+                if !wrote && let Some(h) = handle {
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(800), h.input(vec![0x03])).await;
+                }
+            }
+        });
     }
 
     /// Runs an external tool on `path` in a new tab on the gateway.
@@ -2204,6 +2317,11 @@ impl OxiditeApp {
                 }
                 AppMsg::ShareLinkReady(Err(err)) => {
                     self.set_toast(format!("Share failed: {err}"));
+                }
+                AppMsg::EditorMarkerWriteFailed(path) => {
+                    self.set_toast(format!(
+                        "Could not release marker for {path}; cancelled waiting shell"
+                    ));
                 }
                 AppMsg::ShellProfilesLoaded(profiles) => {
                     self.shell_profiles = profiles.clone();
@@ -3864,6 +3982,7 @@ impl eframe::App for OxiditeApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.release_waiting_shells();
         if let Some(json) = self.layout_json() {
             let _ = layout::save(&layout_path(), &json);
         }
