@@ -1484,7 +1484,7 @@ impl OxiditeApp {
                 size,
             },
             tool.label(),
-            Some(command),
+            Some(format!("{command}\r")),
         );
     }
 
