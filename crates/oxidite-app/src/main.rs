@@ -9,6 +9,7 @@ mod dialogs;
 mod diff_pane;
 mod gateway;
 mod git_dock;
+mod grid_snap;
 mod host_control;
 mod hotkey;
 mod icons;

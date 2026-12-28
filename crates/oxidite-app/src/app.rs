@@ -9,6 +9,7 @@ use crate::dialogs;
 use crate::diff_pane::{self, DiffPaneAction};
 use crate::gateway::{self, GatewayBootstrap};
 use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
+use crate::grid_snap::{self, GridSnap};
 use crate::host_control;
 use crate::hotkey::WindowSummon;
 use crate::icons::{self, IconAtlas, IconName};
@@ -26,7 +27,7 @@ use crate::settings_view::{self, SettingsBgEvent, SettingsSection, SettingsViewS
 use crate::smart_tabs::{JobWatch, TabCommand};
 use crate::split_tree::{DividerRect, PaneId, SplitAxis, SplitNode};
 use crate::ssh_modal::{NewSessionModalState, NewSessionRequest};
-use crate::terminal_view::{TerminalCanvas, TerminalRenderOpts};
+use crate::terminal_view::{self, TerminalCanvas, TerminalRenderOpts};
 use crate::theme_sync::{self, DesktopPrefs};
 use crate::top_ribbon::{self, TabAlert, TabChipModel, TabSide, TopRibbonAction, TopRibbonModel};
 use crate::web_themes::{self, ALL_PALETTES, UiPalette};
@@ -227,6 +228,7 @@ pub struct OxiditeApp {
     switcher: Option<Switcher>,
     wheel_carry: f32,
     launch_size_pending: bool,
+    grid_snap: GridSnap,
     open_default_tab: bool,
     started: Instant,
     new_modal: NewSessionModalState,
@@ -359,6 +361,7 @@ impl OxiditeApp {
             switcher: None,
             wheel_carry: 0.0,
             launch_size_pending,
+            grid_snap: GridSnap::default(),
             open_default_tab: !restore,
             started: Instant::now(),
             new_modal: NewSessionModalState::default(),
@@ -1036,6 +1039,56 @@ impl OxiditeApp {
         ui.ctx()
             .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         self.launch_size_pending = false;
+    }
+
+    fn snap_window_to_grid(&mut self, ui: &egui::Ui) {
+        if !self.prefs.snap_to_grid || self.launch_size_pending {
+            return;
+        }
+        let (window, held, filled) = ui.ctx().input(|i| {
+            let viewport = i.viewport();
+            (
+                viewport.inner_rect,
+                i.pointer.any_down(),
+                viewport.maximized == Some(true) || viewport.fullscreen == Some(true),
+            )
+        });
+        let Some(window) = window else {
+            return;
+        };
+        let due = self.grid_snap.settled(window.size(), held, Instant::now());
+        if self.grid_snap.waiting() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        if !due || filled {
+            return;
+        }
+        // Splits cannot all end on a cell at once, so only a single pane is snapped.
+        let lone = self
+            .core
+            .tabs
+            .get(self.core.active_tab)
+            .is_some_and(|tab| tab.tree.leaf_count() == 1);
+        let Some(pid) = self.active_pane_id().filter(|_| lone) else {
+            return;
+        };
+        let Some(pane) = self.panes.get_mut(&pid).filter(|pane| pane.is_raw()) else {
+            return;
+        };
+        let (w, h) = pane
+            .canvas
+            .cell_size(ui, self.prefs.font_size, self.prefs.line_height);
+        let spare = grid_snap::leftover(
+            pane.canvas.area,
+            egui::vec2(terminal_view::PADDING_X, terminal_view::PADDING_Y),
+            egui::vec2(w, h),
+        );
+        if spare != egui::Vec2::ZERO {
+            let size = window.size() - spare;
+            self.grid_snap.expect(size);
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
     }
 
     fn show_dialogs(&mut self, ctx: &egui::Context, p: &UiPalette) {
@@ -4363,6 +4416,7 @@ impl OxiditeApp {
             }
         }
         self.apply_launch_size(ui);
+        self.snap_window_to_grid(ui);
         if let Some(pid) = close_pane_req {
             self.close_pane(tab_idx, pid);
         }

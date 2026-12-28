@@ -2021,6 +2021,14 @@ fn show_interaction_cards(ui: &mut egui::Ui, p: &UiPalette, prefs: &mut DesktopP
         |ui| pill_toggle(ui, p, &mut prefs.scroll_opacity),
     );
 
+    setting_card(
+        ui,
+        p,
+        "Snap window resizing to character grid",
+        "Applies to the terminal view with a single pane.",
+        96.0,
+        |ui| pill_toggle(ui, p, &mut prefs.snap_to_grid),
+    );
     heading(ui, p, "Warnings");
     setting_card(
         ui,

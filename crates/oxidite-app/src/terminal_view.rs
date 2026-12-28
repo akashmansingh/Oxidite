@@ -22,8 +22,8 @@ use oxidite_vt::{
     terminal::Terminal,
 };
 
-const PADDING_X: f32 = 10.0;
-const PADDING_Y: f32 = 8.0;
+pub const PADDING_X: f32 = 10.0;
+pub const PADDING_Y: f32 = 8.0;
 const DEFAULT_SCROLLBACK: usize = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,6 +109,8 @@ pub struct TerminalCanvas {
     /// Text the user asked to have colored, with its color index.
     highlights: Vec<(String, usize)>,
     trim_block: bool,
+    /// Room the grid was last drawn in.
+    pub area: Vec2,
     /// Text an input method is still composing.
     pub preedit: String,
 }
@@ -131,6 +133,7 @@ impl TerminalCanvas {
             selecting: false,
             highlights: Vec::new(),
             trim_block: true,
+            area: Vec2::ZERO,
             preedit: String::new(),
         }
     }
@@ -523,6 +526,7 @@ impl TerminalCanvas {
         }
 
         let (cell_w, cell_h) = self.measure_cell(ui, opts.font_size, opts.line_height);
+        self.area = avail;
         let inner = rect.shrink2(Vec2::new(PADDING_X, PADDING_Y));
         let cols = ((inner.width() / cell_w).floor() as usize).clamp(10, 500) as u16;
         let rows = ((inner.height() / cell_h).floor() as usize).clamp(3, 200) as u16;
