@@ -65,6 +65,17 @@ pub struct ShellProfileInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCliInfo {
+    pub id: String,
+    pub label: String,
+    pub command: String,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BackendSpec {
     LocalPty {
         shell: Option<String>,

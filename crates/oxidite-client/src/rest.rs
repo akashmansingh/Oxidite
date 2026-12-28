@@ -267,17 +267,49 @@ pub struct FsReadResponse {
     pub lossy: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GithubLabel {
+    pub name: String,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GithubAuthor {
+    pub login: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GithubItem {
     pub number: u64,
     pub title: String,
     pub url: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub labels: Vec<GithubLabel>,
+    #[serde(default)]
+    pub author: Option<GithubAuthor>,
+    #[serde(default, alias = "updatedAt")]
+    pub updated_at: String,
+    #[serde(default)]
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GithubOverview {
     pub available: bool,
     pub message: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub repo_url: Option<String>,
+    #[serde(default)]
+    pub create_pr_url: Option<String>,
     pub pull_request: Option<GithubItem>,
     #[serde(default)]
     pub issues: Vec<GithubItem>,
@@ -593,6 +625,10 @@ impl RestClient {
         &self,
     ) -> Result<Vec<oxidite_proto::ShellProfileInfo>, ClientError> {
         self.get_json("/api/v1/runtime/shell-profiles").await
+    }
+
+    pub async fn list_agent_clis(&self) -> Result<Vec<oxidite_proto::AgentCliInfo>, ClientError> {
+        self.get_json("/api/v1/runtime/agents").await
     }
 
     pub async fn admin_shutdown(&self) -> Result<(), ClientError> {

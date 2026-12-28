@@ -273,6 +273,7 @@ pub fn create_app(state: AppState) -> Router {
                 "/runtime/shell-profiles",
                 get(runtime_shell_profiles_handler),
             )
+            .route("/runtime/agents", get(runtime_agents_handler))
             .route("/runtime/device-hint", get(runtime_device_hint_handler))
             .route(
                 "/settings",
@@ -1344,6 +1345,40 @@ async fn runtime_shell_profiles_handler(
     Ok(Json(profiles))
 }
 
+async fn runtime_agents_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<oxidite_proto::AgentCliInfo>>, api_error::ApiError> {
+    enforce_peer_rate_limit(
+        &state,
+        peer,
+        &headers,
+        "runtime_shells",
+        "Rate limit exceeded on runtime agents endpoint",
+    )?;
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    authz::authorize(&principal, authz::Action::AccessWorkspace)?;
+
+    if !state.security.is_local_pty_allowed() {
+        return Ok(Json(Vec::new()));
+    }
+    let discovered = tokio::task::spawn_blocking(oxidite_pty::env_discover::discover_agent_clis)
+        .await
+        .unwrap_or_default();
+    let agents = discovered
+        .into_iter()
+        .map(|a| oxidite_proto::AgentCliInfo {
+            id: a.id,
+            label: a.label,
+            command: a.command,
+            installed: a.installed,
+            source: a.source,
+        })
+        .collect();
+    Ok(Json(agents))
+}
+
 #[derive(Deserialize, Default)]
 pub struct ListSessionsQuery {
     pub limit: Option<usize>,
@@ -1435,10 +1470,11 @@ async fn collect_sessions(state: &AppState, principal: &authz::AuthPrincipal) ->
                     let foreground = shell_pid.and_then(|pid| probe.foreground_for_shell(pid));
                     let osc = (!title.trim().is_empty()).then_some(title.as_str());
                     let agent = match shell_pid {
-                        Some(pid) => probe.detect_for_shell(pid, osc),
+                        Some(pid) => probe.detect_for_shell_dynamic(pid, osc),
                         None => oxidite_pty::agent_detect::detect_agent_from_argv_and_title(
                             None, None, osc,
-                        ),
+                        )
+                        .map(|a| (a.id().to_string(), a.label().to_string())),
                     };
                     (agent, foreground)
                 })
@@ -1446,8 +1482,8 @@ async fn collect_sessions(state: &AppState, principal: &authz::AuthPrincipal) ->
                 .unwrap_or_default();
 
                 let custom_label = state.manager.get_label(id);
-                let active_agent = agent.map(|a| a.id().to_string());
-                let agent_label = agent.map(|a| a.label().to_string());
+                let active_agent = agent.as_ref().map(|(id, _)| id.clone());
+                let agent_label = agent.map(|(_, lbl)| lbl);
                 list.push(SessionInfo {
                     id: id.to_string(),
                     state: sess_state,

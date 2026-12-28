@@ -7,6 +7,7 @@ use thiserror::Error;
 pub mod agent_detect;
 #[cfg(any(windows, test))]
 mod clink;
+pub mod env_discover;
 mod foreground;
 #[cfg(any(windows, test))]
 mod visual_studio;
@@ -419,15 +420,19 @@ fn resolve_unix_shell(name: &str) -> Option<String> {
 fn push_visual_studio_profiles(profiles: &mut Vec<DetectedShellProfile>) {
     let instances = visual_studio::instances();
     for (idx, vs) in instances.iter().enumerate() {
-        // Two editions of one year (say Community and Build Tools) need distinct labels.
-        let earlier = instances[..idx]
-            .iter()
-            .filter(|o| o.year == vs.year)
-            .count();
-        let suffix = if earlier == 0 {
-            String::new()
+        let same_year_count = instances.iter().filter(|o| o.year == vs.year).count();
+        let edition_tag = if same_year_count > 1 && !vs.edition.is_empty() {
+            format!(" {}", vs.edition)
         } else {
-            format!(" ({})", earlier + 1)
+            let earlier = instances[..idx]
+                .iter()
+                .filter(|o| o.year == vs.year)
+                .count();
+            if earlier == 0 {
+                String::new()
+            } else {
+                format!(" #{}", earlier + 1)
+            }
         };
         for (prefix, name, kind) in [
             ("vs-cmd", "Developer Command Prompt", "cmd"),
@@ -435,7 +440,7 @@ fn push_visual_studio_profiles(profiles: &mut Vec<DetectedShellProfile>) {
         ] {
             profiles.push(DetectedShellProfile {
                 id: format!("{prefix}:{}", vs.id),
-                label: format!("{name} for VS {}{suffix}", vs.year),
+                label: format!("{name} for VS {}{edition_tag}", vs.year),
                 kind: kind.to_string(),
                 is_default: false,
             });
@@ -443,104 +448,166 @@ fn push_visual_studio_profiles(profiles: &mut Vec<DetectedShellProfile>) {
     }
 }
 
-/// Discovers installed OS shell profiles (PowerShell, Command Prompt, Git Bash, WSL distros on Windows;
-/// Bash, Zsh, Fish, PowerShell, sh on Linux and macOS) using safe identifiers only.
-#[must_use]
-pub fn detect_shell_profiles() -> Vec<DetectedShellProfile> {
-    let mut profiles = Vec::new();
+#[cfg(windows)]
+fn detect_windows_shell_profiles(profiles: &mut Vec<DetectedShellProfile>) {
+    let (default_prog, _) = detect_default_shell();
+    let def_kind = shell_kind_from_program(&default_prog).unwrap_or("powershell");
+    let mut marked_default = false;
 
-    #[cfg(windows)]
-    {
-        let (default_prog, _) = detect_default_shell();
-        let def_kind = shell_kind_from_program(&default_prog).unwrap_or("powershell");
-        let mut marked_default = false;
+    if resolve_pwsh7_only().is_some() {
+        let is_def = def_kind == "powershell" && !marked_default;
+        marked_default |= is_def;
+        profiles.push(DetectedShellProfile {
+            id: "pwsh".to_string(),
+            label: "PowerShell".to_string(),
+            kind: "powershell".to_string(),
+            is_default: is_def,
+        });
+    }
+    if resolve_win_powershell_only().is_some() {
+        let is_def = !marked_default && def_kind == "powershell";
+        marked_default |= is_def;
+        profiles.push(DetectedShellProfile {
+            id: "SystemPowerShell".to_string(),
+            label: "Windows PowerShell".to_string(),
+            kind: "powershell".to_string(),
+            is_default: is_def,
+        });
+    }
+    if resolve_cmd_exe().is_some() {
+        let is_def = !marked_default && def_kind == "cmd";
+        profiles.push(DetectedShellProfile {
+            id: "cmd".to_string(),
+            label: "Command Prompt".to_string(),
+            kind: "cmd".to_string(),
+            is_default: is_def,
+        });
+    }
+    if resolve_git_bash().is_some() {
+        profiles.push(DetectedShellProfile {
+            id: "git-bash".to_string(),
+            label: "Git Bash".to_string(),
+            kind: "bash".to_string(),
+            is_default: false,
+        });
+    }
+    if env_discover::resolve_msys2_bash().is_some() {
+        profiles.push(DetectedShellProfile {
+            id: "msys2".to_string(),
+            label: "MSYS2 Bash".to_string(),
+            kind: "msys2".to_string(),
+            is_default: false,
+        });
+    }
+    if env_discover::resolve_cygwin_bash().is_some() {
+        profiles.push(DetectedShellProfile {
+            id: "cygwin".to_string(),
+            label: "Cygwin Bash".to_string(),
+            kind: "cygwin".to_string(),
+            is_default: false,
+        });
+    }
+    if env_discover::find_command_in_env("az").is_some() {
+        profiles.push(DetectedShellProfile {
+            id: "azure-cli".to_string(),
+            label: "Azure CLI Shell".to_string(),
+            kind: "azure".to_string(),
+            is_default: false,
+        });
+    }
+    if env_discover::find_command_in_env("gcloud").is_some() {
+        profiles.push(DetectedShellProfile {
+            id: "gcloud".to_string(),
+            label: "Google Cloud SDK".to_string(),
+            kind: "gcloud".to_string(),
+            is_default: false,
+        });
+    }
+    push_visual_studio_profiles(profiles);
+    for distro in detect_wsl_distros() {
+        let kind = classify_wsl_distro_kind(&distro).to_string();
+        profiles.push(DetectedShellProfile {
+            id: format!("wsl:{distro}"),
+            label: distro,
+            kind,
+            is_default: false,
+        });
+    }
+}
 
-        if resolve_pwsh7_only().is_some() {
-            let is_def = def_kind == "powershell" && !marked_default;
-            marked_default |= is_def;
+#[cfg(not(windows))]
+fn detect_unix_shell_profiles(profiles: &mut Vec<DetectedShellProfile>) {
+    let (default_prog, _) = detect_default_shell();
+    let def_name = std::path::Path::new(&default_prog)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sh");
+
+    let candidates: &[(&str, &str, &str)] = if cfg!(target_os = "macos") {
+        &[
+            ("zsh", "Zsh", "zsh"),
+            ("bash", "Bash", "bash"),
+            ("fish", "Fish", "fish"),
+            ("pwsh", "PowerShell", "powershell"),
+            ("sh", "POSIX sh", "sh"),
+        ]
+    } else {
+        &[
+            ("bash", "Bash", "bash"),
+            ("zsh", "Zsh", "zsh"),
+            ("fish", "Fish", "fish"),
+            ("pwsh", "PowerShell", "powershell"),
+            ("sh", "POSIX sh", "sh"),
+        ]
+    };
+    for &(id, label, kind) in candidates {
+        if resolve_unix_shell(id).is_some() {
             profiles.push(DetectedShellProfile {
-                id: "pwsh".to_string(),
-                label: "PowerShell".to_string(),
-                kind: "powershell".to_string(),
-                is_default: is_def,
+                id: id.to_string(),
+                label: label.to_string(),
+                kind: kind.to_string(),
+                is_default: def_name == id,
             });
         }
-        if resolve_win_powershell_only().is_some() {
-            let is_def = !marked_default && def_kind == "powershell";
-            marked_default |= is_def;
+    }
+    for (id, label, kind) in env_discover::read_etc_shells() {
+        if !profiles.iter().any(|p| p.id == id) {
             profiles.push(DetectedShellProfile {
-                id: "SystemPowerShell".to_string(),
-                label: "Windows PowerShell".to_string(),
-                kind: "powershell".to_string(),
-                is_default: is_def,
-            });
-        }
-        if resolve_cmd_exe().is_some() {
-            let is_def = !marked_default && def_kind == "cmd";
-            profiles.push(DetectedShellProfile {
-                id: "cmd".to_string(),
-                label: "Command Prompt".to_string(),
-                kind: "cmd".to_string(),
-                is_default: is_def,
-            });
-        }
-        if resolve_git_bash().is_some() {
-            profiles.push(DetectedShellProfile {
-                id: "git-bash".to_string(),
-                label: "Git Bash".to_string(),
-                kind: "bash".to_string(),
-                is_default: false,
-            });
-        }
-        push_visual_studio_profiles(&mut profiles);
-        for distro in detect_wsl_distros() {
-            let kind = classify_wsl_distro_kind(&distro).to_string();
-            profiles.push(DetectedShellProfile {
-                id: format!("wsl:{distro}"),
-                label: distro,
+                id,
+                label,
                 kind,
                 is_default: false,
             });
         }
     }
-
-    #[cfg(not(windows))]
-    {
-        let (default_prog, _) = detect_default_shell();
-        let def_name = std::path::Path::new(&default_prog)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("sh");
-
-        let candidates: &[(&str, &str, &str)] = if cfg!(target_os = "macos") {
-            &[
-                ("zsh", "Zsh", "zsh"),
-                ("bash", "Bash", "bash"),
-                ("fish", "Fish", "fish"),
-                ("pwsh", "PowerShell", "powershell"),
-                ("sh", "POSIX sh", "sh"),
-            ]
-        } else {
-            &[
-                ("bash", "Bash", "bash"),
-                ("zsh", "Zsh", "zsh"),
-                ("fish", "Fish", "fish"),
-                ("pwsh", "PowerShell", "powershell"),
-                ("sh", "POSIX sh", "sh"),
-            ]
-        };
-        for &(id, label, kind) in candidates {
-            if resolve_unix_shell(id).is_some() {
-                profiles.push(DetectedShellProfile {
-                    id: id.to_string(),
-                    label: label.to_string(),
-                    kind: kind.to_string(),
-                    is_default: def_name == id,
-                });
-            }
-        }
+    if env_discover::find_command_in_env("az").is_some() {
+        profiles.push(DetectedShellProfile {
+            id: "azure-cli".to_string(),
+            label: "Azure CLI Shell".to_string(),
+            kind: "azure".to_string(),
+            is_default: false,
+        });
     }
+    if env_discover::find_command_in_env("gcloud").is_some() {
+        profiles.push(DetectedShellProfile {
+            id: "gcloud".to_string(),
+            label: "Google Cloud SDK".to_string(),
+            kind: "gcloud".to_string(),
+            is_default: false,
+        });
+    }
+}
 
+/// Discovers installed OS shell profiles (PowerShell, Command Prompt, Git Bash, MSYS2/Cygwin,
+/// Cloud CLIs, and WSL distros on Windows; Bash, Zsh, Fish, `/etc/shells`, Cloud CLIs on Unix)
+/// using safe identifiers only.
+#[must_use]
+pub fn detect_shell_profiles() -> Vec<DetectedShellProfile> {
+    let mut profiles = Vec::new();
+    #[cfg(windows)]
+    detect_windows_shell_profiles(&mut profiles);
+    #[cfg(not(windows))]
+    detect_unix_shell_profiles(&mut profiles);
     profiles
 }
 
@@ -633,7 +700,7 @@ fn resolve_named_unix_or_git_bash(id: &str, unix_bin: &str) -> Result<ShellComma
 /// Under no circumstances is a browser allowed to pass an arbitrary executable path.
 pub fn resolve_safe_shell(shell_id: Option<&str>) -> Result<ShellCommand, ShellError> {
     match shell_id {
-        None | Some("" | "default") => Ok(ShellCommand::default_shell()),
+        None | Some("" | "default" | "azure-cli" | "gcloud") => Ok(ShellCommand::default_shell()),
         Some("SystemPowerShell" | "powershell") => {
             #[cfg(windows)]
             if shell_id == Some("SystemPowerShell")
@@ -663,8 +730,22 @@ pub fn resolve_safe_shell(shell_id: Option<&str>) -> Result<ShellCommand, ShellE
             found.ok_or_else(|| ShellError::ProfileUnavailable("cmd".to_string()))
         }
         Some("git-bash") => resolve_named_unix_or_git_bash("git-bash", "bash"),
+        Some("msys2") => {
+            #[cfg(windows)]
+            let found = env_discover::resolve_msys2_bash().map(ShellCommand::new);
+            #[cfg(not(windows))]
+            let found: Option<ShellCommand> = None;
+            found.ok_or_else(|| ShellError::ProfileUnavailable("msys2".to_string()))
+        }
+        Some("cygwin") => {
+            #[cfg(windows)]
+            let found = env_discover::resolve_cygwin_bash().map(ShellCommand::new);
+            #[cfg(not(windows))]
+            let found: Option<ShellCommand> = None;
+            found.ok_or_else(|| ShellError::ProfileUnavailable("cygwin".to_string()))
+        }
         Some("bash") => resolve_named_unix_or_git_bash("bash", "bash"),
-        Some(unix_id @ ("zsh" | "fish" | "sh")) => {
+        Some(unix_id @ ("zsh" | "fish" | "sh" | "nu" | "elvish" | "dash" | "ksh" | "tcsh")) => {
             #[cfg(not(windows))]
             let found = resolve_unix_shell(unix_id);
             #[cfg(windows)]
@@ -1249,7 +1330,7 @@ impl PtyReader {
     }
 }
 
-const POWERSHELL_PROMPT_HOOK: &str = r#"$__oxOrig = $function:prompt; function global:prompt { try { $l = $executionContext.SessionState.Path.CurrentLocation; if ($l.Provider.Name -eq 'FileSystem') { [System.IO.Directory]::SetCurrentDirectory($l.ProviderPath); [Console]::Write(([char]27) + ']9;9;' + $l.ProviderPath + ([char]27) + '\') } } catch {}; if ($__oxOrig) { & $__oxOrig } else { "PS $($executionContext.SessionState.Path.CurrentLocation)> " } }"#;
+const POWERSHELL_PROMPT_HOOK: &str = r#"$__oxOrig = $function:prompt; function global:prompt { try { $l = $executionContext.SessionState.Path.CurrentLocation; if ($l.Provider.Name -eq 'FileSystem') { [System.IO.Directory]::SetCurrentDirectory($l.ProviderPath); [Console]::Write(([char]27) + ']9;9;' + $l.ProviderPath + ([char]27) + '\') }; [Console]::Write(([char]27) + ']133;A' + ([char]27) + '\') } catch {}; if ($__oxOrig) { & $__oxOrig } else { "PS $($executionContext.SessionState.Path.CurrentLocation)> " } }"#;
 
 fn is_powershell_binary(program: &str) -> bool {
     let name = std::path::Path::new(program)
@@ -1340,7 +1421,18 @@ pub fn spawn_in_directory(
     let is_pwsh_interactive = cmd.args.is_empty() && is_powershell_binary(&cmd.program);
     let mut builder = CommandBuilder::new(cmd.program);
     if is_pwsh_interactive {
-        builder.args(["-NoLogo", "-NoExit", "-Command", POWERSHELL_PROMPT_HOOK]);
+        if cfg!(windows) {
+            builder.args([
+                "-NoLogo",
+                "-NoExit",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                POWERSHELL_PROMPT_HOOK,
+            ]);
+        } else {
+            builder.args(["-NoLogo", "-NoExit", "-Command", POWERSHELL_PROMPT_HOOK]);
+        }
     } else {
         builder.args(cmd.args);
     }
@@ -1348,6 +1440,7 @@ pub fn spawn_in_directory(
         let clean_cwd = strip_win_verbatim_prefix(cwd.to_path_buf());
         builder.cwd(clean_cwd);
     }
+    builder.env("PATH", env_discover::enriched_path_env());
     builder.env("TERM", "xterm-256color");
     builder.env("COLORTERM", "truecolor");
     builder.env("TERM_PROGRAM", "Oxidite");

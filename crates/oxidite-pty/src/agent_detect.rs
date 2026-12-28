@@ -25,6 +25,14 @@ pub enum AgentKind {
     Devin,
     Cursor,
     Antigravity,
+    OpenCode,
+    Hermes,
+    Aider,
+    Cline,
+    Goose,
+    Amp,
+    Gemini,
+    Qwen,
 }
 
 impl AgentKind {
@@ -35,6 +43,14 @@ impl AgentKind {
             Self::Devin => "devin",
             Self::Cursor => "cursor",
             Self::Antigravity => "antigravity",
+            Self::OpenCode => "opencode",
+            Self::Hermes => "hermes",
+            Self::Aider => "aider",
+            Self::Cline => "cline",
+            Self::Goose => "goose",
+            Self::Amp => "amp",
+            Self::Gemini => "gemini",
+            Self::Qwen => "qwen",
         }
     }
 
@@ -45,6 +61,14 @@ impl AgentKind {
             Self::Devin => "Devin",
             Self::Cursor => "Cursor",
             Self::Antigravity => "Antigravity",
+            Self::OpenCode => "OpenCode",
+            Self::Hermes => "Hermes Agent",
+            Self::Aider => "Aider",
+            Self::Cline => "Cline",
+            Self::Goose => "Goose",
+            Self::Amp => "Amp",
+            Self::Gemini => "Gemini CLI",
+            Self::Qwen => "Qwen Code",
         }
     }
 }
@@ -134,6 +158,14 @@ fn match_token(base_lower: &str) -> Option<AgentKind> {
         // Plain `cursor` is the IDE launcher, not the agent CLI: only `cursor-agent` counts.
         "cursor-agent" => Some(AgentKind::Cursor),
         "antigravity" | "agy" => Some(AgentKind::Antigravity),
+        "opencode" => Some(AgentKind::OpenCode),
+        "hermes" | "hermes-agent" => Some(AgentKind::Hermes),
+        "aider" | "aider-ce" => Some(AgentKind::Aider),
+        "cline" | "cline-cli" => Some(AgentKind::Cline),
+        "goose" => Some(AgentKind::Goose),
+        "amp" => Some(AgentKind::Amp),
+        "gemini" => Some(AgentKind::Gemini),
+        "qwen" => Some(AgentKind::Qwen),
         _ => None,
     }
 }
@@ -165,6 +197,28 @@ fn match_script_path(argv1: &str) -> Option<AgentKind> {
     }
     if norm.contains("/antigravity/") || norm.ends_with("/antigravity") || norm.ends_with("/agy") {
         return Some(AgentKind::Antigravity);
+    }
+    if norm.contains("opencode")
+        || norm.ends_with("/opencode")
+        || norm.ends_with("/opencode.js")
+        || norm.ends_with("/opencode.mjs")
+    {
+        return Some(AgentKind::OpenCode);
+    }
+    if norm.contains("hermes") || norm.ends_with("/hermes") || norm.ends_with("/hermes.py") {
+        return Some(AgentKind::Hermes);
+    }
+    if norm.contains("aider") || norm.ends_with("/aider") {
+        return Some(AgentKind::Aider);
+    }
+    if norm.contains("cline") || norm.ends_with("/cline") || norm.ends_with("/cline.js") {
+        return Some(AgentKind::Cline);
+    }
+    if norm.contains("gemini-cli") || norm.ends_with("/gemini") || norm.ends_with("/gemini.js") {
+        return Some(AgentKind::Gemini);
+    }
+    if norm.contains("qwen-code") || norm.ends_with("/qwen") {
+        return Some(AgentKind::Qwen);
     }
     None
 }
@@ -224,6 +278,18 @@ fn match_title(title: &str) -> Option<AgentKind> {
     }
     if lower.contains("cursor agent") || lower == "cursor" {
         return Some(AgentKind::Cursor);
+    }
+    if title_matches_cli_label(&lower, "opencode", &["opencode"]) {
+        return Some(AgentKind::OpenCode);
+    }
+    if title_matches_cli_label(&lower, "hermes", &["hermes agent"]) {
+        return Some(AgentKind::Hermes);
+    }
+    if title_matches_cli_label(&lower, "aider", &["aider"]) {
+        return Some(AgentKind::Aider);
+    }
+    if title_matches_cli_label(&lower, "cline", &["cline"]) {
+        return Some(AgentKind::Cline);
     }
     None
 }
@@ -343,7 +409,7 @@ pub struct ProcessProbeCache {
 
 impl Default for ProcessProbeCache {
     fn default() -> Self {
-        Self::new(Duration::from_secs(2))
+        Self::new(Duration::from_millis(300))
     }
 }
 
@@ -406,6 +472,44 @@ impl ProcessProbeCache {
         } else {
             None
         }
+    }
+
+    /// Dynamic detection returning `(id, label)` for built-in agents OR custom user-configured
+    /// agents from `~/.oxidite/agents.json` / `OXIDITE_AGENT_CLIS`.
+    pub fn detect_for_shell_dynamic(
+        &self,
+        shell_pid: u32,
+        osc_title: Option<&str>,
+    ) -> Option<(String, String)> {
+        if let Some(kind) = self.detect_for_shell(shell_pid, osc_title) {
+            return Some((kind.id().to_string(), kind.label().to_string()));
+        }
+        let custom = crate::env_discover::load_custom_agents();
+        if custom.is_empty() {
+            return None;
+        }
+        let descendants = self.descendants_of(shell_pid);
+        for node in descendants {
+            let base = basename_lower(&node.exe_name);
+            let stem = base
+                .strip_suffix(".exe")
+                .or_else(|| base.strip_suffix(".cmd"))
+                .or_else(|| base.strip_suffix(".ps1"))
+                .unwrap_or(&base);
+            if let Some(hit) = custom.iter().find(|c| {
+                c.id.eq_ignore_ascii_case(stem)
+                    || c.command.eq_ignore_ascii_case(stem)
+                    || c.aliases.iter().any(|a| a == stem)
+            }) {
+                let lbl = if hit.label.trim().is_empty() {
+                    hit.id.clone()
+                } else {
+                    hit.label.clone()
+                };
+                return Some((hit.id.clone(), lbl));
+            }
+        }
+        None
     }
 
     pub(crate) fn descendants_of(&self, root_pid: u32) -> Vec<ProcNode> {
