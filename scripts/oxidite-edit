@@ -6,6 +6,7 @@ set -eu
 for arg in "$@"; do file=$arg; done
 case $file in /*) ;; *) file=$PWD/$file ;; esac
 [ -e "$file" ] || : >"$file"
+if command -v cygpath >/dev/null 2>&1; then file=$(cygpath -m "$file"); fi
 nonce=$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 16)
 done_file=$file.oxidite-done-$nonce
 trap 'rm -f "$done_file"' EXIT
