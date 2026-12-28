@@ -606,6 +606,34 @@ pub fn chord_of(event: &Event, held: Modifiers) -> Option<(Chord, bool)> {
     }
 }
 
+/// The modifiers to read this frame's copy and cut events with.
+///
+/// `egui-winit` turns Ctrl+Shift+C into the same event as Ctrl+C and only reports the keys
+/// held at the end of the frame. A quick tap has let go by then, which would send an
+/// interrupt to the shell instead of copying. Shift is therefore also taken from the
+/// frame before and from the release of C or X.
+#[must_use]
+pub fn clipboard_held(events: &[Event], now: Modifiers, before: Modifiers) -> Modifiers {
+    if !events.iter().any(|e| matches!(e, Event::Copy | Event::Cut)) {
+        return now;
+    }
+    let mut held = now;
+    held.shift |= before.shift
+        || events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Key { key: Key::C | Key::X, modifiers, .. } if modifiers.shift
+            )
+        });
+    // The event itself says the clipboard modifier was down.
+    if !held.ctrl && !held.command {
+        held.command = true;
+        held.mac_cmd = cfg!(target_os = "macos");
+        held.ctrl = !cfg!(target_os = "macos");
+    }
+    held
+}
+
 /// Runs one frame of events through the matcher. Returns the fired actions (with their first
 /// chord) and the events still to be delivered to text fields and the shell.
 pub fn process_events(
@@ -658,6 +686,27 @@ mod tests {
         shift: true,
         ..Modifiers::CTRL
     };
+
+    #[test]
+    fn a_quick_ctrl_shift_c_is_not_read_as_ctrl_c() {
+        let release = Event::Key {
+            key: Key::C,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: CS,
+        };
+        let none = Modifiers::NONE;
+        // Everything pressed and released between two frames.
+        let tapped = [Event::Copy, release];
+        let held = clipboard_held(&tapped, none, none);
+        assert!(held.shift && (held.ctrl || held.command));
+        // Shift was down the frame before and let go before this one.
+        assert!(clipboard_held(&[Event::Copy], Modifiers::CTRL, CS).shift);
+        // A plain Ctrl+C stays an interrupt.
+        assert!(!clipboard_held(&[Event::Copy], Modifiers::CTRL, Modifiers::CTRL).shift);
+        assert_eq!(clipboard_held(&[], none, CS), none);
+    }
 
     fn press(key: Key, modifiers: Modifiers) -> Event {
         Event::Key {

@@ -206,6 +206,8 @@ pub struct OxiditeApp {
     /// The file editor; it outlives tab switches so unsaved text is never dropped.
     editor: Option<Editor>,
     chords: Matcher,
+    /// Keys held in the previous frame, to read a quickly tapped copy shortcut.
+    held_before: egui::Modifiers,
     side_w_last: f32,
     chg_w_last: f32,
 
@@ -362,6 +364,7 @@ impl OxiditeApp {
             profile_menu_open: false,
             text_input_focused: false,
             chords: Matcher::default(),
+            held_before: egui::Modifiers::NONE,
             renaming: None,
             editor: None,
             side_w_last: 240.0,
@@ -2531,7 +2534,9 @@ impl OxiditeApp {
             || self.settings.open
             || self.help_open
             || self.renaming.is_some();
-        let (events, cur_modifiers) = ctx.input(|i| (i.events.clone(), i.modifiers));
+        let (events, held_now) = ctx.input(|i| (i.events.clone(), i.modifiers));
+        let held_before = std::mem::replace(&mut self.held_before, held_now);
+        let cur_modifiers = keymap::clipboard_held(&events, held_now, held_before);
 
         let now = Instant::now();
         let timeout = Duration::from_millis(self.prefs.chord_timeout_ms);
