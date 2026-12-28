@@ -26,6 +26,9 @@ EXPECTED_SNAPSHOTS = [
     "09_settings_shortcuts.png",
     "10_smart_tabs.png",
     "11_file_editor.png",
+    "12_agent_find_github_issues.png",
+    "13_new_session_profiles.png",
+    "14_block_context_menu.png",
 ]
 EXPECTED_W = 1280
 EXPECTED_H = 800

@@ -54,6 +54,9 @@ pub const SNAPSHOT_FILES: &[&str] = &[
     "09_settings_shortcuts.png",
     "10_smart_tabs.png",
     "11_file_editor.png",
+    "12_agent_find_github_issues.png",
+    "13_new_session_profiles.png",
+    "14_block_context_menu.png",
 ];
 
 #[derive(Clone)]
@@ -407,7 +410,76 @@ fn sample_activity_log() -> VecDeque<ActivityItem> {
 }
 
 fn populate_sample_git_dock() -> GitDockState {
+    let mut github = crate::github_panel::GithubPanel::default();
+    github.set_sample_overview(
+        "s1",
+        oxidite_client::rest::GithubOverview {
+            available: true,
+            message: String::new(),
+            branch: Some("feat/native-desktop-app".to_string()),
+            repo_url: Some("https://github.com/akashmansingh/Oxidite".to_string()),
+            create_pr_url: Some(
+                "https://github.com/akashmansingh/Oxidite/compare/feat/native-desktop-app?expand=1"
+                    .to_string(),
+            ),
+            pull_request: Some(oxidite_client::rest::GithubItem {
+                number: 894,
+                title: "Add native desktop editor, GitHub issues drawer & agent bar".to_string(),
+                url: "https://github.com/akashmansingh/Oxidite/pull/894".to_string(),
+                state: "OPEN".to_string(),
+                labels: Vec::new(),
+                author: None,
+                updated_at: "2026-12-28T05:00:00Z".to_string(),
+                body: String::new(),
+            }),
+            issues: vec![
+                oxidite_client::rest::GithubItem {
+                    number: 35,
+                    title: "scripts/e2e/run.sh can test against an occupied port".to_string(),
+                    url: "https://github.com/akashmansingh/Oxidite/issues/35".to_string(),
+                    state: "OPEN".to_string(),
+                    labels: vec![
+                        oxidite_client::rest::GithubLabel {
+                            name: "bug".to_string(),
+                            color: "d73a4a".to_string(),
+                            description: "Something isn't working".to_string(),
+                        },
+                        oxidite_client::rest::GithubLabel {
+                            name: "area/ci".to_string(),
+                            color: "0e8a16".to_string(),
+                            description: String::new(),
+                        },
+                    ],
+                    author: Some(oxidite_client::rest::GithubAuthor {
+                        login: "akashmansingh".to_string(),
+                        name: String::new(),
+                    }),
+                    updated_at: "2026-12-25T11:42:16Z".to_string(),
+                    body: "Check child process liveness alongside /health readiness.".to_string(),
+                },
+                oxidite_client::rest::GithubItem {
+                    number: 34,
+                    title: "Valid POSIX filenames containing ':' are rejected by file endpoints"
+                        .to_string(),
+                    url: "https://github.com/akashmansingh/Oxidite/issues/34".to_string(),
+                    state: "OPEN".to_string(),
+                    labels: vec![oxidite_client::rest::GithubLabel {
+                        name: "security".to_string(),
+                        color: "fbca04".to_string(),
+                        description: String::new(),
+                    }],
+                    author: Some(oxidite_client::rest::GithubAuthor {
+                        login: "akashmansingh".to_string(),
+                        name: String::new(),
+                    }),
+                    updated_at: "2026-12-25T11:40:00Z".to_string(),
+                    body: "Only apply ADS colons filter on Windows.".to_string(),
+                },
+            ],
+        },
+    );
     GitDockState {
+        github,
         changes: GitChangesResponse {
             is_repo: true,
             folder: Some("/home/akash/Projects/Oxidite".to_string()),
@@ -624,17 +696,38 @@ fn sample_shell_profiles() -> Vec<ShellProfileInfo> {
             is_default: false,
         },
         ShellProfileInfo {
+            id: "vs-cmd:VisualStudio/17.0".into(),
+            label: "Developer Command Prompt for VS 2022".into(),
+            kind: "cmd".into(),
+            shortcut: Some("Ctrl+Alt+4".into()),
+            is_default: false,
+        },
+        ShellProfileInfo {
+            id: "vs-ps:VisualStudio/17.0".into(),
+            label: "Developer PowerShell for VS 2022".into(),
+            kind: "powershell".into(),
+            shortcut: Some("Ctrl+Alt+5".into()),
+            is_default: false,
+        },
+        ShellProfileInfo {
+            id: "azure-cli".into(),
+            label: "Azure CLI (az)".into(),
+            kind: "azure".into(),
+            shortcut: Some("Ctrl+Alt+6".into()),
+            is_default: false,
+        },
+        ShellProfileInfo {
             id: "wsl:Ubuntu".into(),
             label: "Ubuntu".into(),
             kind: "ubuntu".into(),
-            shortcut: Some("Ctrl+Alt+4".into()),
+            shortcut: Some("Ctrl+Alt+7".into()),
             is_default: false,
         },
         ShellProfileInfo {
             id: "wsl:kali-linux".into(),
             label: "kali-linux".into(),
             kind: "kali".into(),
-            shortcut: Some("Ctrl+Alt+5".into()),
+            shortcut: Some("Ctrl+Alt+8".into()),
             is_default: false,
         },
     ]
@@ -762,6 +855,292 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     });
             }))
         }
+        "12_agent_find_github_issues.png" => {
+            let p = web_themes::palette_by_id("onyx");
+            let vt_theme = p.to_oxidite_theme();
+            let (_blocks, mut canvas) = sample_blocks_and_canvas();
+            canvas.feed_bytes(
+                b"\x1b[1;36mClaude Code\x1b[0m  Checking workspace diff and PR #894...\r\n",
+            );
+            let mut dock = populate_sample_git_dock();
+            dock.github.issues_panel_open = true;
+            let (git_tx, _git_rx) = std_mpsc::channel::<GitDockEvent>();
+            let agent_ctx = ComposerContext {
+                folder: Some("C:\\Work\\Projects\\Oxidite".to_string()),
+                branch: Some("feat/native-desktop-app".to_string()),
+                pr: dock.github.pull_request().cloned(),
+                files: 3,
+                add: 540,
+                del: 112,
+                branches: Vec::new(),
+                compact: false,
+            };
+            Ok(render_headless_ui(p, |ctx, assets| {
+                let mut rib_more = false;
+                let mut prof_menu = false;
+                let chips = [TabChipModel {
+                    title: "Claude",
+                    link: LinkState::Connected,
+                    is_active: true,
+                    active_agent: Some("claude"),
+                    shell_kind: Some("bash"),
+                    is_ssh: false,
+                    alert: None,
+                    progress: None,
+                    meta: Default::default(),
+                    process: "claude".into(),
+                }];
+                let mut model = TopRibbonModel {
+                    show_sidebar: false,
+                    focus_mode: false,
+                    settings_open: false,
+                    settings_section: SettingsSection::Appearance,
+                    new_modal_open: false,
+                    always_show_tabs: true,
+                    tab_side: top_ribbon::TabSide::Top,
+                    tabs: &chips,
+                    shell_profiles: &sample_profs,
+                    find_open: true,
+                    composer_visible: false,
+                    help_open: false,
+                    rib_more_open: &mut rib_more,
+                    profile_menu_open: &mut prof_menu,
+                };
+                let _ = top_ribbon::show_top_ribbon(
+                    ctx,
+                    p,
+                    &assets.icon_atlas,
+                    &assets.setting_tex,
+                    &mut model,
+                );
+                let _ = overlays::show_status_bar(
+                    ctx,
+                    p,
+                    &StatusBarModel {
+                        a_state: "ok",
+                        b_state: "ok",
+                        target_lbl: "Oxidite",
+                        msg_txt: "Running",
+                        kib: 18,
+                        viewer_mode: false,
+                        viewers_cnt: 0,
+                        can_reclaim: false,
+                        ui_zoom: SNAPSHOT_ZOOM,
+                        pending_keys: None,
+                    },
+                );
+                egui::SidePanel::right("oxidite-chg")
+                    .resizable(false)
+                    .exact_width(275.0)
+                    .frame(design_system::panel_frame(p.bg32()))
+                    .show(ctx, |ui| {
+                        let cr = ui.max_rect();
+                        design_system::hairline_v(
+                            ui.painter(),
+                            cr.left(),
+                            cr.top(),
+                            cr.bottom(),
+                            p,
+                        );
+                        let _ = dock.show(
+                            ui,
+                            p,
+                            &assets.icon_atlas,
+                            Some("s1"),
+                            rt,
+                            None,
+                            &git_tx,
+                            ctx,
+                        );
+                    });
+                egui::SidePanel::right("oxidite-github-issues")
+                    .resizable(false)
+                    .exact_width(310.0)
+                    .frame(design_system::panel_frame(p.bg32()))
+                    .show(ctx, |ui| {
+                        let ir = ui.max_rect();
+                        design_system::hairline_v(
+                            ui.painter(),
+                            ir.left(),
+                            ir.top(),
+                            ir.bottom(),
+                            p,
+                        );
+                        dock.github.show_issues_side_panel(
+                            ui,
+                            p,
+                            &assets.icon_atlas,
+                            Some("s1"),
+                            rt,
+                            None,
+                            ctx,
+                        );
+                    });
+                egui::CentralPanel::default()
+                    .frame(design_system::panel_frame(p.bg32()))
+                    .show(ctx, |ui| {
+                        let rem = ui.available_rect_before_wrap();
+                        ui.allocate_rect(rem, Sense::hover());
+                        let split_y = (rem.bottom() - 32.0).max(rem.top() + 80.0);
+                        let stage_rect =
+                            Rect::from_min_max(rem.min, Pos2::new(rem.right(), split_y));
+                        let bar_rect = Rect::from_min_max(Pos2::new(rem.left(), split_y), rem.max);
+                        let mut stage_ui =
+                            ui.new_child(egui::UiBuilder::new().max_rect(stage_rect));
+                        stage_ui.set_clip_rect(stage_rect);
+                        let _ = canvas.show(
+                            &mut stage_ui,
+                            &vt_theme,
+                            crate::terminal_view::TerminalRenderOpts {
+                                pane_id_salt: 1,
+                                font_size: 14.0,
+                                line_height: 1.25,
+                                focused: true,
+                                is_active_pane: true,
+                                dim_inactive_panes: false,
+                                auto_copy_selection: false,
+                                word_delimiters: "",
+                                copy_formats: "text",
+                                ime: false,
+                                trim_block_selection: true,
+                                cursor_style: "block",
+                                cursor_blink: false,
+                                detect_urls: true,
+                                right_click_paste: true,
+                                search_query: "PR #894",
+                                palette: p,
+                                atlas: &assets.icon_atlas,
+                            },
+                        );
+                        let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
+                        bar_ui.set_clip_rect(bar_rect);
+                        let _ = crate::composer::show_agent_bottom_bar(
+                            &mut bar_ui,
+                            p,
+                            &assets.icon_atlas,
+                            "claude",
+                            &agent_ctx,
+                        );
+                        let mut fq = "PR #894".to_string();
+                        let mut fi = false;
+                        let _ = overlays::show_pane_find_bar(
+                            ctx, p, stage_rect, &mut fq, &mut fi, 0, 1,
+                        );
+                    });
+            }))
+        }
+        "13_new_session_profiles.png" => {
+            let p = web_themes::palette_by_id("onyx");
+            let mut modal = crate::ssh_modal::NewSessionModalState {
+                open: true,
+                local_available: true,
+                create_worktree: true,
+                shell_profiles: vec![
+                    ShellProfileInfo {
+                        id: "SystemPowerShell".into(),
+                        label: "Windows PowerShell".into(),
+                        kind: "powershell".into(),
+                        shortcut: Some("Ctrl+Alt+1".into()),
+                        is_default: true,
+                    },
+                    ShellProfileInfo {
+                        id: "cmd".into(),
+                        label: "Command Prompt".into(),
+                        kind: "cmd".into(),
+                        shortcut: Some("Ctrl+Alt+2".into()),
+                        is_default: false,
+                    },
+                    ShellProfileInfo {
+                        id: "git-bash".into(),
+                        label: "Git Bash".into(),
+                        kind: "bash".into(),
+                        shortcut: Some("Ctrl+Alt+3".into()),
+                        is_default: false,
+                    },
+                    ShellProfileInfo {
+                        id: "vs-cmd:1".into(),
+                        label: "Developer Command Prompt for VS 2022".into(),
+                        kind: "cmd".into(),
+                        shortcut: None,
+                        is_default: false,
+                    },
+                    ShellProfileInfo {
+                        id: "vs-ps:1".into(),
+                        label: "Developer PowerShell for VS 2022".into(),
+                        kind: "powershell".into(),
+                        shortcut: None,
+                        is_default: false,
+                    },
+                    ShellProfileInfo {
+                        id: "wsl:Ubuntu".into(),
+                        label: "Ubuntu".into(),
+                        kind: "ubuntu".into(),
+                        shortcut: None,
+                        is_default: false,
+                    },
+                ],
+                agent_clis: vec![
+                    oxidite_proto::AgentCliInfo {
+                        id: "claude".into(),
+                        label: "Claude".into(),
+                        command: "claude".into(),
+                        installed: true,
+                        source: "builtin".into(),
+                    },
+                    oxidite_proto::AgentCliInfo {
+                        id: "codex".into(),
+                        label: "Codex".into(),
+                        command: "codex".into(),
+                        installed: true,
+                        source: "builtin".into(),
+                    },
+                    oxidite_proto::AgentCliInfo {
+                        id: "antigravity".into(),
+                        label: "Antigravity".into(),
+                        command: "agy".into(),
+                        installed: true,
+                        source: "builtin".into(),
+                    },
+                    oxidite_proto::AgentCliInfo {
+                        id: "opencode".into(),
+                        label: "OpenCode".into(),
+                        command: "opencode".into(),
+                        installed: true,
+                        source: "builtin".into(),
+                    },
+                    oxidite_proto::AgentCliInfo {
+                        id: "hermes".into(),
+                        label: "Hermes".into(),
+                        command: "hermes".into(),
+                        installed: true,
+                        source: "builtin".into(),
+                    },
+                    oxidite_proto::AgentCliInfo {
+                        id: "aider".into(),
+                        label: "Aider".into(),
+                        command: "aider".into(),
+                        installed: true,
+                        source: "builtin".into(),
+                    },
+                    oxidite_proto::AgentCliInfo {
+                        id: "cline".into(),
+                        label: "Cline".into(),
+                        command: "cline".into(),
+                        installed: false,
+                        source: "builtin".into(),
+                    },
+                ],
+                ..Default::default()
+            };
+            Ok(render_headless_ui(p, |ctx, assets| {
+                egui::CentralPanel::default()
+                    .frame(design_system::panel_frame(p.bg32()))
+                    .show(ctx, |ui| {
+                        overlays::show_empty_stage(ui, p, &assets.dot_grid_tex);
+                    });
+                let _ = modal.show(ctx, p, &assets.icon_atlas);
+            }))
+        }
         "10_smart_tabs.png" => {
             let p = web_themes::palette_by_id("onyx");
             Ok(render_headless_ui(p, |ctx, assets| {
@@ -812,11 +1191,14 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     });
             }))
         }
-        "02_workspace_blocks_composer.png" => {
+        "02_workspace_blocks_composer.png" | "14_block_context_menu.png" => {
             let p = web_themes::palette_by_id("onyx");
             let vt_theme = p.to_oxidite_theme();
             let report = sample_project_report();
             let (mut blocks, _canvas) = sample_blocks_and_canvas();
+            if name == "14_block_context_menu.png" {
+                blocks.open_context_menu_at(0, Pos2::new(460.0, 180.0));
+            }
             let mut dock = populate_sample_git_dock();
             let mut composer = ComposerState {
                 buffer: "git diff --stat".to_string(),
@@ -827,6 +1209,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                 compact: false,
                 folder: Some("~/Projects/Oxidite".to_string()),
                 branch: Some("feat/native-desktop-app".to_string()),
+                pr: dock.github.pull_request().cloned(),
                 files: 3,
                 add: 540,
                 del: 112,
@@ -913,7 +1296,16 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                             cr.bottom(),
                             p,
                         );
-                        let _ = dock.show(ui, p, Some("s1"), rt, None, &git_tx, ctx);
+                        let _ = dock.show(
+                            ui,
+                            p,
+                            &assets.icon_atlas,
+                            Some("s1"),
+                            rt,
+                            None,
+                            &git_tx,
+                            ctx,
+                        );
                     });
                 egui::CentralPanel::default()
                     .frame(design_system::panel_frame(p.bg32()))
@@ -944,6 +1336,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                             false,
                             "",
                             false,
+                            false,
+                            true,
                         );
                         let mut comp_ui = ui.new_child(egui::UiBuilder::new().max_rect(comp_rect));
                         comp_ui.set_clip_rect(comp_rect);
@@ -1001,6 +1395,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                 compact: false,
                 folder: Some("~/Projects/Oxidite".to_string()),
                 branch: Some("feat/native-desktop-app".to_string()),
+                pr: None,
                 files: 3,
                 add: 540,
                 del: 112,
@@ -1087,6 +1482,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                             Some("/home/akash/Projects/Oxidite"),
                             false,
                             "",
+                            true,
+                            false,
                             true,
                         );
                         let mut comp_ui = ui.new_child(egui::UiBuilder::new().max_rect(comp_rect));
@@ -1213,7 +1610,16 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                             cr.bottom(),
                             p,
                         );
-                        let _ = dock.show(ui, p, Some("s1"), rt, None, &git_tx, ctx);
+                        let _ = dock.show(
+                            ui,
+                            p,
+                            &assets.icon_atlas,
+                            Some("s1"),
+                            rt,
+                            None,
+                            &git_tx,
+                            ctx,
+                        );
                     });
                 egui::CentralPanel::default()
                     .frame(design_system::panel_frame(p.bg32()))
@@ -1265,6 +1671,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                 compact: false,
                 folder: Some("~/Projects/Oxidite".into()),
                 branch: Some("feat/native-desktop-app".into()),
+                pr: None,
                 files: 2,
                 add: 18,
                 del: 4,
@@ -1279,6 +1686,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                 compact: false,
                 folder: Some("~/deploy/gateway".into()),
                 branch: Some("main".into()),
+                pr: None,
                 files: 0,
                 add: 0,
                 del: 0,
@@ -1410,6 +1818,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                                     false,
                                     "",
                                     true,
+                                    false,
+                                    true,
                                 );
                                 let mut c_ui =
                                     ui.new_child(egui::UiBuilder::new().max_rect(pane_comp_rect));
@@ -1442,6 +1852,8 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                                     true,
                                     "gateway-server",
                                     true,
+                                    false,
+                                    false,
                                 );
                                 let mut c_ui =
                                     ui.new_child(egui::UiBuilder::new().max_rect(pane_comp_rect));
@@ -1736,5 +2148,57 @@ mod tests {
                 .count();
             assert!(changed > 20_000, "{name}: only {changed} pixels changed");
         }
+    }
+
+    #[test]
+    fn agent_bar_top_right_find_github_issues_and_profiles_render_cleanly() {
+        let rt = Runtime::new().unwrap();
+        let agent_img = render_scene("12_agent_find_github_issues.png", &rt).unwrap();
+        assert_eq!(agent_img.dimensions(), (SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT));
+
+        // Top-right floating Find bar sits inside the active stage (x in 380..680, y in 42..95)
+        let mut find_box_px = 0usize;
+        for y in 44..94 {
+            for x in 360..690 {
+                let px = agent_img.get_pixel(x, y);
+                if px[0] >= 22 && px[2] >= 28 {
+                    find_box_px += 1;
+                }
+            }
+        }
+        assert!(
+            find_box_px > 500,
+            "expected top-right find capsule, got {find_box_px}"
+        );
+
+        // Issues side panel renders rich label pills & titles (x in 700..1000, y in 90..600)
+        let mut issue_ui_px = 0usize;
+        for y in 90..600 {
+            for x in 700..1000 {
+                if luma(agent_img.get_pixel(x, y)) > 40 {
+                    issue_ui_px += 1;
+                }
+            }
+        }
+        assert!(
+            issue_ui_px > 2_000,
+            "expected issues panel pixels, got {issue_ui_px}"
+        );
+
+        let prof_img = render_scene("13_new_session_profiles.png", &rt).unwrap();
+        assert_eq!(prof_img.dimensions(), (SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT));
+        // Modal content sits around center
+        let mut modal_text = 0usize;
+        for y in 200..650 {
+            for x in 420..860 {
+                if luma(prof_img.get_pixel(x, y)) > 120 {
+                    modal_text += 1;
+                }
+            }
+        }
+        assert!(
+            modal_text > 2_500,
+            "expected profile modal content, got {modal_text}"
+        );
     }
 }
