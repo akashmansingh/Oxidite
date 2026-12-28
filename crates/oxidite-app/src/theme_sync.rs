@@ -53,6 +53,8 @@ pub struct DesktopPrefs {
     pub chord_timeout_ms: u64,
     // Everything below is local only, like the keymap.
     pub trim_block_selection: bool,
+    /// `plain`, `html`, `rtf` or `both`.
+    pub copy_formats: String,
     /// `strip`, `mru` or `traditional`.
     pub tab_switcher: String,
     pub focus_follows_mouse: bool,
@@ -113,6 +115,7 @@ impl Default for DesktopPrefs {
             keymap: KeymapOverrides::new(),
             chord_timeout_ms: 1500,
             trim_block_selection: true,
+            copy_formats: "plain".to_string(),
             tab_switcher: "strip".to_string(),
             focus_follows_mouse: false,
             scroll_opacity: false,

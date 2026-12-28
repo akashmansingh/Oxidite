@@ -8,6 +8,7 @@ use crate::host_control::{
 use crate::hotkey::{HOTKEYS, QUAKE_EDGES};
 use crate::icons::{self, IconAtlas, IconName};
 use crate::keybinding_editor::{self, Recorder};
+use crate::rich_copy;
 use crate::settings_ui::{dropdown, heading, menu_row_indented, pill_toggle, setting_card};
 use crate::startup;
 use crate::theme_picker::{self, ThemePickerState};
@@ -1864,6 +1865,29 @@ fn show_interaction_cards(ui: &mut egui::Ui, p: &UiPalette, prefs: &mut DesktopP
         "",
         96.0,
         |ui| pill_toggle(ui, p, &mut prefs.auto_copy_selection),
+    );
+    setting_card(
+        ui,
+        p,
+        "Text formats to copy",
+        "HTML and RTF keep the colors when you copy from the terminal view.",
+        250.0,
+        |ui| {
+            let choices = [
+                (rich_copy::PLAIN, "Plain text only"),
+                (rich_copy::HTML, "HTML"),
+                (rich_copy::RTF, "RTF"),
+                (rich_copy::BOTH, "Both HTML and RTF"),
+            ];
+            dropdown(
+                ui,
+                p,
+                "set-copy-formats",
+                230.0,
+                &choices,
+                &mut prefs.copy_formats,
+            )
+        },
     );
     setting_card(
         ui,

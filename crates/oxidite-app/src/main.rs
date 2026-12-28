@@ -24,6 +24,7 @@ mod notify;
 mod overlays;
 mod palette;
 mod project_banner;
+mod rich_copy;
 mod settings_ui;
 mod settings_view;
 mod smart_tabs;

@@ -6,6 +6,7 @@
 use crate::icons::IconAtlas;
 use crate::interaction;
 use crate::links::{self, Link};
+use crate::rich_copy::{self, Copied, Style};
 use crate::theme_sync::{resolve_vt_color, to_color32};
 use crate::web_themes::UiPalette;
 use eframe::egui::{
@@ -16,7 +17,7 @@ use eframe::egui::{
 use oxidite_proto::TermSize;
 use oxidite_theme::Theme;
 use oxidite_vt::{
-    grid::{Attrs, Color as VtColor, CursorShape},
+    grid::{Attrs, Cell, Color as VtColor, CursorShape},
     parser::Parser,
     terminal::Terminal,
 };
@@ -79,6 +80,7 @@ pub struct TerminalRenderOpts<'a> {
     pub detect_urls: bool,
     pub right_click_paste: bool,
     pub word_delimiters: &'a str,
+    pub copy_formats: &'a str,
     pub trim_block_selection: bool,
     pub search_query: &'a str,
     pub palette: &'a UiPalette,
@@ -89,7 +91,7 @@ pub struct TerminalRenderOpts<'a> {
 pub struct CanvasOutput {
     pub resized_to: Option<TermSize>,
     pub clicked: bool,
-    pub auto_copied_text: Option<String>,
+    pub auto_copied_text: Option<Copied>,
     pub opened_url: Option<String>,
     pub opened_path: Option<String>,
     pub paste_requested: bool,
@@ -315,6 +317,71 @@ impl TerminalCanvas {
     }
 
     pub fn selected_text(&self) -> Option<String> {
+        let lines: Vec<String> = self
+            .selected_cells()?
+            .into_iter()
+            .map(|cells| cells.iter().map(|cell| cell.ch).collect())
+            .collect();
+        Some(lines.join("\n"))
+    }
+
+    /// The selection with the formats `choice` asks for, colored as `theme` draws it.
+    #[must_use]
+    pub fn selected_copy(&self, theme: &Theme, choice: &str) -> Option<Copied> {
+        let text = self.selected_text().filter(|s| !s.is_empty())?;
+        if choice == rich_copy::PLAIN {
+            return Some(Copied::plain(text));
+        }
+        let rgb = |c: Color32| [c.r(), c.g(), c.b()];
+        let base = Style {
+            fg: rgb(to_color32(theme.foreground)),
+            bg: rgb(to_color32(theme.background)),
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+        };
+        let style = |cell: &Cell| {
+            let mut fg = resolve_vt_color(cell.fg, theme.foreground, theme);
+            let mut bg = resolve_vt_color(cell.bg, theme.background, theme);
+            if cell.attrs.contains(Attrs::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+                if cell.fg == VtColor::Default {
+                    bg = to_color32(theme.foreground);
+                }
+                if cell.bg == VtColor::Default {
+                    fg = to_color32(theme.background);
+                }
+            }
+            Style {
+                fg: rgb(fg),
+                bg: rgb(bg),
+                bold: cell.attrs.contains(Attrs::BOLD),
+                italic: cell.attrs.contains(Attrs::ITALIC),
+                underline: cell.attrs.contains(Attrs::UNDERLINE),
+                strike: cell.attrs.contains(Attrs::STRIKETHROUGH),
+            }
+        };
+        let lines: Vec<rich_copy::Line> = self
+            .selected_cells()?
+            .into_iter()
+            .map(|cells| {
+                let mut runs: rich_copy::Line = Vec::new();
+                for cell in cells {
+                    let next = style(&cell);
+                    match runs.last_mut() {
+                        Some((run, current)) if *current == next => run.push(cell.ch),
+                        _ => runs.push((cell.ch.to_string(), next)),
+                    }
+                }
+                runs
+            })
+            .collect();
+        Some(Copied::styled(text, &lines, base, choice))
+    }
+
+    /// Selected cells line by line, without wide-character fillers or trimmed blanks.
+    fn selected_cells(&self) -> Option<Vec<Vec<Cell>>> {
         let sel = self.selection?;
         let (start, end) = sel.ordered();
         let mut lines = Vec::new();
@@ -340,24 +407,22 @@ impl TerminalCanvas {
             if c_start > c_end {
                 continue;
             }
-            let mut line = String::new();
+            let mut line = Vec::new();
             for c in c_start..=c_end {
                 if let Some(cell) = row.cells.get(c)
                     && !cell.is_wide_continuation()
                 {
-                    line.push(cell.ch);
+                    line.push(cell.clone());
                 }
             }
             if !sel.block || self.trim_block {
-                line.truncate(line.trim_end().len());
+                while line.last().is_some_and(|c: &Cell| c.ch.is_whitespace()) {
+                    line.pop();
+                }
             }
             lines.push(line);
         }
-        if lines.is_empty() {
-            None
-        } else {
-            Some(lines.join("\n"))
-        }
+        (!lines.is_empty()).then_some(lines)
     }
 
     fn measure_cell(&mut self, ui: &egui::Ui, font_size: f32, line_height: f32) -> (f32, f32) {
@@ -505,7 +570,7 @@ impl TerminalCanvas {
         } else if response.drag_stopped() {
             self.selecting = false;
             if opts.auto_copy_selection {
-                output.auto_copied_text = self.selected_text().filter(|s| !s.is_empty());
+                output.auto_copied_text = self.selected_copy(theme, opts.copy_formats);
             }
         } else if response.double_clicked()
             && let Some(pos) = response.interact_pointer_pos()
@@ -530,7 +595,7 @@ impl TerminalCanvas {
                     block: false,
                 });
                 if opts.auto_copy_selection {
-                    output.auto_copied_text = self.selected_text().filter(|s| !s.is_empty());
+                    output.auto_copied_text = self.selected_copy(theme, opts.copy_formats);
                 }
             }
         } else if response.clicked() && !ui.input(|i| i.modifiers.shift) {
@@ -548,9 +613,9 @@ impl TerminalCanvas {
 
         // PuTTY style: right click copies a selection, or pastes when there is none.
         if opts.right_click_paste && response.secondary_clicked() {
-            match self.selected_text().filter(|s| !s.is_empty()) {
-                Some(text) => {
-                    output.auto_copied_text = Some(text);
+            match self.selected_copy(theme, opts.copy_formats) {
+                Some(copied) => {
+                    output.auto_copied_text = Some(copied);
                     self.selection = None;
                 }
                 None => output.paste_requested = true,

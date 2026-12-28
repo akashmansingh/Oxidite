@@ -21,6 +21,7 @@ use crate::notify;
 use crate::overlays::{self, StatusBarAction, StatusBarModel};
 use crate::palette::{PaletteCommand, PaletteEntry, PaletteState};
 use crate::project_banner::BannerAction;
+use crate::rich_copy::{Copied, RichClipboard};
 use crate::settings_view::{self, SettingsBgEvent, SettingsSection, SettingsViewState};
 use crate::smart_tabs::{JobWatch, TabCommand};
 use crate::split_tree::{DividerRect, PaneId, SplitAxis, SplitNode};
@@ -142,6 +143,8 @@ enum AppMsg {
     Settings(SettingsBgEvent),
     ShellsProbed(bool, bool),
     ShellProfilesLoaded(Vec<ShellProfileInfo>),
+    /// The formats could not be put on the clipboard, so only the text goes.
+    CopyFailed(String),
     RemoteSettingsLoaded(oxidite_client::UserSettingsDto),
     WorktreeCreated(Result<(String, String, BackendSpec), String>),
     FilesChosenForAttach(Vec<PathBuf>),
@@ -210,6 +213,8 @@ pub struct OxiditeApp {
     summon: WindowSummon,
     /// The system is drawing a translucent background behind the window.
     see_through: bool,
+    /// Started the first time a copy with formats is asked for.
+    rich_clipboard: Option<RichClipboard>,
     /// The system blur is active behind the window.
     backdrop: bool,
     surface_alpha: u8,
@@ -344,6 +349,7 @@ impl OxiditeApp {
             git_polled_at: Instant::now(),
             summon: WindowSummon::default(),
             see_through,
+            rich_clipboard: None,
             backdrop,
             surface_alpha,
             pending_paste: None,
@@ -1867,6 +1873,10 @@ impl OxiditeApp {
                     self.new_modal.local_available = local;
                     self.new_modal.powershell_available = ps;
                 }
+                AppMsg::CopyFailed(text) => {
+                    self.ctx.copy_text(text);
+                    self.set_toast("Copied as plain text");
+                }
                 AppMsg::ShellProfilesLoaded(profiles) => {
                     self.shell_profiles = profiles.clone();
                     self.settings.shell_profiles = profiles.clone();
@@ -1939,14 +1949,38 @@ impl OxiditeApp {
         }
     }
 
+    fn copy_selection(&mut self, copied: Copied, ctx: &egui::Context) {
+        self.set_toast("Copied selection");
+        if !copied.is_rich() {
+            ctx.copy_text(copied.text);
+            return;
+        }
+        if self.rich_clipboard.is_none() {
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            self.rich_clipboard = RichClipboard::start(move |text| {
+                let _ = tx.send(AppMsg::CopyFailed(text));
+                ctx.request_repaint();
+            });
+        }
+        let refused = match &self.rich_clipboard {
+            Some(clipboard) => clipboard.put(copied).err(),
+            None => Some(copied),
+        };
+        if let Some(copied) = refused {
+            ctx.copy_text(copied.text);
+        }
+    }
+
     fn execute_action(&mut self, act: AppAction, ctx: &egui::Context) {
         match act {
             AppAction::CopySelection => {
                 if let Some(pane) = self.active_pane()
-                    && let Some(text) = pane.canvas.selected_text()
+                    && let Some(copied) = pane
+                        .canvas
+                        .selected_copy(&self.vt_theme, &self.prefs.copy_formats)
                 {
-                    ctx.copy_text(text);
-                    self.set_toast("Copied selection");
+                    self.copy_selection(copied, ctx);
                 }
             }
             AppAction::PasteClipboard => {
@@ -4064,6 +4098,7 @@ impl OxiditeApp {
                         dim_inactive_panes: self.prefs.dim_inactive_panes && multiple_panes,
                         auto_copy_selection: self.prefs.auto_copy_selection,
                         word_delimiters: &self.prefs.word_delimiters,
+                        copy_formats: &self.prefs.copy_formats,
                         trim_block_selection: self.prefs.trim_block_selection,
                         cursor_style: &self.prefs.cursor_style,
                         cursor_blink: self.prefs.cursor_blink,
@@ -4327,9 +4362,8 @@ impl OxiditeApp {
         if let Some(pid) = close_pane_req {
             self.close_pane(tab_idx, pid);
         }
-        if let Some(text) = pending_copy {
-            ctx.copy_text(text);
-            self.set_toast("Copied selection");
+        if let Some(copied) = pending_copy {
+            self.copy_selection(copied, ctx);
         }
         if zoom_steps != 0 {
             let delta = if zoom_steps > 0 { 1.0 } else { -1.0 };
