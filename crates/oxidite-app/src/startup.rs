@@ -1,6 +1,7 @@
 //! "Launch on sign-in", read from and written to the operating system's own startup list.
 //! Every function here touches the disk or runs a program, so call them off the UI thread.
 
+#[cfg(unix)]
 use std::path::PathBuf;
 
 #[cfg(all(unix, not(target_os = "macos")))]
