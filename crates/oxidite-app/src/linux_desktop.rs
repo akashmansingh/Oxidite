@@ -45,6 +45,8 @@ mod imp {
              Exec={exec}\n\
              Icon={ICON_NAME}\n\
              Terminal=false\n\
+             X-TerminalArgExec=-e\n\
+             X-TerminalArgDir=--cwd=\n\
              Categories=Development;System;TerminalEmulator;\n\
              StartupNotify=true\n\
              StartupWMClass={APP_ID}\n"

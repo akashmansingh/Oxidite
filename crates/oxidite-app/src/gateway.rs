@@ -153,7 +153,7 @@ fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
     }
 }
 
-fn generate_gateway_token() -> Result<String, String> {
+pub(crate) fn generate_gateway_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     fill_os_random(&mut bytes)?;
     let mut out = String::with_capacity(68);
@@ -165,7 +165,7 @@ fn generate_gateway_token() -> Result<String, String> {
     Ok(out)
 }
 
-fn restrict_token_permissions(path: &Path) {
+pub(crate) fn restrict_token_permissions(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

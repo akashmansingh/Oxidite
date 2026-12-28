@@ -4,6 +4,7 @@ mod app;
 mod blocks;
 mod composer;
 mod core_state;
+mod default_terminal;
 mod design_system;
 mod dialogs;
 mod diff_pane;
@@ -14,6 +15,7 @@ mod host_control;
 mod hotkey;
 mod icons;
 mod input;
+mod instance;
 mod interaction;
 mod keybinding_editor;
 mod keymap;
@@ -69,9 +71,18 @@ fn folder_argument(raw: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1);
     let mut open_dir = None;
+    let mut command = Vec::new();
     while let Some(arg) = args.next() {
         if arg == "--cwd" {
             open_dir = args.next().and_then(|raw| folder_argument(&raw));
+        } else if let Some(raw) = arg.to_str().and_then(|a| a.strip_prefix("--cwd=")) {
+            open_dir = folder_argument(raw.as_ref());
+        } else if cfg!(unix) && arg == "-e" {
+            // Everything after `-e` is the program to run and its arguments.
+            command = args
+                .by_ref()
+                .map(|w| w.to_string_lossy().into_owned())
+                .collect();
         } else if arg == "--dump-visual-snapshots" {
             let dir = args
                 .next()
@@ -98,6 +109,18 @@ fn main() -> eframe::Result {
 
     // A window can only be made see-through when it is created.
     let prefs = theme_sync::DesktopPrefs::load_from_disk();
+    // A program runs where it was started from, unless told otherwise.
+    if !command.is_empty() && open_dir.is_none() {
+        open_dir = std::env::current_dir().ok();
+    }
+    let request = instance::Request {
+        cwd: open_dir.clone(),
+        command,
+    };
+    if prefs.new_instance == "attach" && instance::hand_over(&request) {
+        return Ok(());
+    }
+    let command = request.command;
     let see_through = prefs.wants_transparency(window_fx::SUPPORTED);
     let mut viewport = egui::ViewportBuilder::default()
         .with_maximized(prefs.launch_mode == "maximized")
@@ -120,6 +143,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Oxidite",
         native_options,
-        Box::new(|cc| Ok(Box::new(app::OxiditeApp::new(cc, open_dir)))),
+        Box::new(|cc| Ok(Box::new(app::OxiditeApp::new(cc, open_dir, command)))),
     )
 }

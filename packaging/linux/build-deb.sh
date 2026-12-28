@@ -58,6 +58,8 @@ Comment=Persistent local and SSH terminal sessions
 Exec=/usr/bin/oxidite
 Icon=oxidite
 Terminal=false
+X-TerminalArgExec=-e
+X-TerminalArgDir=--cwd=
 Type=Application
 Categories=Development;System;TerminalEmulator;
 StartupNotify=true

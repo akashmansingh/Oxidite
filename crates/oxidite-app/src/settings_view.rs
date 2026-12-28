@@ -1,6 +1,7 @@
 //! Unified Settings modal/view absorbing Gateway control, paired devices,
 //! Tailscale Serve, Cluster Nodes, Diagnostics, Appearance, and Shortcuts.
 
+use crate::default_terminal;
 use crate::host_control::{
     self, DiagnosticsReport, EnablePhoneAccessResult, FixActionResult, PhoneAccessStatus,
     PrerequisitesReport, StartupTaskState,
@@ -78,6 +79,7 @@ pub enum SettingsBgEvent {
     LatencyMeasured(Result<u64, String>),
     /// Whether the system starts Oxidite at sign-in, or why it could not be changed.
     LoginItem(Result<bool, String>),
+    DefaultTerminal(Result<bool, String>),
     DeviceActionFinished(Result<String, String>),
 }
 
@@ -107,6 +109,8 @@ pub struct SettingsViewState {
     pub(crate) baseline: Option<DesktopPrefs>,
     pub(crate) login_item: Option<bool>,
     pub(crate) login_busy: bool,
+    pub(crate) default_terminal: Option<bool>,
+    pub(crate) default_terminal_busy: bool,
 }
 
 impl Default for SettingsViewState {
@@ -150,6 +154,8 @@ impl Default for SettingsViewState {
             shell_profiles: Vec::new(),
             baseline: None,
             login_item: None,
+            default_terminal: None,
+            default_terminal_busy: false,
             login_busy: false,
         }
     }
@@ -268,6 +274,13 @@ impl SettingsViewState {
                 self.login_busy = false;
                 match result {
                     Ok(on) => self.login_item = Some(on),
+                    Err(e) => self.status_banner = Some((false, e)),
+                }
+            }
+            SettingsBgEvent::DefaultTerminal(result) => {
+                self.default_terminal_busy = false;
+                match result {
+                    Ok(on) => self.default_terminal = Some(on),
                     Err(e) => self.status_banner = Some((false, e)),
                 }
             }
@@ -906,6 +919,68 @@ impl SettingsViewState {
             self.login_busy = true;
             ask_system(Some(on));
         }
+
+        if default_terminal::SUPPORTED {
+            let ask_desktop = |change: Option<bool>| {
+                let tx = tx.clone();
+                let ctx = ctx.clone();
+                rt.spawn_blocking(move || {
+                    let done = change.map_or(Ok(()), default_terminal::set_default);
+                    let _ = tx.send(SettingsBgEvent::DefaultTerminal(
+                        done.map(|()| default_terminal::is_default()),
+                    ));
+                    ctx.request_repaint();
+                });
+            };
+            if self.default_terminal.is_none() && !self.default_terminal_busy {
+                self.default_terminal_busy = true;
+                ask_desktop(None);
+            }
+            let mut on = self.default_terminal.unwrap_or(false);
+            let ready = self.default_terminal.is_some() && !self.default_terminal_busy;
+            let toggled = setting_card(
+                ui,
+                p,
+                "Default terminal application",
+                "Desktops that follow xdg-terminals.list or GNOME's setting open Oxidite. \
+                 Takes effect right away.",
+                96.0,
+                |ui| {
+                    ui.add_enabled_ui(ready, |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            pill_toggle(ui, p, &mut on)
+                        })
+                        .inner
+                    })
+                    .inner
+                },
+            );
+            if toggled {
+                self.default_terminal_busy = true;
+                ask_desktop(Some(on));
+            }
+        }
+        setting_card(
+            ui,
+            p,
+            "New instance behavior",
+            "What happens when Oxidite is launched while a window is already open.",
+            270.0,
+            |ui| {
+                let choices = [
+                    ("window", "Create a new window"),
+                    ("attach", "Attach to the last used window"),
+                ];
+                dropdown(
+                    ui,
+                    p,
+                    "set-new-instance",
+                    250.0,
+                    &choices,
+                    &mut prefs.new_instance,
+                )
+            },
+        );
 
         setting_card(
             ui,

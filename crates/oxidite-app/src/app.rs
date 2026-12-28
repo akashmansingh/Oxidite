@@ -14,6 +14,7 @@ use crate::host_control;
 use crate::hotkey::WindowSummon;
 use crate::icons::{self, IconAtlas, IconName};
 use crate::input;
+use crate::instance;
 use crate::interaction;
 use crate::keymap::{self, AppAction, Chord, Keymap, Matcher};
 use crate::layout::{self, SavedLayout, SavedNode, SavedPane, SshTarget};
@@ -244,6 +245,11 @@ pub struct OxiditeApp {
     layout_checked_at: Instant,
     /// Folder to open a tab in once the gateway is ready (`--cwd`).
     open_dir: Option<PathBuf>,
+    /// The program given with `-e` at launch.
+    open_command: Vec<String>,
+    /// Present while new launches are to open in this window.
+    instance: Option<instance::Listener>,
+    had_focus: bool,
 }
 
 struct PendingPaste {
@@ -265,7 +271,11 @@ struct Switcher {
 
 impl OxiditeApp {
     #[must_use]
-    pub fn new(cc: &eframe::CreationContext<'_>, open_dir: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        open_dir: Option<PathBuf>,
+        open_command: Vec<String>,
+    ) -> Self {
         theme_sync::install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(DEFAULT_UI_ZOOM);
         let prefs = DesktopPrefs::load_from_disk();
@@ -378,6 +388,9 @@ impl OxiditeApp {
             saved_layout_json: String::new(),
             layout_checked_at: Instant::now(),
             open_dir,
+            open_command,
+            instance: None,
+            had_focus: false,
         }
     }
 
@@ -1455,6 +1468,71 @@ impl OxiditeApp {
         self.core.clamp_active_tab();
     }
 
+    fn open_requested(&mut self) {
+        let command = std::mem::take(&mut self.open_command);
+        if command.is_empty() {
+            self.open_requested_folder();
+            return;
+        }
+        let Some(line) = instance::shell_line(&command) else {
+            self.set_toast("Could not run that program: its arguments cannot be typed");
+            return;
+        };
+        let cwd = self.open_dir.take().map(|d| d.display().to_string());
+        let size = self.initial_pane_size();
+        self.spawn_new_tab_target_with_cmd(
+            SessionTarget::Create {
+                backend: BackendSpec::LocalPty {
+                    shell: self.default_profile(),
+                    cwd,
+                },
+                size,
+            },
+            &command[0],
+            Some(line),
+        );
+    }
+
+    /// Listens for new launches while the setting asks for it, and opens what they send.
+    fn serve_new_launches(&mut self, ctx: &egui::Context) {
+        if self.prefs.new_instance != "attach" {
+            self.instance = None;
+            return;
+        }
+        let focused = ctx.input(|i| i.focused);
+        if self.instance.is_none() {
+            let ctx = ctx.clone();
+            self.instance = instance::Listener::start(move || ctx.request_repaint());
+        } else if focused
+            && !self.had_focus
+            && let Some(listener) = &self.instance
+        {
+            listener.claim();
+        }
+        self.had_focus = focused;
+        // Until the gateway answers there is nowhere to open a tab.
+        if self.rest.is_none() {
+            return;
+        }
+        let Some(request) = self
+            .instance
+            .as_ref()
+            .and_then(|l| l.requests.try_recv().ok())
+        else {
+            return;
+        };
+        self.open_command = request.command;
+        self.open_dir = request.cwd.filter(|d| d.is_dir());
+        if self.open_command.is_empty() && self.open_dir.is_none() {
+            self.spawn_local_tab();
+        } else {
+            self.open_requested();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
     fn open_requested_folder(&mut self) {
         let Some(dir) = self.open_dir.take() else {
             return;
@@ -1878,7 +1956,7 @@ impl OxiditeApp {
                     }
                     self.remote_sessions = list;
                     self.restore_layout();
-                    self.open_requested_folder();
+                    self.open_requested();
                     if std::mem::take(&mut self.open_default_tab) && self.core.tabs.is_empty() {
                         self.spawn_local_tab();
                     }
@@ -2832,6 +2910,7 @@ impl eframe::App for OxiditeApp {
             theme_sync::apply_web_palette_visuals(ctx, self.palette_theme);
         }
         self.drain_messages();
+        self.serve_new_launches(ctx);
         self.sync_pane_modes();
         self.track_tabs(ctx);
         self.handle_shortcuts_and_input(ctx);
