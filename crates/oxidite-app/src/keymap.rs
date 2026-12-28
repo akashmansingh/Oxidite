@@ -47,6 +47,7 @@ pub enum AppAction {
     SearchWeb,
     HighlightSelection,
     ClearHighlights,
+    ClearBlocks,
     /// Types the first chord of the sequence into the shell (`Ctrl+A` `Ctrl+A`).
     SendPrefix,
 }
@@ -86,6 +87,12 @@ pub const ACTIONS: &[(AppAction, &str, &str, &[&str])] = {
             "clear_colors",
             "Clear colored text",
             &["Alt+Shift+U"],
+        ),
+        (
+            A::ClearBlocks,
+            "clear_blocks",
+            "Clear command blocks",
+            &["Ctrl+Shift+K"],
         ),
         (A::CloseTab, "close_pane", "Close pane", &["Ctrl+Shift+W"]),
         (

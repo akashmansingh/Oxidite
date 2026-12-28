@@ -85,22 +85,40 @@ impl SplitNode {
         }
     }
 
+    #[cfg(test)]
     pub fn split_leaf(&mut self, target: PaneId, new_pane: PaneId, axis: SplitAxis) -> bool {
+        self.split_leaf_ordered(target, new_pane, axis, false)
+    }
+
+    /// Splits `target` along `axis`, placing `new_pane` first (left / top) when `new_first`
+    /// is true, or second (right / bottom) otherwise.
+    pub fn split_leaf_ordered(
+        &mut self,
+        target: PaneId,
+        new_pane: PaneId,
+        axis: SplitAxis,
+        new_first: bool,
+    ) -> bool {
         match self {
             Self::Leaf(id) if *id == target => {
                 let old = *id;
+                let (first, second) = if new_first {
+                    (Self::Leaf(new_pane), Self::Leaf(old))
+                } else {
+                    (Self::Leaf(old), Self::Leaf(new_pane))
+                };
                 *self = Self::Branch {
                     axis,
                     ratio: 0.5,
-                    first: Box::new(Self::Leaf(old)),
-                    second: Box::new(Self::Leaf(new_pane)),
+                    first: Box::new(first),
+                    second: Box::new(second),
                 };
                 true
             }
             Self::Leaf(_) => false,
             Self::Branch { first, second, .. } => {
-                first.split_leaf(target, new_pane, axis)
-                    || second.split_leaf(target, new_pane, axis)
+                first.split_leaf_ordered(target, new_pane, axis, new_first)
+                    || second.split_leaf_ordered(target, new_pane, axis, new_first)
             }
         }
     }
@@ -353,5 +371,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn split_leaf_ordered_places_new_pane_first_when_requested() {
+        let mut root = SplitNode::Leaf(1);
+        assert!(root.split_leaf_ordered(1, 2, SplitAxis::Horizontal, true));
+        assert_eq!(root.leaves(), vec![2, 1]);
+        assert!(root.split_leaf_ordered(1, 3, SplitAxis::Vertical, false));
+        assert_eq!(root.leaves(), vec![2, 1, 3]);
     }
 }

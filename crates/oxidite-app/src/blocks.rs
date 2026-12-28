@@ -58,6 +58,7 @@ pub struct CommandBlock {
     pub started_at: Instant,
     pub start_abs_row: usize,
     pub frozen: bool,
+    pub bookmarked: bool,
     pub folder: Option<String>,
     pub branch: Option<String>,
     pub files: usize,
@@ -68,14 +69,49 @@ pub struct CommandBlock {
     pub duration_label: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockContextAction {
+    CopyBlock(String),
+    CopyCommand(String),
+    CopyOutput(String),
+    CopyWorkingDirectory(String),
+    CopyGitBranch(String),
+    Paste,
+    ShareSession,
+    FindInBlock,
+    ClearBlocks,
+    SplitRight,
+    SplitLeft,
+    SplitDown,
+    SplitUp,
+    ToggleMaximize,
+    ClosePane,
+}
+
+#[derive(Default)]
+pub struct BlockShowOutcome {
+    pub banner: Option<BannerAction>,
+    pub context: Option<BlockContextAction>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BlockContextMenu {
+    block_idx: usize,
+    pos: Pos2,
+}
+
 pub struct CommandBlockList {
     pub entries: VecDeque<CommandBlock>,
     pub pre_command_start_row: usize,
     pub scroll_to_top_req: bool,
     pub scroll_to_bottom_req: bool,
+    pub scroll_to_offset_req: Option<f32>,
     pub stick_to_bottom: bool,
+    pub only_bookmarked: bool,
     /// Height of the blocks last frame, so a short history can sit against the composer.
     content_height: f32,
+    block_spans: Vec<(usize, f32, f32)>,
+    context_menu: Option<BlockContextMenu>,
     search: String,
     search_index: usize,
     search_scroll: bool,
@@ -88,8 +124,12 @@ impl Default for CommandBlockList {
             pre_command_start_row: 0,
             scroll_to_top_req: false,
             scroll_to_bottom_req: false,
+            scroll_to_offset_req: None,
             stick_to_bottom: true,
+            only_bookmarked: false,
             content_height: 0.0,
+            block_spans: Vec::new(),
+            context_menu: None,
             search: String::new(),
             search_index: 0,
             search_scroll: false,
@@ -316,6 +356,32 @@ impl CommandBlockList {
         self.entries.clear();
         self.pre_command_start_row = 0;
         self.stick_to_bottom = true;
+        self.only_bookmarked = false;
+        self.context_menu = None;
+        self.block_spans.clear();
+    }
+
+    pub fn clear_with_canvas(&mut self, canvas: &TerminalCanvas) {
+        self.reset();
+        self.pre_command_start_row =
+            canvas.terminal.grid.scrollback_len() + canvas.terminal.grid.cursor.row;
+    }
+
+    pub fn toggle_bookmark(&mut self, index: usize) -> Option<bool> {
+        let blk = self.entries.get_mut(index)?;
+        blk.bookmarked = !blk.bookmarked;
+        Some(blk.bookmarked)
+    }
+
+    #[must_use]
+    pub fn bookmarked_count(&self) -> usize {
+        self.entries.iter().filter(|b| b.bookmarked).count()
+    }
+
+    pub fn open_context_menu_at(&mut self, block_idx: usize, pos: Pos2) {
+        if block_idx < self.entries.len() {
+            self.context_menu = Some(BlockContextMenu { block_idx, pos });
+        }
     }
 
     /// Highlights output lines containing `query`, scrolls to match `index`, returns the count.
@@ -371,6 +437,7 @@ impl CommandBlockList {
             started_at: Instant::now(),
             start_abs_row: start_abs,
             frozen: false,
+            bookmarked: false,
             folder: meta.folder,
             branch: meta.branch,
             files: meta.files,
@@ -404,6 +471,7 @@ impl CommandBlockList {
                 started_at: Instant::now(),
                 start_abs_row: start,
                 frozen: false,
+                bookmarked: false,
                 folder: None,
                 branch: None,
                 files: 0,
@@ -451,7 +519,7 @@ impl CommandBlockList {
         };
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -466,8 +534,10 @@ impl CommandBlockList {
         is_ssh: bool,
         ssh_label: &str,
         banner_dismissed: bool,
-    ) -> Option<BannerAction> {
-        let mut banner_action = None;
+        is_zoomed: bool,
+        can_share: bool,
+    ) -> BlockShowOutcome {
+        let mut out = BlockShowOutcome::default();
         let rect = ui.available_rect_before_wrap();
         ui.painter().rect_filled(
             rect,
@@ -475,7 +545,7 @@ impl CommandBlockList {
             crate::web_themes::surface(to_color32(vt_theme.background)),
         );
 
-        let user_forced_top = self.scroll_to_top_req;
+        let user_forced_top = self.scroll_to_top_req || self.scroll_to_offset_req.is_some();
         let mut scroll_area = ScrollArea::vertical()
             .id_salt(("oxidite-blocks-scroll", pane_id))
             .auto_shrink([false, false]);
@@ -483,15 +553,25 @@ impl CommandBlockList {
             self.scroll_to_top_req = false;
             self.stick_to_bottom = false;
             scroll_area = scroll_area.vertical_scroll_offset(0.0);
+        } else if let Some(off) = self.scroll_to_offset_req.take() {
+            self.stick_to_bottom = false;
+            scroll_area = scroll_area.vertical_scroll_offset(off.max(0.0));
         }
         let scroll_to_bot = self.scroll_to_bottom_req;
         self.scroll_to_bottom_req = false;
         scroll_area = scroll_area.stick_to_bottom(self.stick_to_bottom);
 
+        let bookmarked_total = self.bookmarked_count();
+        let mut right_clicked_block: Option<BlockContextMenu> = None;
+        let pointer_sec_click = ui.input(|i| i.pointer.secondary_clicked());
+        let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+        let active_menu_blk = self.context_menu.map(|m| m.block_idx);
+
         let scroll_resp = scroll_area.show(ui, |ui| {
             ui.set_width(rect.width());
+            let scroll_origin_y = ui.min_rect().top();
             if !banner_dismissed {
-                banner_action = project_banner::show_project_banner(
+                out.banner = project_banner::show_project_banner(
                     ui,
                     pane_id,
                     p,
@@ -503,19 +583,66 @@ impl CommandBlockList {
                 );
             }
 
-            if self.entries.is_empty() {
+            if self.only_bookmarked {
+                Frame::new()
+                    .fill(p.bg2_32())
+                    .stroke(Stroke::new(1.0_f32, p.line32()))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .outer_margin(Margin::symmetric(14, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Showing bookmarked blocks ({bookmarked_total})"
+                                ))
+                                .size(11.5)
+                                .color(p.acc32()),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let show_all = egui::Button::new(
+                                        RichText::new("Show all").size(11.5).color(p.fg32()),
+                                    )
+                                    .fill(p.bg3_32())
+                                    .stroke(Stroke::new(1.0_f32, p.line32()))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(Vec2::new(68.0, 22.0));
+                                    if ui.add(show_all).clicked() {
+                                        self.only_bookmarked = false;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+
+            self.block_spans.clear();
+            let visible_count = if self.only_bookmarked {
+                bookmarked_total
+            } else {
+                self.entries.len()
+            };
+
+            if visible_count == 0 {
                 let min_push = (rect.height() - ui.cursor().top() + rect.top() - 48.0).max(16.0);
                 ui.add_space(min_push);
                 Frame::new()
                     .inner_margin(Margin::symmetric(16, 8))
                     .show(ui, |ui| {
+                        let empty_msg = if self.only_bookmarked {
+                            "No bookmarked blocks in this pane — right-click a block to bookmark or click Show all."
+                        } else {
+                            "Run a command below — command history and output appear here."
+                        };
                         ui.label(
-                            RichText::new(
-                                "Run a command below — command history and output appear here.",
-                            )
-                            .monospace()
-                            .size(12.5)
-                            .color(Color32::from_rgba_unmultiplied(p.mute.r, p.mute.g, p.mute.b, 195)),
+                            RichText::new(empty_msg)
+                                .monospace()
+                                .size(12.5)
+                                .color(Color32::from_rgba_unmultiplied(
+                                    p.mute.r, p.mute.g, p.mute.b, 195,
+                                )),
                         );
                     });
             } else {
@@ -525,17 +652,46 @@ impl CommandBlockList {
                 ui.add_space(pad);
                 let history_top = ui.cursor().top();
                 let mut matched = 0;
-                for blk in &self.entries {
-                    Frame::new()
+                for (blk_idx, blk) in self.entries.iter().enumerate() {
+                    if self.only_bookmarked && !blk.bookmarked {
+                        continue;
+                    }
+                    let blk_start_y = ui.cursor().top() - scroll_origin_y;
+                    let selected_for_menu = active_menu_blk == Some(blk_idx);
+                    let blk_resp = Frame::new()
+                        .fill(if selected_for_menu {
+                            Color32::from_rgba_unmultiplied(p.bg3.r, p.bg3.g, p.bg3.b, 95)
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(if selected_for_menu {
+                            Stroke::new(1.0_f32, p.acc32())
+                        } else if blk.bookmarked {
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(p.acc.r, p.acc.g, p.acc.b, 90),
+                            )
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(16, 6))
                         .show(ui, |ui| {
                             ui.set_width((rect.width() - 32.0).max(160.0));
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 3.0;
 
-                                if blk.cmd.is_some() {
+                                if blk.cmd.is_some() || blk.bookmarked {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
+                                        if blk.bookmarked {
+                                            ui.label(
+                                                RichText::new("Bookmarked")
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(p.acc32()),
+                                            );
+                                        }
                                         if let Some(ref f) = blk.folder {
                                             ui.label(
                                                 RichText::new(project_banner::abbreviate_home_path(f))
@@ -673,7 +829,28 @@ impl CommandBlockList {
                                     }
                                 }
                             });
+                        })
+                        .response;
+                    let blk_end_y = ui.cursor().top() - scroll_origin_y;
+                    self.block_spans.push((blk_idx, blk_start_y, blk_end_y));
+                    if blk.bookmarked {
+                        let mark_r = Rect::from_min_max(
+                            Pos2::new(blk_resp.rect.left() + 2.0, blk_resp.rect.top() + 5.0),
+                            Pos2::new(blk_resp.rect.left() + 5.0, blk_resp.rect.bottom() - 5.0),
+                        );
+                        ui.painter()
+                            .rect_filled(mark_r, CornerRadius::same(2), p.acc32());
+                    }
+                    if pointer_sec_click
+                        && let Some(pos) = pointer_pos
+                        && rect.contains(pos)
+                        && blk_resp.rect.contains(pos)
+                    {
+                        right_clicked_block = Some(BlockContextMenu {
+                            block_idx: blk_idx,
+                            pos,
                         });
+                    }
                 }
                 ui.add_space(10.0);
                 let height = ui.cursor().top() - history_top;
@@ -688,6 +865,9 @@ impl CommandBlockList {
             }
         });
         self.search_scroll = false;
+        if let Some(menu) = right_clicked_block {
+            self.context_menu = Some(menu);
+        }
         let max_off = (scroll_resp.content_size.y - scroll_resp.inner_rect.height()).max(0.0);
         let scrolling_up = ui.rect_contains_pointer(rect)
             && ui.input(|i| i.smooth_scroll_delta.y > 1.0 || i.raw_scroll_delta.y > 1.0);
@@ -746,8 +926,336 @@ impl CommandBlockList {
             self.pin_to_bottom();
         }
 
-        banner_action
+        if let Some(menu) = self.context_menu
+            && right_clicked_block.is_none()
+        {
+            if menu.block_idx >= self.entries.len() {
+                self.context_menu = None;
+            } else {
+                let (act, close) = self.draw_block_context_menu(
+                    ui.ctx(),
+                    pane_id,
+                    menu,
+                    rect.height(),
+                    p,
+                    is_zoomed,
+                    can_share,
+                );
+                if act.is_some() || close {
+                    self.context_menu = None;
+                }
+                if act.is_some() {
+                    out.context = act;
+                }
+            }
+        }
+
+        out
     }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn draw_block_context_menu(
+        &mut self,
+        ctx: &egui::Context,
+        pane_id: u64,
+        menu: BlockContextMenu,
+        viewport_h: f32,
+        p: &UiPalette,
+        is_zoomed: bool,
+        can_share: bool,
+    ) -> (Option<BlockContextAction>, bool) {
+        let Some(blk) = self.entries.get(menu.block_idx).cloned() else {
+            return (None, true);
+        };
+        let all_text = block_all_text(&blk);
+        let output_text = block_output_text(&blk);
+        let span_pos = self
+            .block_spans
+            .iter()
+            .find(|(idx, _, _)| *idx == menu.block_idx)
+            .map(|(_, s, e)| (*s, *e));
+
+        let menu_w = 272.0_f32;
+        let sr = ctx.screen_rect();
+        let est_h = (19.0_f32 * 26.0 + 4.0 * 7.0 + 14.0).min((sr.height() - 16.0).max(200.0));
+        let anchor = Pos2::new(
+            menu.pos.x.clamp(
+                sr.left() + 8.0,
+                (sr.right() - menu_w - 8.0).max(sr.left() + 8.0),
+            ),
+            menu.pos.y.clamp(
+                sr.top() + 8.0,
+                (sr.bottom() - est_h - 8.0).max(sr.top() + 8.0),
+            ),
+        );
+
+        let mut act = None;
+        let mut close_now = false;
+        let menu_id = egui::Id::new(("oxidite-block-ctx-menu", pane_id));
+        let area_resp = egui::Area::new(menu_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(p.bg2_32())
+                    .stroke(Stroke::new(1.0_f32, p.line32()))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(menu_w);
+                        ui.set_max_width(menu_w);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        let render_items = |ui: &mut egui::Ui| {
+                            if block_menu_row(
+                                ui,
+                                p,
+                                "Copy",
+                                "Ctrl+Shift+C",
+                                !all_text.is_empty(),
+                                false,
+                            ) {
+                                act = Some(BlockContextAction::CopyBlock(all_text));
+                            }
+                            if block_menu_row(ui, p, "Copy command", "", blk.cmd.is_some(), false)
+                                && let Some(cmd) = blk.cmd
+                            {
+                                act = Some(BlockContextAction::CopyCommand(cmd));
+                            }
+                            if block_menu_row(
+                                ui,
+                                p,
+                                "Copy output",
+                                "",
+                                !output_text.is_empty(),
+                                false,
+                            ) {
+                                act = Some(BlockContextAction::CopyOutput(output_text));
+                            }
+                            if block_menu_row(
+                                ui,
+                                p,
+                                "Copy working directory",
+                                "",
+                                blk.folder.is_some(),
+                                false,
+                            ) && let Some(dir) = blk.folder
+                            {
+                                act = Some(BlockContextAction::CopyWorkingDirectory(dir));
+                            }
+                            if block_menu_row(
+                                ui,
+                                p,
+                                "Copy git branch",
+                                "",
+                                blk.branch.is_some(),
+                                false,
+                            ) && let Some(br) = blk.branch
+                            {
+                                act = Some(BlockContextAction::CopyGitBranch(br));
+                            }
+                            if block_menu_row(ui, p, "Paste", "Ctrl+Shift+V", true, false) {
+                                act = Some(BlockContextAction::Paste);
+                            }
+
+                            block_menu_divider(ui, p);
+                            if block_menu_row(ui, p, "Share session...", "", can_share, false) {
+                                act = Some(BlockContextAction::ShareSession);
+                            }
+
+                            block_menu_divider(ui, p);
+                            if block_menu_row(
+                                ui,
+                                p,
+                                "Find within block",
+                                "Ctrl+Shift+F",
+                                true,
+                                false,
+                            ) {
+                                act = Some(BlockContextAction::FindInBlock);
+                            }
+                            if block_menu_row(
+                                ui,
+                                p,
+                                "Toggle block filter",
+                                if self.only_bookmarked { "On" } else { "" },
+                                true,
+                                self.only_bookmarked,
+                            ) {
+                                self.only_bookmarked = !self.only_bookmarked;
+                                close_now = true;
+                            }
+                            if block_menu_row(
+                                ui,
+                                p,
+                                "Toggle bookmark",
+                                if blk.bookmarked { "On" } else { "" },
+                                true,
+                                blk.bookmarked,
+                            ) {
+                                let _ = self.toggle_bookmark(menu.block_idx);
+                                close_now = true;
+                            }
+                            if block_menu_row(
+                                ui,
+                                p,
+                                "Scroll to top of block",
+                                "",
+                                span_pos.is_some(),
+                                false,
+                            ) && let Some((top_y, _)) = span_pos
+                            {
+                                self.stick_to_bottom = false;
+                                self.scroll_to_offset_req = Some(top_y);
+                                close_now = true;
+                            }
+                            if block_menu_row(
+                                ui,
+                                p,
+                                "Scroll to bottom of block",
+                                "",
+                                span_pos.is_some(),
+                                false,
+                            ) && let Some((_, bot_y)) = span_pos
+                            {
+                                self.stick_to_bottom = false;
+                                self.scroll_to_offset_req =
+                                    Some((bot_y - viewport_h * 0.7).max(0.0));
+                                close_now = true;
+                            }
+
+                            block_menu_divider(ui, p);
+                            if block_menu_row(ui, p, "Clear Blocks", "Ctrl+Shift+K", true, false) {
+                                act = Some(BlockContextAction::ClearBlocks);
+                            }
+
+                            block_menu_divider(ui, p);
+                            if block_menu_row(
+                                ui,
+                                p,
+                                "Split pane right",
+                                "Ctrl+Shift+D",
+                                true,
+                                false,
+                            ) {
+                                act = Some(BlockContextAction::SplitRight);
+                            }
+                            if block_menu_row(ui, p, "Split pane left", "", true, false) {
+                                act = Some(BlockContextAction::SplitLeft);
+                            }
+                            if block_menu_row(ui, p, "Split pane down", "Ctrl+Shift+E", true, false)
+                            {
+                                act = Some(BlockContextAction::SplitDown);
+                            }
+                            if block_menu_row(ui, p, "Split pane up", "", true, false) {
+                                act = Some(BlockContextAction::SplitUp);
+                            }
+                            let max_lbl = if is_zoomed {
+                                "Restore pane"
+                            } else {
+                                "Maximize pane"
+                            };
+                            if block_menu_row(ui, p, max_lbl, "", true, is_zoomed) {
+                                act = Some(BlockContextAction::ToggleMaximize);
+                            }
+                            if block_menu_row(ui, p, "Close pane", "Ctrl+Shift+W", true, false) {
+                                act = Some(BlockContextAction::ClosePane);
+                            }
+                        };
+                        if sr.height() >= 580.0 {
+                            render_items(ui);
+                        } else {
+                            ScrollArea::vertical()
+                                .id_salt(("oxidite-block-ctx-scroll", pane_id))
+                                .max_height((sr.height() - 24.0).max(180.0))
+                                .show(ui, render_items);
+                        }
+                    })
+                    .response
+            });
+        let close = close_now
+            || area_resp.response.clicked_elsewhere()
+            || ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        (act, close)
+    }
+}
+
+fn block_all_text(blk: &CommandBlock) -> String {
+    let mut parts = Vec::new();
+    if let Some(ref cmd) = blk.cmd
+        && !cmd.trim().is_empty()
+    {
+        parts.push(cmd.clone());
+    }
+    let out = block_output_text(blk);
+    if !out.is_empty() {
+        parts.push(out);
+    }
+    parts.join("\n")
+}
+
+fn block_output_text(blk: &CommandBlock) -> String {
+    blk.lines
+        .iter()
+        .map(|l| l.plain.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_string()
+}
+
+fn block_menu_divider(ui: &mut egui::Ui, p: &UiPalette) {
+    ui.add_space(3.0);
+    let sep_r = ui
+        .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover())
+        .0;
+    ui.painter()
+        .rect_filled(sep_r, CornerRadius::ZERO, p.line32());
+    ui.add_space(3.0);
+}
+
+fn block_menu_row(
+    ui: &mut egui::Ui,
+    p: &UiPalette,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    active: bool,
+) -> bool {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 25.0), sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.bg3_32());
+    }
+    let fg = if !enabled {
+        Color32::from_rgba_unmultiplied(p.mute.r, p.mute.g, p.mute.b, 110)
+    } else if active {
+        p.acc32()
+    } else {
+        p.fg32()
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        fg,
+    );
+    if !shortcut.is_empty() {
+        ui.painter().text(
+            Pos2::new(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            shortcut,
+            FontId::monospace(10.5),
+            if active { p.acc32() } else { p.mute32() },
+        );
+    }
+    enabled && resp.clicked()
 }
 
 #[cfg(test)]
@@ -816,5 +1324,38 @@ mod tests {
         blocks.sync_from_terminal(&canvas);
         assert!(blocks.entries[0].frozen);
         assert_eq!(output(&blocks), ["a.txt"]);
+    }
+
+    #[test]
+    fn block_copy_bookmark_filter_and_clear_work() {
+        let mut canvas = TerminalCanvas::new(80, 24);
+        let mut blocks = CommandBlockList::default();
+        blocks.start_command(
+            "git status".into(),
+            BlockMeta {
+                folder: Some("~/Projects/Oxidite".into()),
+                branch: Some("main".into()),
+                files: 1,
+                add: 2,
+                del: 0,
+            },
+            &canvas,
+        );
+        canvas.feed_bytes(b"git status\r\nnothing to commit\r\nakash@host:~/Projects/Oxidite$ ");
+        blocks.sync_from_terminal(&canvas);
+
+        let blk = &blocks.entries[0];
+        assert_eq!(block_output_text(blk), "nothing to commit");
+        assert_eq!(block_all_text(blk), "git status\nnothing to commit");
+        assert_eq!(blocks.bookmarked_count(), 0);
+        assert_eq!(blocks.toggle_bookmark(0), Some(true));
+        assert_eq!(blocks.bookmarked_count(), 1);
+
+        blocks.clear_with_canvas(&canvas);
+        assert!(blocks.entries.is_empty());
+        assert_eq!(
+            blocks.pre_command_start_row,
+            canvas.terminal.grid.scrollback_len() + canvas.terminal.grid.cursor.row
+        );
     }
 }
