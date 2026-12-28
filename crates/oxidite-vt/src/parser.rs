@@ -104,6 +104,16 @@ impl vte::Perform for Dispatcher<'_> {
                 self.handler
                     .set_progress(state, number(3).unwrap_or(0).min(100));
             }
+        } else if matches!(params.first().copied(), Some(b"5522"))
+            && matches!(params.get(1).copied(), Some(b"edit"))
+            && params.len() > 3
+        {
+            let path = params[3..].join(&b';');
+            if let (Ok(nonce), Ok(path)) =
+                (std::str::from_utf8(params[2]), std::str::from_utf8(&path))
+            {
+                self.handler.editor_request(nonce, path);
+            }
         } else if matches!(params.first().copied(), Some(b"133")) && params.len() > 1 {
             match params[1] {
                 b"A" => self.handler.shell_prompt_start(),

@@ -100,6 +100,9 @@ pub struct Terminal {
     pub bell_count: u64,
     /// Progress last reported through `OSC 9;4`, until cleared or the next prompt.
     pub progress: Option<Progress>,
+    /// The latest `$EDITOR` request as `(nonce, path)`, and how many have arrived.
+    pub editor_request: Option<(String, String)>,
+    pub editor_requests: u64,
     /// Commands that started (`OSC 133 ; C`) and then finished (`OSC 133 ; D`).
     pub commands_finished: u64,
     /// Flags marking which visible rows need redrawing.
@@ -178,6 +181,8 @@ impl Terminal {
             cwd: None,
             bell_count: 0,
             progress: None,
+            editor_request: None,
+            editor_requests: 0,
             commands_finished: 0,
             dirty_rows: vec![true; actual_rows],
             cursor_blinking: true,
@@ -437,6 +442,20 @@ impl Handler for Terminal {
             self.title = title.chars().take(MAX_TITLE_CHARS).collect();
         } else {
             self.title = title;
+        }
+    }
+
+    fn editor_request(&mut self, nonce: &str, path: &str) {
+        // The nonce becomes part of a file name, so it is strictly validated.
+        let valid_nonce =
+            (8..=32).contains(&nonce.len()) && nonce.bytes().all(|b| b.is_ascii_alphanumeric());
+        if valid_nonce
+            && !path.is_empty()
+            && path.len() <= 4096
+            && !path.chars().any(char::is_control)
+        {
+            self.editor_request = Some((nonce.to_string(), path.to_string()));
+            self.editor_requests = self.editor_requests.wrapping_add(1);
         }
     }
 
@@ -1174,5 +1193,21 @@ mod tests {
             b"\x1b]133;C\x07out\x1b]133;D;0\x07\x1b]133;A\x07",
         );
         assert_eq!(term.commands_finished, 1);
+    }
+
+    #[test]
+    fn accepts_only_well_formed_editor_requests() {
+        let mut term = Terminal::new(20, 3);
+        let mut parser = crate::parser::Parser::new();
+        parser.advance(
+            &mut term,
+            b"\x1b]5522;edit;../../x;/a\x07\x1b]5522;edit;short;/a\x07",
+        );
+        assert_eq!(term.editor_requests, 0);
+        parser.advance(&mut term, b"\x1b]5522;edit;abc12345;/w/a;b.txt\x07");
+        assert_eq!(
+            term.editor_request,
+            Some(("abc12345".into(), "/w/a;b.txt".into()))
+        );
     }
 }

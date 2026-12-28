@@ -156,6 +156,8 @@ pub trait Handler {
 
     /// `OSC 9;4`: taskbar-style progress. State 0 clears it.
     fn set_progress(&mut self, _state: u8, _percent: u8) {}
+    /// `OSC 5522 ; edit ; nonce ; path`: a shell asks for its `$EDITOR`.
+    fn editor_request(&mut self, _nonce: &str, _path: &str) {}
 
     /// Marks the start of a shell command prompt (`OSC 133 ; A`).
     fn shell_prompt_start(&mut self) {}
