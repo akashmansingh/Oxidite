@@ -317,8 +317,7 @@ pub fn discover_agent_clis() -> Vec<DiscoveredAgentCli> {
         let source = found
             .as_ref()
             .and_then(|p| p.parent())
-            .map(|d| d.display().to_string())
-            .unwrap_or_default();
+            .map_or_else(String::new, |d| d.display().to_string());
         seen_ids.insert(id.to_ascii_lowercase());
         items.push(DiscoveredAgentCli {
             id: id.to_string(),
@@ -348,8 +347,7 @@ pub fn discover_agent_clis() -> Vec<DiscoveredAgentCli> {
         let source = found
             .as_ref()
             .and_then(|p| p.parent())
-            .map(|d| d.display().to_string())
-            .unwrap_or_default();
+            .map_or_else(String::new, |d| d.display().to_string());
         items.push(DiscoveredAgentCli {
             id: custom.id,
             label,

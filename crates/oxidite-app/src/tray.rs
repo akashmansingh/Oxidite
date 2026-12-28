@@ -10,7 +10,12 @@
 use eframe::egui;
 use std::sync::mpsc::{self, Receiver};
 
+/// Whether there is a tray icon to bring a hidden window back.
+pub const SUPPORTED: bool = cfg!(windows);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Only the Windows tray menu sends these.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum TrayAction {
     RestoreWindow,
     MinimizeToTray,

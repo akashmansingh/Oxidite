@@ -33,7 +33,7 @@ use crate::ssh_modal::{NewSessionModalState, NewSessionRequest};
 use crate::terminal_view::{self, TerminalCanvas, TerminalRenderOpts};
 use crate::theme_sync::{self, DesktopPrefs};
 use crate::top_ribbon::{self, TabAlert, TabChipModel, TabSide, TopRibbonAction, TopRibbonModel};
-use crate::tray::{SystemTray, TrayAction};
+use crate::tray::{self, SystemTray, TrayAction};
 use crate::web_themes::{self, ALL_PALETTES, UiPalette};
 use crate::window_fx;
 use crate::winscp;
@@ -998,7 +998,8 @@ impl OxiditeApp {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if !self.force_exit && self.prefs.minimize_to_tray {
+        // Without a tray icon a hidden window could never be brought back.
+        if tray::SUPPORTED && !self.force_exit && self.prefs.minimize_to_tray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             return;

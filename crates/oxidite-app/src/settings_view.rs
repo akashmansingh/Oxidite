@@ -16,6 +16,7 @@ use crate::startup;
 use crate::theme_picker::{self, ThemePickerState};
 use crate::theme_sync::{DesktopPrefs, to_color32};
 use crate::top_ribbon::TabSide;
+use crate::tray;
 use crate::web_themes::UiPalette;
 use crate::window_fx;
 use eframe::egui::{
@@ -926,19 +927,21 @@ impl SettingsViewState {
             ask_system(Some(on));
         }
 
-        setting_card(
-            ui,
-            p,
-            "Minimize in background on close",
-            "Hides Oxidite to the system tray when closing the window so sessions keep running.",
-            96.0,
-            |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    pill_toggle(ui, p, &mut prefs.minimize_to_tray)
-                })
-                .inner
-            },
-        );
+        if tray::SUPPORTED {
+            setting_card(
+                ui,
+                p,
+                "Minimize in background on close",
+                "Hides Oxidite to the system tray when closing the window so sessions keep running.",
+                96.0,
+                |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        pill_toggle(ui, p, &mut prefs.minimize_to_tray)
+                    })
+                    .inner
+                },
+            );
+        }
 
         if default_terminal::SUPPORTED {
             let ask_desktop = |change: Option<bool>| {
