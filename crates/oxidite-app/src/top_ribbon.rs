@@ -2,6 +2,7 @@
 
 use crate::core_state::TabMeta;
 use crate::design_system::{self, DesignTokens};
+use crate::i18n::tr;
 use crate::icons::{self, IconAtlas, IconName};
 use crate::settings_view::SettingsSection;
 use crate::smart_tabs::{self, TabCommand};
@@ -129,7 +130,7 @@ pub fn show_top_ribbon(
                     },
                 );
                 if sb_resp
-                    .on_hover_text("Toggle sidebar (Ctrl+Shift+B)")
+                    .on_hover_text(tr("Toggle sidebar (Ctrl+Shift+B)"))
                     .clicked()
                 {
                     action = Some(TopRibbonAction::ToggleSidebar);
@@ -512,7 +513,7 @@ fn show_tabbar_contents(
                             pressed: false,
                         },
                         p,
-                        "New quick shell tab (Ctrl+Shift+T)",
+                        tr("New quick shell tab (Ctrl+Shift+T)"),
                     )
                     .clicked()
                     {
@@ -526,7 +527,7 @@ fn show_tabbar_contents(
                         12.0,
                         *model.profile_menu_open,
                         p,
-                        "Open shell profile (Ctrl+Alt+1..9) or Agent",
+                        tr("Open shell profile (Ctrl+Alt+1..9) or Agent"),
                     );
                     prof_btn_rect = prof_resp.rect;
                     if prof_resp.clicked() {
@@ -569,7 +570,7 @@ fn show_tabbar_contents(
                         tint_fg: true,
                     },
                     p,
-                    "Settings (Ctrl+,)",
+                    tr("Settings (Ctrl+,)"),
                 )
                 .clicked()
                 {
@@ -585,7 +586,7 @@ fn show_tabbar_contents(
                     15.0,
                     model.focus_mode,
                     p,
-                    "Focus mode (Ctrl+Shift+Z)",
+                    tr("Focus mode (Ctrl+Shift+Z)"),
                 )
                 .clicked()
                 {
@@ -598,7 +599,7 @@ fn show_tabbar_contents(
                         p,
                         "•••",
                         *model.rib_more_open,
-                        "More actions (Find, Attach, Composer, Shortcuts)",
+                        tr("More actions (Find, Attach, Composer, Shortcuts)"),
                     );
                     rib_more_rect = more_resp.rect;
                     if more_resp.clicked() {
@@ -606,7 +607,8 @@ fn show_tabbar_contents(
                         *model.rib_more_open = !*model.rib_more_open;
                     }
                 } else {
-                    if rib_text_btn(ui, p, "?", model.help_open, "Keyboard shortcuts").clicked() {
+                    if rib_text_btn(ui, p, "?", model.help_open, tr("Keyboard shortcuts")).clicked()
+                    {
                         action = Some(TopRibbonAction::ToggleHelp);
                     }
                     if rib_text_btn(
@@ -614,7 +616,7 @@ fn show_tabbar_contents(
                         p,
                         "Cmd",
                         model.composer_visible,
-                        "Toggle Terminal / Composer (Ctrl+Shift+L)",
+                        tr("Toggle Terminal / Composer (Ctrl+Shift+L)"),
                     )
                     .clicked()
                     {
@@ -646,7 +648,7 @@ fn show_tabbar_contents(
                 if crate::git_dock::shadow_menu_row(
                     ui,
                     p,
-                    "New Session / Agent / SSH…",
+                    tr("New Session / Agent / SSH…"),
                     "Alt+Shift+N",
                     model.new_modal_open,
                 ) {
@@ -655,7 +657,7 @@ fn show_tabbar_contents(
                 if crate::git_dock::shadow_menu_row(
                     ui,
                     p,
-                    "New Default Terminal",
+                    tr("New Default Terminal"),
                     "Ctrl+Shift+T",
                     false,
                 ) {
@@ -732,7 +734,7 @@ fn show_tabbar_contents(
                 if crate::git_dock::shadow_menu_row(
                     ui,
                     p,
-                    "Split Terminal Right",
+                    tr("Split Terminal Right"),
                     "Ctrl+Shift+D",
                     false,
                 ) {
@@ -741,7 +743,7 @@ fn show_tabbar_contents(
                 if crate::git_dock::shadow_menu_row(
                     ui,
                     p,
-                    "Split Terminal Down",
+                    tr("Split Terminal Down"),
                     "Ctrl+Shift+E",
                     false,
                 ) {
@@ -776,7 +778,7 @@ fn show_tabbar_contents(
                 if crate::git_dock::shadow_menu_row(
                     ui,
                     p,
-                    "Find in scrollback",
+                    tr("Find in scrollback"),
                     "Ctrl+Shift+F",
                     model.find_open,
                 ) {
@@ -785,8 +787,8 @@ fn show_tabbar_contents(
                 if crate::git_dock::shadow_menu_row(
                     ui,
                     p,
-                    "Attach file or screenshot",
-                    "Paste",
+                    tr("Attach file or screenshot"),
+                    tr("Paste"),
                     false,
                 ) {
                     menu_act = Some(TopRibbonAction::NativeAttach);
@@ -794,7 +796,7 @@ fn show_tabbar_contents(
                 if crate::git_dock::shadow_menu_row(
                     ui,
                     p,
-                    "Terminal / Composer",
+                    tr("Terminal / Composer"),
                     "Ctrl+Shift+L",
                     model.composer_visible,
                 ) {
@@ -803,7 +805,7 @@ fn show_tabbar_contents(
                 if crate::git_dock::shadow_menu_row(
                     ui,
                     p,
-                    "Keyboard shortcuts",
+                    tr("Keyboard shortcuts"),
                     "?",
                     model.help_open,
                 ) {

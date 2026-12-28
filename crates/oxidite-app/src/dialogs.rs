@@ -1,5 +1,6 @@
 //! Small windows drawn over the app: yes/no questions and the tab switcher.
 
+use crate::i18n::tr;
 use crate::settings_ui::menu_row;
 use crate::web_themes::UiPalette;
 use eframe::egui::{self, Color32, CornerRadius, Frame, Key, Margin, RichText, Sense, Stroke};
@@ -52,7 +53,7 @@ pub fn confirm(
             panel(p).show(ui, |ui| {
                 ui.set_width(420.0);
                 ui.label(
-                    RichText::new(title)
+                    RichText::new(tr(title))
                         .font(crate::theme_sync::font_bold(15.0))
                         .color(p.fg32()),
                 );
@@ -65,13 +66,13 @@ pub fn confirm(
                 }
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    let go = egui::Button::new(RichText::new(go_label).color(p.on_acc32()))
+                    let go = egui::Button::new(RichText::new(tr(go_label)).color(p.on_acc32()))
                         .fill(p.acc32())
                         .min_size(egui::vec2(96.0, 30.0));
                     if ui.add(go).clicked() {
                         answer = Some(true);
                     }
-                    let cancel = egui::Button::new("Cancel").min_size(egui::vec2(96.0, 30.0));
+                    let cancel = egui::Button::new(tr("Cancel")).min_size(egui::vec2(96.0, 30.0));
                     if ui.add(cancel).clicked() {
                         answer = Some(false);
                     }

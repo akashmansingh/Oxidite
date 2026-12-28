@@ -1,6 +1,7 @@
 //! Settings -> Actions: removable keybind chips and an inline recorder for single and
 //! multi-chord shortcuts.
 
+use crate::i18n::tr;
 use crate::keymap::{
     self, ACTIONS, AppAction, Keymap, KeymapOverrides, MAX_CHORDS, Sequence, sequence_label,
 };
@@ -137,7 +138,7 @@ pub fn show(
 
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new("Wait for the next key of a sequence")
+            RichText::new(tr("Wait for the next key of a sequence"))
                 .size(12.5)
                 .color(p.fg32()),
         );
@@ -151,7 +152,7 @@ pub fn show(
             changed = true;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Reset to defaults").clicked() {
+            if ui.button(tr("Reset to defaults")).clicked() {
                 prefs.keymap.clear();
                 *recorder = None;
                 changed = true;
@@ -170,7 +171,11 @@ pub fn show(
                 ui.set_width((width - 34.0).max(160.0));
                 let mut removed = None;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(label_of(action)).size(13.0).color(p.fg32()));
+                    ui.label(
+                        RichText::new(tr(label_of(action)))
+                            .size(13.0)
+                            .color(p.fg32()),
+                    );
                     ui.add_space(8.0);
                     for (index, seq) in map.of(action).enumerate() {
                         let clash = !map.conflicts_with(action, seq).is_empty();
@@ -184,7 +189,7 @@ pub fn show(
                                 );
                                 let close =
                                     egui::Button::new(RichText::new("×").size(13.0)).frame(false);
-                                if ui.add(close).on_hover_text("Remove shortcut").clicked() {
+                                if ui.add(close).on_hover_text(tr("Remove shortcut")).clicked() {
                                     removed = Some(index);
                                 }
                             });
@@ -227,7 +232,7 @@ fn recording_row(
     let (mut save, mut force, mut cancel) = (false, false, false);
     ui.horizontal_wrapped(|ui| {
         let shown = if rec.chords.is_empty() {
-            "Press keys…".to_string()
+            tr("Press keys…").to_string()
         } else {
             sequence_label(&rec.chords)
         };
@@ -238,24 +243,27 @@ fn recording_row(
             let others: Vec<_> = map
                 .conflicts_with(rec.action, &rec.chords)
                 .into_iter()
-                .map(label_of)
+                .map(|action| tr(label_of(action)))
                 .collect();
             ui.label(
                 RichText::new(format!("Already used by {}", others.join(", ")))
                     .size(11.5)
                     .color(p.warn32()),
             );
-            force = ui.small_button("Replace").clicked();
+            force = ui.small_button(tr("Replace")).clicked();
         } else {
             save = ui
-                .add_enabled(!rec.chords.is_empty(), egui::Button::new("Save").small())
+                .add_enabled(
+                    !rec.chords.is_empty(),
+                    egui::Button::new(tr("Save")).small(),
+                )
                 .clicked();
         }
-        cancel = ui.small_button("Cancel").clicked();
+        cancel = ui.small_button(tr("Cancel")).clicked();
         let hint = rec
             .hint
             .unwrap_or("Enter saves, Esc cancels. Press more keys for a sequence.");
-        ui.label(RichText::new(hint).size(11.0).color(p.mute32()));
+        ui.label(RichText::new(tr(hint)).size(11.0).color(p.mute32()));
     });
     if cancel {
         *recorder = None;

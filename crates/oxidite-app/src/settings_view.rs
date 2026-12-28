@@ -7,6 +7,7 @@ use crate::host_control::{
     PrerequisitesReport, StartupTaskState,
 };
 use crate::hotkey::{HOTKEYS, QUAKE_EDGES};
+use crate::i18n::{self, tr};
 use crate::icons::{self, IconAtlas, IconName};
 use crate::keybinding_editor::{self, Recorder};
 use crate::rich_copy;
@@ -517,7 +518,7 @@ impl SettingsViewState {
                             ui.image((logo.id(), Vec2::new(20.0, 20.0)));
                             ui.add_space(2.0);
                             ui.label(
-                                RichText::new("Settings")
+                                RichText::new(tr("Settings"))
                                     .font(crate::theme_sync::font_bold(16.0))
                                     .color(fg),
                             );
@@ -605,12 +606,13 @@ impl SettingsViewState {
                     ui.vertical(|ui| {
                         ui.add_space(10.0);
                         let btn_w = foot_rect.width().max(110.0);
-                        let reset_btn =
-                            egui::Button::new(RichText::new("Reset defaults").size(12.5).color(fg))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::new(1.0_f32, palette.mute32()))
-                                .corner_radius(CornerRadius::same(6))
-                                .min_size(Vec2::new(btn_w, 30.0));
+                        let reset_btn = egui::Button::new(
+                            RichText::new(tr("Reset defaults")).size(12.5).color(fg),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0_f32, palette.mute32()))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(btn_w, 30.0));
                         if ui.add(reset_btn).clicked() {
                             reset_clicked = true;
                         }
@@ -640,14 +642,16 @@ impl SettingsViewState {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let discard = egui::Button::new(
-                                RichText::new("Discard changes").size(12.5).color(fg),
+                                RichText::new(tr("Discard changes")).size(12.5).color(fg),
                             )
                             .fill(card_bg)
                             .corner_radius(CornerRadius::same(4))
                             .min_size(Vec2::new(124.0, 30.0));
                             discard_clicked = ui.add_enabled(dirty, discard).clicked();
                             let keep = egui::Button::new(
-                                RichText::new("Save").size(12.5).color(palette.on_acc32()),
+                                RichText::new(tr("Save"))
+                                    .size(12.5)
+                                    .color(palette.on_acc32()),
                             )
                             .fill(palette.acc32())
                             .corner_radius(CornerRadius::same(4))
@@ -677,7 +681,7 @@ impl SettingsViewState {
                     |ui| {
                         ui.horizontal_centered(|ui| {
                             ui.label(
-                                RichText::new(self.section.title())
+                                RichText::new(tr(self.section.title()))
                                     .font(crate::theme_sync::font_bold(20.0))
                                     .color(fg),
                             );
@@ -690,7 +694,7 @@ impl SettingsViewState {
                                     14.0,
                                     false,
                                     palette,
-                                    "Close settings (Esc)",
+                                    tr("Close settings (Esc)"),
                                 )
                                 .clicked()
                                 {
@@ -985,6 +989,23 @@ impl SettingsViewState {
         setting_card(
             ui,
             p,
+            "Language",
+            "Applies after a relaunch.",
+            270.0,
+            |ui| {
+                dropdown(
+                    ui,
+                    p,
+                    "set-language",
+                    250.0,
+                    &i18n::LANGUAGES,
+                    &mut prefs.language,
+                )
+            },
+        );
+        setting_card(
+            ui,
+            p,
             "Launch size",
             "Columns and rows of the first terminal. Zero keeps the usual window size.",
             270.0,
@@ -1029,7 +1050,7 @@ impl SettingsViewState {
             270.0,
             |ui| {
                 let edit = TextEdit::singleline(&mut prefs.launch_position)
-                    .hint_text("System decides")
+                    .hint_text(tr("System decides"))
                     .char_limit(16)
                     .desired_width(250.0);
                 ui.add(edit).changed()
@@ -1677,6 +1698,7 @@ fn settings_nav_btn(ui: &mut egui::Ui, p: &UiPalette, active: bool, label: &str)
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), p.bg3_32());
     }
+    let label = tr(label);
     ui.painter().text(
         Pos2::new(rect.left() + 12.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -1706,9 +1728,9 @@ fn profile_dropdown(
     };
     egui::ComboBox::from_id_salt("set-default-profile")
         .width(230.0)
-        .selected_text(chosen.map_or("System default", |s| s.label.as_str()))
+        .selected_text(chosen.map_or(tr("System default"), |s| s.label.as_str()))
         .show_ui(ui, |ui| {
-            if menu_row_indented(ui, p, value.is_empty(), "System default", 34.0).clicked() {
+            if menu_row_indented(ui, p, value.is_empty(), tr("System default"), 34.0).clicked() {
                 value.clear();
                 changed = true;
             }

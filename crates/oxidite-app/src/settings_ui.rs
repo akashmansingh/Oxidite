@@ -1,6 +1,7 @@
 //! The one look every settings page shares: a row card with the title and description on the
 //! left and the control on the right, an On/Off switch, and a dropdown that marks the chosen row.
 
+use crate::i18n::tr;
 use crate::web_themes::UiPalette;
 use eframe::egui::{
     self, Align, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
@@ -19,7 +20,7 @@ pub fn card_frame(p: &UiPalette) -> Frame {
 pub fn heading(ui: &mut egui::Ui, p: &UiPalette, title: &str) {
     ui.add_space(10.0);
     ui.label(
-        RichText::new(title)
+        RichText::new(tr(title))
             .font(crate::theme_sync::font_bold(14.0))
             .color(p.fg32()),
     );
@@ -48,10 +49,10 @@ pub fn setting_card(
                 |ui| {
                     ui.set_width(left_w);
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    let title = RichText::new(title).size(13.5).color(p.fg32());
+                    let title = RichText::new(tr(title)).size(13.5).color(p.fg32());
                     ui.add(egui::Label::new(title).wrap());
                     if !desc.is_empty() {
-                        let desc = RichText::new(desc).size(11.5).color(p.mute32());
+                        let desc = RichText::new(tr(desc)).size(11.5).color(p.mute32());
                         ui.add(egui::Label::new(desc).wrap());
                     }
                 },
@@ -97,7 +98,7 @@ pub fn pill_toggle(ui: &mut egui::Ui, p: &UiPalette, value: &mut bool) -> bool {
         .circle_filled(Pos2::new(x, rect.center().y), 6.5, knob);
     ui.add_space(4.0);
     ui.label(
-        RichText::new(if *value { "On" } else { "Off" })
+        RichText::new(tr(if *value { "On" } else { "Off" }))
             .size(12.5)
             .color(p.fg32()),
     );
@@ -161,13 +162,14 @@ pub fn dropdown<K: AsRef<str>, L: AsRef<str>>(
         .iter()
         .find(|(key, _)| key.as_ref() == value.as_str())
         .or_else(|| choices.first())
-        .map_or("", |(_, label)| label.as_ref());
+        .map_or("", |(_, label)| tr(label.as_ref()));
     egui::ComboBox::from_id_salt(id)
         .width(width)
         .selected_text(selected)
         .show_ui(ui, |ui| {
             for (key, label) in choices {
-                if menu_row(ui, p, key.as_ref() == value.as_str(), label.as_ref()).clicked() {
+                let chosen = key.as_ref() == value.as_str();
+                if menu_row(ui, p, chosen, tr(label.as_ref())).clicked() {
                     *value = key.as_ref().to_string();
                     changed = true;
                 }

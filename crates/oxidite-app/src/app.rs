@@ -12,6 +12,7 @@ use crate::git_dock::{GitDockAction, GitDockEvent, GitDockState};
 use crate::grid_snap::{self, GridSnap};
 use crate::host_control;
 use crate::hotkey::WindowSummon;
+use crate::i18n::tr;
 use crate::icons::{self, IconAtlas, IconName};
 use crate::input;
 use crate::instance;
@@ -1117,10 +1118,8 @@ impl OxiditeApp {
                 preview.push("…".to_string());
             }
             let preview = preview.join("\n");
-            let body = format!(
-                "Check this before it goes to the shell: {}.",
-                pending.reason
-            );
+            let body = tr("Check this before it goes to the shell: {}.")
+                .replace("{}", &pending.reason.to_string());
             match dialogs::confirm(ctx, p, "Paste this text?", &body, Some(&preview), "Paste") {
                 Some(true) => {
                     if let Some(pending) = self.pending_paste.take() {
@@ -1135,14 +1134,12 @@ impl OxiditeApp {
             let (title, body) = match request {
                 CloseRequest::Window => (
                     "Close Oxidite?",
-                    format!(
-                        "{} tabs are open. Their sessions keep running on the gateway.",
-                        self.core.tabs.len()
-                    ),
+                    tr("{} tabs are open. Their sessions keep running on the gateway.")
+                        .replace("{}", &self.core.tabs.len().to_string()),
                 ),
                 CloseRequest::Tab(_) => (
                     "Close this tab?",
-                    "It has several panes. Their shells will be ended.".to_string(),
+                    tr("It has several panes. Their shells will be ended.").to_string(),
                 ),
             };
             match dialogs::confirm(ctx, p, title, &body, None, "Close") {
@@ -2081,7 +2078,7 @@ impl OxiditeApp {
     }
 
     fn copy_selection(&mut self, copied: Copied, ctx: &egui::Context) {
-        self.set_toast("Copied selection");
+        self.set_toast(tr("Copied selection"));
         if !copied.is_rich() {
             ctx.copy_text(copied.text);
             return;

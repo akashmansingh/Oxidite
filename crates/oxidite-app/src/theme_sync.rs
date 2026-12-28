@@ -59,6 +59,8 @@ pub struct DesktopPrefs {
     pub ime_mode: String,
     /// `window` or `attach`.
     pub new_instance: String,
+    /// `en`, `es`, `fr` or `de`; read at launch.
+    pub language: String,
     /// `strip`, `mru` or `traditional`.
     pub tab_switcher: String,
     pub focus_follows_mouse: bool,
@@ -122,6 +124,7 @@ impl Default for DesktopPrefs {
             copy_formats: "plain".to_string(),
             ime_mode: "system".to_string(),
             new_instance: "window".to_string(),
+            language: "en".to_string(),
             tab_switcher: "strip".to_string(),
             focus_follows_mouse: false,
             scroll_opacity: false,

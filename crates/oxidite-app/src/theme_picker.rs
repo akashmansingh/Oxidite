@@ -1,5 +1,6 @@
 //! Searchable, filterable color scheme picker for Settings -> Appearance.
 
+use crate::i18n::tr;
 use crate::settings_ui::card_frame;
 use crate::web_themes::{self, PaletteKind, UiPalette};
 use eframe::egui::{
@@ -34,7 +35,7 @@ pub fn show(
         ui.set_width(width);
         let selected = web_themes::palette_by_id(current);
         ui.label(
-            RichText::new("Color scheme")
+            RichText::new(tr("Color scheme"))
                 .font(crate::theme_sync::font_bold(13.5))
                 .color(p.fg32()),
         );
@@ -49,7 +50,7 @@ pub fn show(
         ui.add_space(6.0);
         ui.add(
             TextEdit::singleline(&mut state.query)
-                .hint_text("Search schemes…")
+                .hint_text(tr("Search schemes…"))
                 .desired_width(width),
         );
         ui.horizontal_wrapped(|ui| {
@@ -59,11 +60,11 @@ pub fn show(
                 ("ANSI", Some(PaletteKind::Ansi)),
                 ("Base16", Some(PaletteKind::Base16)),
             ] {
-                ui.selectable_value(&mut state.kind, kind, label);
+                ui.selectable_value(&mut state.kind, kind, tr(label));
             }
             ui.separator();
             for (label, dark) in [("Any", None), ("Dark", Some(true)), ("Light", Some(false))] {
-                ui.selectable_value(&mut state.dark, dark, label);
+                ui.selectable_value(&mut state.dark, dark, tr(label));
             }
         });
         let hits = web_themes::filter_palettes(&state.query, state.kind, state.dark);
@@ -103,16 +104,18 @@ pub fn show(
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button("Export as Base16").clicked() {
+            if ui.button(tr("Export as Base16")).clicked() {
                 state.export_note = Some(match export_base16(selected) {
                     Ok(path) => format!("Saved {}", path.display()),
                     Err(e) => format!("Export failed: {e}"),
                 });
             }
             ui.label(
-                RichText::new("Your own Base16 .yaml files in the themes folder load at launch.")
-                    .size(11.0)
-                    .color(p.mute32()),
+                RichText::new(tr(
+                    "Your own Base16 .yaml files in the themes folder load at launch.",
+                ))
+                .size(11.0)
+                .color(p.mute32()),
             );
         });
         if let Some(note) = &state.export_note {

@@ -13,6 +13,8 @@ mod git_dock;
 mod grid_snap;
 mod host_control;
 mod hotkey;
+mod i18n;
+mod i18n_table;
 mod icons;
 mod input;
 mod instance;
@@ -109,6 +111,7 @@ fn main() -> eframe::Result {
 
     // A window can only be made see-through when it is created.
     let prefs = theme_sync::DesktopPrefs::load_from_disk();
+    i18n::set(&prefs.language);
     // A program runs where it was started from, unless told otherwise.
     if !command.is_empty() && open_dir.is_none() {
         open_dir = std::env::current_dir().ok();
