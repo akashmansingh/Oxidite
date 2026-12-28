@@ -2,7 +2,7 @@
 
 use crate::diff_pane::{self, DiffRow, FileViewerState};
 use crate::github_panel::GithubPanel;
-use crate::icons::{self, IconName};
+use crate::icons::{self, IconAtlas, IconName};
 use crate::web_themes::UiPalette;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, ScrollArea,
@@ -770,6 +770,7 @@ impl GitDockState {
         &mut self,
         ui: &mut egui::Ui,
         palette: &UiPalette,
+        atlas: &IconAtlas,
         active_sid: Option<&str>,
         rt: &Runtime,
         rest: Option<&RestClient>,
@@ -778,7 +779,14 @@ impl GitDockState {
     ) -> Option<GitDockAction> {
         let mut action = None;
 
-        self.github.show(ui, palette, active_sid, rt, rest, ctx);
+        let cwd_now = self
+            .changes
+            .folder
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(self.loaded_cwd.as_deref());
+        self.github
+            .show(ui, palette, atlas, active_sid, cwd_now, rt, rest, ctx);
 
         // Top .ptabs row (`Changes <count>` | `History`), height 40px
         let tab_h = 40.0;
