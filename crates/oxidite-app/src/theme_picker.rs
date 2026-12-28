@@ -40,10 +40,9 @@ pub fn show(
                 .color(p.fg32()),
         );
         ui.label(
-            RichText::new(format!(
-                "Interface and terminal. Active: {}",
-                selected.label
-            ))
+            RichText::new(
+                tr("Interface and terminal. Active: {}").replace("{}", selected.label.as_ref()),
+            )
             .size(12.0)
             .color(p.mute32()),
         );
@@ -69,7 +68,7 @@ pub fn show(
         });
         let hits = web_themes::filter_palettes(&state.query, state.kind, state.dark);
         ui.label(
-            RichText::new(format!("{} schemes", hits.len()))
+            RichText::new(tr("{} schemes").replace("{}", &hits.len().to_string()))
                 .size(11.0)
                 .color(p.mute32()),
         );

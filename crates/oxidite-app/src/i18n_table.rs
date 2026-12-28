@@ -134,6 +134,8 @@ pub const TABLE: &[[&str; 4]] = &[
     ["Bar", "Barra", "Barre", "Balken"],
     ["Cursor blink", "Parpadeo del cursor", "Clignotement du curseur", "Blinkender Cursor"],
     ["Blink the terminal cursor while focused.", "El cursor parpadea mientras el terminal está enfocado.", "Le curseur clignote quand le terminal est actif.", "Der Cursor blinkt, solange das Terminal aktiv ist."],
+    ["Interface and terminal. Active: {}", "Interfaz y terminal. Activo: {}", "Interface et terminal. Actif : {}", "Oberfläche und Terminal. Aktiv: {}"],
+    ["{} schemes", "{} esquemas", "{} jeux", "{} Schemata"],
     ["Color scheme", "Esquema de colores", "Jeu de couleurs", "Farbschema"],
     ["Search schemes…", "Buscar esquemas…", "Rechercher un jeu…", "Schemata suchen…"],
     ["All", "Todos", "Tous", "Alle"],

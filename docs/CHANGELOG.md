@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Copy from the terminal view as HTML, RTF or both, keeping colors.
+- Settings, pop-up questions and the top menus can be shown in Spanish, French or German.
+- New launches can open in the last used window, and `oxidite -e program` runs a program.
+- Linux: Oxidite can be set as the default terminal application.
+- The window can snap to whole character cells when resized.
+- Fixed: Chinese, Japanese and Korean input methods now work in the terminal view.
 - Every Settings page uses the same cards, switches and dropdowns, with "Save" and "Discard changes" at the bottom.
 - New "Startup" page: default profile, what opens at start, launch on sign-in, launch size, mode and position.
 - New interaction settings: rectangular selection (Alt+drag), word delimiters, a web search for the selection (`Ctrl+Shift+S`), colored selections, focus on hover, window opacity and `Ctrl+Tab` tab switching.

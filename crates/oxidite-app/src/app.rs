@@ -1486,7 +1486,8 @@ impl OxiditeApp {
                 size,
             },
             &command[0],
-            Some(line),
+            // The return runs it.
+            Some(format!("{line}\r")),
         );
     }
 
