@@ -43,6 +43,7 @@ mod terminal_view;
 mod theme_picker;
 mod theme_sync;
 mod top_ribbon;
+mod tray;
 mod visual_verify;
 mod web_themes;
 mod window_fx;

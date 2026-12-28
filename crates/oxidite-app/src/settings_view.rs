@@ -645,7 +645,8 @@ impl SettingsViewState {
                                 RichText::new(tr("Discard changes")).size(12.5).color(fg),
                             )
                             .fill(card_bg)
-                            .corner_radius(CornerRadius::same(4))
+                            .stroke(Stroke::new(1.0_f32, border))
+                            .corner_radius(CornerRadius::same(5))
                             .min_size(Vec2::new(124.0, 30.0));
                             discard_clicked = ui.add_enabled(dirty, discard).clicked();
                             let keep = egui::Button::new(
@@ -654,8 +655,9 @@ impl SettingsViewState {
                                     .color(palette.on_acc32()),
                             )
                             .fill(palette.acc32())
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(Vec2::new(64.0, 30.0));
+                            .stroke(Stroke::new(1.0_f32, palette.acc32()))
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(Vec2::new(68.0, 30.0));
                             save_clicked = ui.add_enabled(dirty, keep).clicked();
                         });
                     },
@@ -791,7 +793,7 @@ impl SettingsViewState {
                                     }
                                     SettingsSection::Devices => {
                                         self.show_devices_section(
-                                            ui, ctx, card_bg, border, ok_col, err_col, fg,
+                                            ui, ctx, palette, card_bg, border, ok_col, err_col, fg,
                                             fg_muted, rt, rest, tx,
                                         );
                                     }
@@ -923,6 +925,20 @@ impl SettingsViewState {
             self.login_busy = true;
             ask_system(Some(on));
         }
+
+        setting_card(
+            ui,
+            p,
+            "Minimize in background on close",
+            "Hides Oxidite to the system tray when closing the window so sessions keep running.",
+            96.0,
+            |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    pill_toggle(ui, p, &mut prefs.minimize_to_tray)
+                })
+                .inner
+            },
+        );
 
         if default_terminal::SUPPORTED {
             let ask_desktop = |change: Option<bool>| {
@@ -1146,12 +1162,12 @@ impl SettingsViewState {
                             .size(12.0)
                             .color(fg_muted),
                     );
-                    if ui.small_button("Copy URL").clicked() {
+                    if ui.add(rect_box_btn(ui, "Copy URL")).clicked() {
                         ctx.copy_text(base_url.to_string());
                         self.status_banner = Some((true, "Copied gateway URL.".into()));
                     }
                     if let Some(r) = rest
-                        && ui.small_button("Ping").clicked()
+                        && ui.add(rect_box_btn(ui, "Ping")).clicked()
                     {
                         let r_c = r.clone();
                         let tx_c = tx.clone();
@@ -1263,6 +1279,7 @@ impl SettingsViewState {
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
+        palette: &UiPalette,
         card_bg: Color32,
         border: Color32,
         ok_col: Color32,
@@ -1273,9 +1290,13 @@ impl SettingsViewState {
         rest: Option<&RestClient>,
         tx: &std_mpsc::Sender<SettingsBgEvent>,
     ) {
-        if ui
-            .checkbox(&mut self.show_revoked_devices, "Show revoked")
-            .changed()
+        if crate::design_system::oxidite_checkbox(
+            ui,
+            palette,
+            &mut self.show_revoked_devices,
+            "Show revoked",
+        )
+        .changed()
         {
             self.refresh_all(rt, rest, tx, ctx);
         }
@@ -1312,7 +1333,7 @@ impl SettingsViewState {
                                 TextEdit::singleline(&mut self.rename_device_buf)
                                     .desired_width(160.0),
                             );
-                            if ui.small_button("Save").clicked() {
+                            if ui.add(rect_box_btn(ui, "Save")).clicked() {
                                 let label = self.rename_device_buf.trim().to_string();
                                 let id = dev.device_id.clone();
                                 self.renaming_device_id = None;
@@ -1332,7 +1353,7 @@ impl SettingsViewState {
                                     });
                                 }
                             }
-                            if ui.small_button("Cancel").clicked() {
+                            if ui.add(rect_box_btn(ui, "Cancel")).clicked() {
                                 self.renaming_device_id = None;
                             }
                         } else {
@@ -1340,7 +1361,7 @@ impl SettingsViewState {
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if !dev.revoked && ui.small_button("Revoke").clicked() {
+                            if !dev.revoked && ui.add(rect_box_btn(ui, "Revoke")).clicked() {
                                 let id = dev.device_id.clone();
                                 let r_c = r.clone();
                                 let tx_c = tx.clone();
@@ -1358,7 +1379,7 @@ impl SettingsViewState {
                             if !dev.revoked
                                 && self.renaming_device_id.as_deref()
                                     != Some(dev.device_id.as_str())
-                                && ui.small_button("Rename").clicked()
+                                && ui.add(rect_box_btn(ui, "Rename")).clicked()
                             {
                                 self.renaming_device_id = Some(dev.device_id.clone());
                                 self.rename_device_buf = dev.label.clone();
@@ -1428,7 +1449,7 @@ impl SettingsViewState {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(url).monospace().color(ok_col));
-                        if ui.small_button("Copy").clicked() {
+                        if ui.add(rect_box_btn(ui, "Copy")).clicked() {
                             ctx.copy_text(url.clone());
                             self.status_banner = Some((true, "Copied Tailscale HTTPS URL.".into()));
                         }
@@ -1713,6 +1734,17 @@ fn settings_nav_btn(ui: &mut egui::Ui, p: &UiPalette, active: bool, label: &str)
     resp.clicked()
 }
 
+fn rect_box_btn<'a>(ui: &egui::Ui, label: &str) -> egui::Button<'a> {
+    let fg = ui.visuals().text_color();
+    let fill = ui.visuals().widgets.inactive.bg_fill;
+    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    egui::Button::new(RichText::new(tr(label)).size(12.0).color(fg))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(5))
+        .min_size(Vec2::new(58.0, 26.0))
+}
+
 fn profile_dropdown(
     ui: &mut egui::Ui,
     p: &UiPalette,
@@ -1726,8 +1758,22 @@ fn profile_dropdown(
         let rect = Rect::from_center_size(center, Vec2::splat(16.0));
         icons::draw_agent_badge(ui.painter(), rect, atlas, None, Some(kind), false, p);
     };
+    let mut combo_w = 230.0_f32;
+    for profile in profiles {
+        let lw = ui
+            .painter()
+            .layout_no_wrap(
+                profile.label.clone(),
+                egui::FontId::proportional(12.5),
+                p.fg32(),
+            )
+            .size()
+            .x;
+        combo_w = combo_w.max(lw + 64.0);
+    }
+    let combo_w = combo_w.clamp(230.0, 380.0);
     egui::ComboBox::from_id_salt("set-default-profile")
-        .width(230.0)
+        .width(combo_w)
         .selected_text(chosen.map_or(tr("System default"), |s| s.label.as_str()))
         .show_ui(ui, |ui| {
             if menu_row_indented(ui, p, value.is_empty(), tr("System default"), 34.0).clicked() {

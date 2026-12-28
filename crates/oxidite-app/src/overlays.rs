@@ -2,13 +2,13 @@
 
 use crate::core_state::ActivityItem;
 use crate::design_system::{self, DesignTokens};
-use crate::icons::{self, IconAtlas};
+use crate::icons::{self, IconAtlas, IconName};
 use crate::keymap::{ACTIONS, AppAction, Keymap, sequence_label};
 use crate::theme_sync;
 use crate::web_themes::UiPalette;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Order, Pos2, Rect,
-    RichText, ScrollArea, Sense, Stroke, TextureHandle, Vec2,
+    RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, Vec2,
 };
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -688,4 +688,149 @@ fn draw_chain_status(
         draw_link(ui, b_state, p.acc2_32());
         draw_node(ui, target_label, 118.0);
     });
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PaneFindBarOut {
+    pub query_changed: bool,
+    pub prev_match: bool,
+    pub next_match: bool,
+    pub close: bool,
+    pub has_focus: bool,
+}
+
+/// Renders the thick rounded floating find bar at the top-right inside a pane's stage rect.
+pub fn show_pane_find_bar(
+    ctx: &egui::Context,
+    p: &UiPalette,
+    pane_rect: Rect,
+    query: &mut String,
+    focus_input: &mut bool,
+    match_idx: usize,
+    total_matches: usize,
+) -> PaneFindBarOut {
+    let mut out = PaneFindBarOut::default();
+    let bar_w = (pane_rect.width() - 28.0).clamp(180.0, 340.0);
+    let pos = Pos2::new(
+        (pane_rect.right() - bar_w - 14.0).max(pane_rect.left() + 8.0),
+        pane_rect.top() + 10.0,
+    );
+    let fill = if p.is_dark {
+        Color32::from_rgb(0x1B, 0x1D, 0x22)
+    } else {
+        p.bg2_32()
+    };
+    let border = if p.is_dark {
+        Color32::from_rgb(0x36, 0x3A, 0x44)
+    } else {
+        p.line32()
+    };
+
+    egui::Area::new(egui::Id::new("oxidite-pane-find-bar"))
+        .order(Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(fill)
+                .stroke(Stroke::new(1.0_f32, border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 6))
+                .shadow(egui::Shadow {
+                    offset: [0, 3],
+                    blur: 10,
+                    spread: 0,
+                    color: Color32::from_black_alpha(110),
+                })
+                .show(ui, |ui| {
+                    ui.set_width(bar_w - 24.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let controls_w = if query.is_empty() { 76.0 } else { 114.0 };
+                        let edit_w = (ui.available_width() - controls_w).max(84.0);
+                        let edit = ui.add(
+                            TextEdit::singleline(query)
+                                .desired_width(edit_w)
+                                .frame(false)
+                                .font(egui::FontId::proportional(13.0))
+                                .hint_text("Find..."),
+                        );
+                        if *focus_input {
+                            edit.request_focus();
+                            *focus_input = false;
+                        }
+                        out.has_focus = edit.has_focus();
+                        out.query_changed = edit.changed();
+                        if edit.has_focus() {
+                            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                out.close = true;
+                            } else if ui.input(|i| i.key_pressed(Key::Enter)) {
+                                if ui.input(|i| i.modifiers.shift) {
+                                    out.prev_match = true;
+                                } else {
+                                    out.next_match = true;
+                                }
+                            }
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if icons::icon_button(
+                                ui,
+                                IconName::Close,
+                                Vec2::splat(24.0),
+                                13.5,
+                                false,
+                                p,
+                                "Close find (Escape)",
+                            )
+                            .clicked()
+                            {
+                                out.close = true;
+                            }
+                            if icons::icon_button(
+                                ui,
+                                IconName::ChevronDown,
+                                Vec2::splat(24.0),
+                                13.5,
+                                false,
+                                p,
+                                "Next match (Enter)",
+                            )
+                            .clicked()
+                            {
+                                out.next_match = true;
+                            }
+                            if icons::icon_button(
+                                ui,
+                                IconName::ChevronUp,
+                                Vec2::splat(24.0),
+                                13.5,
+                                false,
+                                p,
+                                "Previous match (Shift+Enter)",
+                            )
+                            .clicked()
+                            {
+                                out.prev_match = true;
+                            }
+                            if !query.is_empty() {
+                                let summary = if total_matches == 0 {
+                                    "0".to_string()
+                                } else {
+                                    format!("{}/{}", match_idx + 1, total_matches)
+                                };
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(summary)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(p.mute32()),
+                                );
+                            }
+                        });
+                    });
+                });
+        });
+
+    out
 }

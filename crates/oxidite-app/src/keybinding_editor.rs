@@ -102,8 +102,22 @@ fn chip_frame(p: &UiPalette, warn: bool) -> egui::Frame {
             1.0_f32,
             if warn { p.warn32() } else { p.line32() },
         ))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(7, 2))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(8, 3))
+}
+
+fn action_box_button(
+    ui: &mut egui::Ui,
+    p: &UiPalette,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(tr(label)).size(12.0).color(p.fg32()))
+        .fill(p.bg2_32())
+        .stroke(Stroke::new(1.0_f32, p.line32()))
+        .corner_radius(CornerRadius::same(5))
+        .min_size(egui::vec2(62.0, 26.0));
+    ui.add_enabled(enabled, btn)
 }
 
 /// Draws the editor. Returns true when preferences changed and should be saved.
@@ -152,7 +166,16 @@ pub fn show(
             changed = true;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button(tr("Reset to defaults")).clicked() {
+            let reset_btn = egui::Button::new(
+                RichText::new(tr("Reset to defaults"))
+                    .size(12.0)
+                    .color(p.fg32()),
+            )
+            .fill(p.bg2_32())
+            .stroke(Stroke::new(1.0_f32, p.line32()))
+            .corner_radius(CornerRadius::same(5))
+            .min_size(egui::vec2(124.0, 28.0));
+            if ui.add(reset_btn).clicked() {
                 prefs.keymap.clear();
                 *recorder = None;
                 changed = true;
@@ -166,39 +189,47 @@ pub fn show(
     for (action, ..) in ACTIONS {
         let action = *action;
         card_frame(p)
-            .inner_margin(Margin::symmetric(16, 8))
+            .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
-                ui.set_width((width - 34.0).max(160.0));
+                let card_inner_w = (width - 34.0).max(160.0);
+                ui.set_width(card_inner_w);
                 let mut removed = None;
-                ui.horizontal_wrapped(|ui| {
+                let recording = recorder.as_ref().is_some_and(|r| r.action == action);
+                ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(tr(label_of(action)))
                             .size(13.0)
                             .color(p.fg32()),
                     );
-                    ui.add_space(8.0);
-                    for (index, seq) in map.of(action).enumerate() {
-                        let clash = !map.conflicts_with(action, seq).is_empty();
-                        chip_frame(p, clash).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(sequence_label(seq))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(p.acc32()),
-                                );
-                                let close =
-                                    egui::Button::new(RichText::new("×").size(13.0)).frame(false);
-                                if ui.add(close).on_hover_text(tr("Remove shortcut")).clicked() {
-                                    removed = Some(index);
-                                }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if !recording && action_box_button(ui, p, "+ Add", true).clicked() {
+                            *recorder = Some(Recorder::new(action));
+                        }
+                        let seqs: Vec<_> = map.of(action).enumerate().collect();
+                        for (index, seq) in seqs.into_iter().rev() {
+                            let clash = !map.conflicts_with(action, seq).is_empty();
+                            chip_frame(p, clash).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let close = egui::Button::new(
+                                        RichText::new("×").size(12.5).color(p.mute32()),
+                                    )
+                                    .frame(false);
+                                    if ui.add(close).on_hover_text(tr("Remove shortcut")).clicked()
+                                    {
+                                        removed = Some(index);
+                                    }
+                                    ui.label(
+                                        RichText::new(sequence_label(seq))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(p.fg32()),
+                                    );
+                                });
                             });
-                        });
-                    }
-                    let recording = recorder.as_ref().is_some_and(|r| r.action == action);
-                    if !recording && ui.small_button("+ Add").clicked() {
-                        *recorder = Some(Recorder::new(action));
-                    }
+                        }
+                    });
                 });
                 if let Some(index) = removed {
                     let list: Vec<Sequence> = map
@@ -250,16 +281,11 @@ fn recording_row(
                     .size(11.5)
                     .color(p.warn32()),
             );
-            force = ui.small_button(tr("Replace")).clicked();
+            force = action_box_button(ui, p, "Replace", true).clicked();
         } else {
-            save = ui
-                .add_enabled(
-                    !rec.chords.is_empty(),
-                    egui::Button::new(tr("Save")).small(),
-                )
-                .clicked();
+            save = action_box_button(ui, p, "Save", !rec.chords.is_empty()).clicked();
         }
-        cancel = ui.small_button(tr("Cancel")).clicked();
+        cancel = action_box_button(ui, p, "Cancel", true).clicked();
         let hint = rec
             .hint
             .unwrap_or("Enter saves, Esc cancels. Press more keys for a sequence.");

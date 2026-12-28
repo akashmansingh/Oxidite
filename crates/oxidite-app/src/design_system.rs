@@ -4,7 +4,7 @@
 use crate::web_themes::UiPalette;
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, TextureHandle,
-    TextureOptions,
+    TextureOptions, Vec2,
 };
 use oxidite_theme::Rgb;
 
@@ -155,6 +155,99 @@ pub fn paint_dotted_stage(
         ),
     );
     clipped.image(dot_tex.id(), rect, uv_rect, p.line32());
+}
+
+/// Uniform column-2 rounded-square checkbox with a pitch-black active surface and crisp white
+/// checkmark (or thick dark rounded outline when unchecked).
+pub fn oxidite_checkbox(
+    ui: &mut egui::Ui,
+    p: &UiPalette,
+    checked: &mut bool,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    let widget_text: egui::WidgetText = label.into();
+    let box_sz = 17.0_f32;
+    let gap = 8.0_f32;
+    let wrap_w = (ui.available_width() - box_sz - gap).max(60.0);
+    let galley = widget_text.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        wrap_w,
+        egui::TextStyle::Body,
+    );
+    let h = box_sz.max(galley.size().y);
+    let w = (box_sz + gap + galley.size().x).min(ui.available_width().max(box_sz));
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+
+    let box_rect = Rect::from_min_size(
+        Pos2::new(rect.left(), rect.center().y - box_sz * 0.5),
+        Vec2::splat(box_sz),
+    );
+    let rounding = CornerRadius::same(DesignTokens::RADIUS_SM);
+    let pitch_black = if p.is_dark {
+        Color32::from_rgb(0x04, 0x05, 0x08)
+    } else {
+        Color32::from_rgb(0x0D, 0x11, 0x18)
+    };
+
+    if *checked {
+        ui.painter().rect_filled(box_rect, rounding, pitch_black);
+        let border = if resp.hovered() || resp.has_focus() {
+            p.acc32()
+        } else if p.is_dark {
+            Color32::from_rgb(0x30, 0x36, 0x44)
+        } else {
+            pitch_black
+        };
+        ui.painter().rect_stroke(
+            box_rect,
+            rounding,
+            Stroke::new(1.5_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let c = box_rect.center();
+        let pts = vec![
+            Pos2::new(c.x - 4.0, c.y + 0.3),
+            Pos2::new(c.x - 1.1, c.y + 3.2),
+            Pos2::new(c.x + 4.3, c.y - 3.0),
+        ];
+        ui.painter()
+            .add(egui::Shape::line(pts, Stroke::new(2.0_f32, Color32::WHITE)));
+    } else {
+        let fill = if p.is_dark {
+            Color32::from_rgb(0x06, 0x07, 0x0B)
+        } else {
+            Color32::WHITE
+        };
+        let border = if resp.hovered() || resp.has_focus() {
+            p.fg32()
+        } else if p.is_dark {
+            Color32::from_rgb(0x6C, 0x74, 0x84)
+        } else {
+            pitch_black
+        };
+        ui.painter().rect_filled(box_rect, rounding, fill);
+        ui.painter().rect_stroke(
+            box_rect,
+            rounding,
+            Stroke::new(1.75_f32, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let text_pos = Pos2::new(
+        box_rect.right() + gap,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, p.fg32());
+    resp
 }
 
 #[cfg(test)]

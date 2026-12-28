@@ -112,11 +112,12 @@ pub fn context_menu(
     );
     ui.separator();
     let mut done = meta.notify_done;
-    if ui.checkbox(&mut done, "Notify when done").clicked() {
+    if crate::design_system::oxidite_checkbox(ui, p, &mut done, "Notify when done").changed() {
         chosen = Some(TabCommand::ToggleNotifyDone);
     }
     let mut activity = meta.notify_activity;
-    if ui.checkbox(&mut activity, "Notify on activity").clicked() {
+    if crate::design_system::oxidite_checkbox(ui, p, &mut activity, "Notify on activity").changed()
+    {
         chosen = Some(TabCommand::ToggleNotifyActivity);
     }
     if chosen.is_some() {

@@ -9,7 +9,7 @@ fn panel(p: &UiPalette) -> Frame {
     Frame::new()
         .fill(p.bg3_32())
         .stroke(Stroke::new(1.0_f32, p.line32()))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(16))
 }
 
@@ -68,11 +68,17 @@ pub fn confirm(
                 ui.horizontal(|ui| {
                     let go = egui::Button::new(RichText::new(tr(go_label)).color(p.on_acc32()))
                         .fill(p.acc32())
+                        .stroke(Stroke::new(1.0_f32, p.acc32()))
+                        .corner_radius(CornerRadius::same(5))
                         .min_size(egui::vec2(96.0, 30.0));
                     if ui.add(go).clicked() {
                         answer = Some(true);
                     }
-                    let cancel = egui::Button::new(tr("Cancel")).min_size(egui::vec2(96.0, 30.0));
+                    let cancel = egui::Button::new(RichText::new(tr("Cancel")).color(p.fg32()))
+                        .fill(p.bg2_32())
+                        .stroke(Stroke::new(1.0_f32, p.line32()))
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(egui::vec2(96.0, 30.0));
                     if ui.add(cancel).clicked() {
                         answer = Some(false);
                     }

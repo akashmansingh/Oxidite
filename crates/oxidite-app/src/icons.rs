@@ -35,6 +35,7 @@ pub struct IconAtlas {
     pub vscode: TextureHandle,
     pub neovim: TextureHandle,
     pub opencode: TextureHandle,
+    pub github: TextureHandle,
 }
 
 fn load_rgba_tex(ctx: &egui::Context, name: &str, size: usize, bytes: &[u8]) -> TextureHandle {
@@ -202,6 +203,12 @@ impl IconAtlas {
                 48,
                 include_bytes!("../icons/logo-opencode.rgba"),
             ),
+            github: load_rgba_tex(
+                ctx,
+                "oxidite-logo-github",
+                48,
+                include_bytes!("../icons/logo-github.rgba"),
+            ),
         }
     }
 }
@@ -218,6 +225,7 @@ pub enum IconName {
     Prompt,
     Cmd,
     Refresh,
+    ChevronUp,
     ChevronDown,
     ChevronRight,
     Close,
@@ -422,6 +430,12 @@ pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) 
                 stroke,
             ));
         }
+        IconName::ChevronUp => {
+            painter.add(Shape::line(
+                vec![p16(4.0, 10.0), p16(8.0, 6.0), p16(12.0, 10.0)],
+                stroke,
+            ));
+        }
         IconName::ChevronDown => {
             painter.add(Shape::line(
                 vec![p16(4.0, 6.0), p16(8.0, 10.0), p16(12.0, 6.0)],
@@ -621,6 +635,24 @@ pub fn draw_tex_icon(painter: &Painter, rect: Rect, tex: &TextureHandle, tint: C
     );
 }
 
+fn draw_agent_monogram(painter: &Painter, rect: Rect, letter: &str, tint: Color32, fg: Color32) {
+    let r = rect.shrink(1.0);
+    painter.rect_filled(r, CornerRadius::same(4), tint.gamma_multiply(0.18));
+    painter.rect_stroke(
+        r,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, tint),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        r.center(),
+        egui::Align2::CENTER_CENTER,
+        letter,
+        egui::FontId::monospace(9.5),
+        fg,
+    );
+}
+
 /// Paints a crisp agent or shell logo texture inside `rect` (falling back to vector icons for
 /// generic local shells and SSH sessions).
 pub fn draw_agent_badge(
@@ -655,6 +687,41 @@ pub fn draw_agent_badge(
         draw_tex_icon(painter, rect, &atlas.cursor, Color32::WHITE);
         return;
     }
+    if key.contains("opencode") {
+        draw_tex_icon(painter, rect, &atlas.opencode, Color32::WHITE);
+        return;
+    }
+    if key.contains("hermes") {
+        draw_agent_monogram(painter, rect, "H", Color32::from_rgb(245, 158, 11), fg);
+        return;
+    }
+    if key.contains("aider") {
+        draw_agent_monogram(painter, rect, "A", Color32::from_rgb(34, 197, 94), fg);
+        return;
+    }
+    if key.contains("cline") {
+        draw_agent_monogram(painter, rect, "C", Color32::from_rgb(56, 189, 248), fg);
+        return;
+    }
+    if key.contains("goose") {
+        draw_agent_monogram(painter, rect, "G", Color32::from_rgb(168, 85, 247), fg);
+        return;
+    }
+    if key.contains("amp") {
+        draw_agent_monogram(painter, rect, "M", Color32::from_rgb(244, 63, 94), fg);
+        return;
+    }
+    if key.contains("qwen") {
+        draw_agent_monogram(painter, rect, "Q", Color32::from_rgb(99, 102, 241), fg);
+        return;
+    }
+    if let Some(ch) = agent_id
+        .and_then(|raw| raw.trim().chars().find(char::is_ascii_alphanumeric))
+        .map(|c| c.to_ascii_uppercase())
+    {
+        draw_agent_monogram(painter, rect, &ch.to_string(), palette.acc32(), fg);
+        return;
+    }
     if is_ssh {
         draw_icon(
             painter,
@@ -670,7 +737,7 @@ pub fn draw_agent_badge(
                 draw_tex_icon(painter, rect, &atlas.powershell, Color32::WHITE);
                 return;
             }
-            "bash" | "git-bash" => {
+            "bash" | "git-bash" | "msys2" | "cygwin" => {
                 draw_tex_icon(painter, rect, &atlas.shell_bash, Color32::WHITE);
                 return;
             }
@@ -694,11 +761,19 @@ pub fn draw_agent_badge(
                 draw_tex_icon(painter, rect, &atlas.shell_arch, Color32::WHITE);
                 return;
             }
+            "azure" => {
+                draw_agent_monogram(painter, rect, "Az", Color32::from_rgb(0, 120, 212), fg);
+                return;
+            }
+            "gcloud" => {
+                draw_agent_monogram(painter, rect, "Gc", Color32::from_rgb(66, 133, 244), fg);
+                return;
+            }
             "cmd" => {
                 draw_icon(painter, rect.shrink(0.5), IconName::Cmd, palette.fg32());
                 return;
             }
-            "zsh" | "fish" | "sh" | "wsl" => {
+            "zsh" | "fish" | "sh" | "wsl" | "nu" | "elvish" | "dash" | "ksh" | "tcsh" => {
                 draw_icon(painter, rect.shrink(0.5), IconName::Prompt, palette.acc32());
                 return;
             }

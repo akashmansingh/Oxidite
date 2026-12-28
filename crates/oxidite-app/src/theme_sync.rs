@@ -84,6 +84,8 @@ pub struct DesktopPrefs {
     pub launch_mode: String,
     /// `x,y` of the window at launch; empty lets the system decide.
     pub launch_position: String,
+    /// Hide the window to the system tray instead of closing when dismissed.
+    pub minimize_to_tray: bool,
 }
 
 impl Default for DesktopPrefs {
@@ -140,6 +142,7 @@ impl Default for DesktopPrefs {
             launch_rows: 0,
             launch_mode: "default".to_string(),
             launch_position: String::new(),
+            minimize_to_tray: false,
         }
     }
 }
@@ -617,7 +620,7 @@ pub fn apply_web_palette_visuals(ctx: &egui::Context, p: &UiPalette) {
     ctx.style_mut(|s| {
         s.interaction.tooltip_delay = 0.25;
         s.spacing.item_spacing = Vec2::new(6.0, 4.0);
-        s.spacing.button_padding = Vec2::new(8.0, 4.0);
+        s.spacing.button_padding = Vec2::new(11.0, 5.0);
         s.spacing.scroll.bar_width = 4.0;
         s.spacing.scroll.floating_width = 2.0;
         s.spacing.scroll.floating_allocated_width = 0.0;

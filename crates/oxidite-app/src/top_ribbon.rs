@@ -634,7 +634,46 @@ fn show_tabbar_contents(
 
     if *model.profile_menu_open && prof_btn_rect != Rect::NOTHING {
         let mut prof_act = None;
-        let menu_w = 276.0_f32;
+        let max_avail_w = (ui.ctx().screen_rect().width() - 24.0).max(284.0);
+        let mut measured_w = 284.0_f32;
+        for (lbl, sc) in [
+            (tr("New Session / Agent / SSH…"), "Alt+Shift+N"),
+            (tr("New Default Terminal"), "Ctrl+Shift+T"),
+            (tr("Split Terminal Right"), "Ctrl+Shift+D"),
+            (tr("Split Terminal Down"), "Ctrl+Shift+E"),
+        ] {
+            let lw = ui
+                .painter()
+                .layout_no_wrap(lbl.to_string(), egui::FontId::proportional(12.5), p.fg32())
+                .size()
+                .x;
+            let sw = ui
+                .painter()
+                .layout_no_wrap(sc.to_string(), egui::FontId::monospace(10.5), p.mute32())
+                .size()
+                .x;
+            measured_w = measured_w.max(lw + sw + 56.0);
+        }
+        for prof in model.shell_profiles {
+            let lw = ui
+                .painter()
+                .layout_no_wrap(
+                    prof.label.clone(),
+                    egui::FontId::proportional(12.5),
+                    p.fg32(),
+                )
+                .size()
+                .x;
+            let sw = prof.shortcut.as_deref().map_or(0.0, |sc| {
+                ui.painter()
+                    .layout_no_wrap(sc.to_string(), egui::FontId::monospace(10.5), p.mute32())
+                    .size()
+                    .x
+                    + 18.0
+            });
+            measured_w = measured_w.max(36.0 + lw + sw + 16.0);
+        }
+        let menu_w = measured_w.clamp(284.0, max_avail_w);
         let close_prof = crate::git_dock::show_shadow_menu(
             ui.ctx(),
             prof_menu_id,
@@ -684,7 +723,7 @@ fn show_tabbar_contents(
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             ui.painter()
-                                .rect_filled(row_r, CornerRadius::same(6), p.bg3_32());
+                                .rect_filled(row_r, CornerRadius::same(5), p.bg3_32());
                         }
                         let ico_r = Rect::from_center_size(
                             Pos2::new(row_r.left() + 14.0, row_r.center().y),
@@ -704,19 +743,38 @@ fn show_tabbar_contents(
                         } else {
                             UiPalette::mix(p.fg, p.mute, 0.15)
                         };
-                        ui.painter().text(
-                            Pos2::new(ico_r.right() + 9.0, row_r.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            &prof.label,
+                        let sc_gal = prof.shortcut.as_deref().map(|sc| {
+                            ui.painter().layout_no_wrap(
+                                sc.to_string(),
+                                egui::FontId::monospace(10.5),
+                                p.mute32(),
+                            )
+                        });
+                        let sc_reserve = sc_gal.as_ref().map_or(10.0, |g| g.size().x + 20.0);
+                        let text_clip = Rect::from_min_max(
+                            Pos2::new(ico_r.right() + 9.0, row_r.top()),
+                            Pos2::new(
+                                (row_r.right() - sc_reserve).max(ico_r.right() + 20.0),
+                                row_r.bottom(),
+                            ),
+                        );
+                        let lbl_gal = ui.painter().layout_no_wrap(
+                            prof.label.clone(),
                             egui::FontId::proportional(12.5),
                             lbl_col,
                         );
-                        if let Some(ref sc) = prof.shortcut {
-                            ui.painter().text(
-                                Pos2::new(row_r.right() - 8.0, row_r.center().y),
-                                egui::Align2::RIGHT_CENTER,
-                                sc,
-                                egui::FontId::monospace(10.5),
+                        ui.painter().with_clip_rect(text_clip).galley(
+                            Pos2::new(text_clip.left(), row_r.center().y - lbl_gal.size().y * 0.5),
+                            lbl_gal,
+                            lbl_col,
+                        );
+                        if let Some(sc_g) = sc_gal {
+                            ui.painter().galley(
+                                Pos2::new(
+                                    row_r.right() - 8.0 - sc_g.size().x,
+                                    row_r.center().y - sc_g.size().y * 0.5,
+                                ),
+                                sc_g,
                                 p.mute32(),
                             );
                         }

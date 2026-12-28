@@ -10,6 +10,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, Frame, Key, Margin, Pos2, Rect, RichText, ScrollArea, Sense,
     Stroke, TextEdit, Vec2,
 };
+use oxidite_client::rest::GithubItem;
 use oxidite_client::{CompleteResponse, CompletionItem, RestClient};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc as std_mpsc;
@@ -37,6 +38,7 @@ pub enum ComposerEvent {
 pub struct ComposerContext {
     pub folder: Option<String>,
     pub branch: Option<String>,
+    pub pr: Option<GithubItem>,
     pub files: usize,
     pub add: u32,
     pub del: u32,
@@ -51,6 +53,7 @@ pub struct ComposerOutput {
     pub send: Option<Vec<u8>>,
     pub submitted_cmd: Option<String>,
     pub open_changes: bool,
+    pub open_url: Option<String>,
     pub checkout: Option<String>,
     pub attach: bool,
     pub find: bool,
@@ -482,8 +485,12 @@ impl ComposerState {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 5.0;
 
-                    // .chips row (folder | branch | N files +add -del)
-                    if context.folder.is_some() || context.branch.is_some() || context.files > 0 {
+                    // .chips row (folder | branch | N files +add -del | PR #N)
+                    if context.folder.is_some()
+                        || context.branch.is_some()
+                        || context.files > 0
+                        || context.pr.is_some()
+                    {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if let Some(ref folder) = context.folder {
@@ -513,6 +520,11 @@ impl ComposerState {
                                 .clicked()
                             {
                                 out.open_changes = true;
+                            }
+                            if let Some(ref pr) = context.pr
+                                && draw_pr_chip(ui, palette, atlas, pr).clicked()
+                            {
+                                out.open_url = Some(pr.url.clone());
                             }
                         });
                     }
@@ -1292,6 +1304,152 @@ fn draw_changes_chip(
             palette.fg32(),
         );
     resp.on_hover_text("Show changes")
+}
+
+fn draw_pr_chip(
+    ui: &mut egui::Ui,
+    palette: &UiPalette,
+    atlas: &IconAtlas,
+    pr: &GithubItem,
+) -> egui::Response {
+    let fg_col = design_system::semantic_fg(palette, palette.addbar, 0.90);
+    let chip_style = design_system::composer_chip_colors(palette);
+    let label = format!("PR #{}", pr.number);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label, egui::FontId::monospace(11.5), fg_col);
+    let w = (galley.size().x + 32.0).min(ui.available_width().max(80.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 23.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let radius = CornerRadius::same(DesignTokens::RADIUS_MD);
+    ui.painter().rect_filled(rect, radius, chip_style.fill);
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(
+            1.0_f32,
+            if resp.hovered() {
+                palette.mute32()
+            } else {
+                chip_style.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let ico_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 12.5, rect.center().y),
+        Vec2::splat(12.5),
+    );
+    icons::draw_tex_icon(ui.painter(), ico_rect, &atlas.github, fg_col);
+    ui.painter()
+        .with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)))
+        .galley(
+            Pos2::new(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg_col,
+        );
+    resp.on_hover_text(format!("PR #{}: {}", pr.number, pr.title))
+}
+
+/// Compact straight-bottom bar displayed when a coding agent is active in a pane:
+/// left side shows the agent icon on the extreme left, attach, mic, and diff changes;
+/// right side shows the terminal path, branch name, and PR badge.
+pub fn show_agent_bottom_bar(
+    ui: &mut egui::Ui,
+    palette: &UiPalette,
+    atlas: &IconAtlas,
+    active_agent: &str,
+    context: &ComposerContext,
+) -> ComposerOutput {
+    let mut out = ComposerOutput::default();
+    let frame_resp = Frame::new()
+        .fill(palette.bg32())
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                // Extreme left: coding agent icon
+                let (agent_rect, agent_resp) =
+                    ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                icons::draw_agent_badge(
+                    ui.painter(),
+                    agent_rect.shrink(3.0),
+                    atlas,
+                    Some(active_agent),
+                    None,
+                    false,
+                    palette,
+                );
+                agent_resp.on_hover_text(format!("Active coding agent: {active_agent}"));
+
+                let style = |icon_px| icons::TextureIconStyle {
+                    btn_size: Vec2::splat(22.0),
+                    icon_px,
+                    pressed: false,
+                    tint_fg: false,
+                };
+                out.attach = icons::texture_icon_button(
+                    ui,
+                    &atlas.attach,
+                    style(14.0),
+                    palette,
+                    "Attach file or screenshot",
+                )
+                .clicked();
+                out.dictate = icons::icon_button(
+                    ui,
+                    IconName::Mic,
+                    Vec2::splat(22.0),
+                    14.0,
+                    false,
+                    palette,
+                    "Voice typing (Win+H)",
+                )
+                .clicked();
+
+                if (context.branch.is_some() || context.files > 0)
+                    && draw_changes_chip(ui, palette, context.files, context.add, context.del)
+                        .clicked()
+                {
+                    out.open_changes = true;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some(ref pr) = context.pr
+                        && draw_pr_chip(ui, palette, atlas, pr).clicked()
+                    {
+                        out.open_url = Some(pr.url.clone());
+                    }
+                    if let Some(ref branch) = context.branch
+                        && draw_chip(
+                            ui,
+                            palette,
+                            IconName::Branch,
+                            branch,
+                            true,
+                            Some("Show changes"),
+                        )
+                        .clicked()
+                    {
+                        out.open_changes = true;
+                    }
+                    if let Some(ref folder) = context.folder {
+                        draw_chip(ui, palette, IconName::Folder, folder, false, None);
+                    }
+                });
+            });
+        })
+        .response;
+
+    let r = frame_resp.rect;
+    ui.painter().line_segment(
+        [Pos2::new(r.left(), r.top()), Pos2::new(r.right(), r.top())],
+        Stroke::new(1.0_f32, palette.line32()),
+    );
+    out
 }
 
 #[cfg(test)]
