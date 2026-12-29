@@ -3,7 +3,7 @@
 use crate::diff_pane::highlight_code_job;
 use crate::icons::IconAtlas;
 use crate::web_themes::UiPalette;
-use eframe::egui::{self, FontId, RichText, ScrollArea, TextEdit, Vec2, text::LayoutJob};
+use eframe::egui::{self, FontId, RichText, ScrollArea, TextEdit, text::LayoutJob};
 use oxidite_client::RestClient;
 use oxidite_client::rest::FsReadResponse;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -160,9 +160,7 @@ impl Tool {
 pub fn open_with_buttons(ui: &mut egui::Ui, atlas: &IconAtlas) -> Option<Tool> {
     let mut chosen = None;
     for tool in Tool::ALL {
-        let image = egui::Image::new((tool.logo(atlas).id(), Vec2::splat(16.0)));
-        if ui
-            .add(egui::ImageButton::new(image).frame(false))
+        if crate::icon_render::show(ui, tool.logo(atlas).id(), 16.0, egui::Color32::WHITE)
             .on_hover_text(format!("Open in {}", tool.label()))
             .clicked()
         {

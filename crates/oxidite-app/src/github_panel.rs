@@ -220,10 +220,7 @@ impl GithubPanel {
                     if let Some(pr) = &self.overview.pull_request {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.add(
-                                egui::Image::new((atlas.github.id(), Vec2::splat(14.0)))
-                                    .tint(p.addbar32()),
-                            );
+                            crate::icon_render::show(ui, atlas.github.id(), 14.0, p.addbar32());
                             let pr_text =
                                 RichText::new(format!("PR #{} · {}", pr.number, pr.title))
                                     .size(12.0)
@@ -352,7 +349,7 @@ impl GithubPanel {
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Image::new((atlas.github.id(), Vec2::splat(16.0))).tint(p.fg32()));
+                    crate::icon_render::show(ui, atlas.github.id(), 16.0, p.fg32());
                     ui.label(
                         RichText::new(format!("Issues ({})", self.overview.issues.len()))
                             .font(theme_sync::font_bold(14.0))

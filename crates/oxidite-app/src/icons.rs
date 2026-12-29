@@ -2,8 +2,8 @@
 
 use crate::web_themes::UiPalette;
 use eframe::egui::{
-    self, Color32, ColorImage, CornerRadius, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
-    TextureHandle, TextureOptions, Vec2,
+    self, Color32, CornerRadius, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
+    TextureHandle, Vec2,
 };
 
 /// Embedded high-DPI icon textures generated from official SVG/PNG brand and UI assets.
@@ -29,19 +29,13 @@ pub struct IconAtlas {
     pub search: TextureHandle,
     pub pane_max: TextureHandle,
     pub pane_min: TextureHandle,
-    pub rail_workspaces: TextureHandle,
-    pub rail_files: TextureHandle,
-    pub rail_devices: TextureHandle,
     pub vscode: TextureHandle,
     pub neovim: TextureHandle,
     pub opencode: TextureHandle,
     pub github: TextureHandle,
 }
 
-fn load_rgba_tex(ctx: &egui::Context, name: &str, size: usize, bytes: &[u8]) -> TextureHandle {
-    let img = ColorImage::from_rgba_unmultiplied([size, size], bytes);
-    ctx.load_texture(name, img, TextureOptions::LINEAR)
-}
+use crate::icon_render::load as load_rgba_tex;
 
 impl IconAtlas {
     #[must_use]
@@ -167,46 +161,28 @@ impl IconAtlas {
                 32,
                 include_bytes!("../icons/ico-pane-min.rgba"),
             ),
-            rail_workspaces: load_rgba_tex(
-                ctx,
-                "oxidite-rail-workspaces",
-                48,
-                include_bytes!("../icons/rail-workspaces.rgba"),
-            ),
-            rail_files: load_rgba_tex(
-                ctx,
-                "oxidite-rail-files",
-                48,
-                include_bytes!("../icons/rail-files.rgba"),
-            ),
-            rail_devices: load_rgba_tex(
-                ctx,
-                "oxidite-rail-devices",
-                48,
-                include_bytes!("../icons/rail-devices.rgba"),
-            ),
             vscode: load_rgba_tex(
                 ctx,
                 "oxidite-logo-vscode",
-                48,
+                128,
                 include_bytes!("../icons/logo-vscode.rgba"),
             ),
             neovim: load_rgba_tex(
                 ctx,
                 "oxidite-logo-neovim",
-                48,
+                128,
                 include_bytes!("../icons/logo-neovim.rgba"),
             ),
             opencode: load_rgba_tex(
                 ctx,
                 "oxidite-logo-opencode",
-                48,
+                128,
                 include_bytes!("../icons/logo-opencode.rgba"),
             ),
             github: load_rgba_tex(
                 ctx,
                 "oxidite-logo-github",
-                48,
+                128,
                 include_bytes!("../icons/logo-github.rgba"),
             ),
         }
@@ -215,6 +191,10 @@ impl IconAtlas {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconName {
+    Check,
+    RailWorkspaces,
+    RailFiles,
+    RailDevices,
     SidebarLeft,
     GitDiff,
     Expand,
@@ -257,8 +237,113 @@ fn sample_cubic(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, steps: usize) -> Vec<Pos
         .collect()
 }
 
+/// The three left rail icons, drawn from the geometry of their 512 unit source artwork.
+#[derive(Clone, Copy)]
+enum RailArt {
+    Workspaces,
+    Files,
+    Devices,
+}
+
+/// A stroke that covers a whole number of device pixels and never fades below 1.25 points.
+fn crisp_width(points: f32, pixels_per_point: f32) -> f32 {
+    (points.max(1.25) * pixels_per_point).round().max(1.0) / pixels_per_point
+}
+
+impl RailArt {
+    fn of(kind: IconName) -> Option<Self> {
+        match kind {
+            IconName::RailWorkspaces => Some(Self::Workspaces),
+            IconName::RailFiles => Some(Self::Files),
+            IconName::RailDevices => Some(Self::Devices),
+            _ => None,
+        }
+    }
+
+    fn paint(self, painter: &Painter, rect: Rect, color: Color32) {
+        let ppp = painter.ctx().pixels_per_point();
+        // The part of the artwork the glyph occupies: its center and longest side.
+        let (center, side, stroke_units) = match self {
+            Self::Workspaces => (Pos2::new(256.0, 256.0), 320.0, 16.0),
+            Self::Files => (Pos2::new(264.0, 256.0), 432.0, 32.0),
+            Self::Devices => (Pos2::new(256.0, 267.0), 458.0, 32.0),
+        };
+        let unit = rect.width() / side;
+        let width = crisp_width(stroke_units * unit, ppp);
+        let stroke = Stroke::new(width, color);
+        // Odd pixel widths are centered on a pixel, even ones on a pixel edge.
+        let odd = (width * ppp).round() as i32 % 2 == 1;
+        let shift = if odd { 0.5 } else { 0.0 };
+        let align = |v: f32| ((v * ppp - shift).round() + shift) / ppp;
+        let at = |x: f32, y: f32| {
+            Pos2::new(
+                align(rect.center().x + (x - center.x) * unit),
+                align(rect.center().y + (y - center.y) * unit),
+            )
+        };
+        let outline = |x0: f32, y0: f32, x1: f32, y1: f32, radius: f32| {
+            painter.rect_stroke(
+                Rect::from_min_max(at(x0, y0), at(x1, y1)),
+                CornerRadius::same((radius * unit).round() as u8),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+        };
+        let fill = |points: &[(f32, f32)]| {
+            painter.add(Shape::convex_polygon(
+                points.iter().map(|&(x, y)| at(x, y)).collect(),
+                color,
+                Stroke::NONE,
+            ));
+        };
+        match self {
+            Self::Workspaces => {
+                outline(104.0, 104.0, 232.0, 280.0, 16.0);
+                outline(272.0, 104.0, 400.0, 200.0, 16.0);
+                outline(104.0, 312.0, 232.0, 408.0, 16.0);
+                outline(272.0, 232.0, 400.0, 408.0, 16.0);
+            }
+            Self::Files => {
+                // Front folder: tab and body, each convex.
+                fill(&[(48.0, 144.0), (185.0, 144.0), (245.0, 194.0), (48.0, 194.0)]);
+                fill(&[(48.0, 192.0), (416.0, 192.0), (416.0, 432.0), (48.0, 432.0)]);
+                painter.add(Shape::line(
+                    [
+                        (128.0, 144.0),
+                        (128.0, 96.0),
+                        (235.0, 96.0),
+                        (308.0, 144.0),
+                        (464.0, 144.0),
+                        (464.0, 352.0),
+                        (416.0, 352.0),
+                    ]
+                    .map(|(x, y)| at(x, y))
+                    .to_vec(),
+                    stroke,
+                ));
+            }
+            Self::Devices => {
+                outline(43.0, 86.0, 469.0, 384.0, 43.0);
+                fill(&[
+                    (212.0, 384.0),
+                    (300.0, 384.0),
+                    (320.0, 440.0),
+                    (192.0, 440.0),
+                ]);
+                painter.line_segment([at(149.0, 448.0), at(363.0, 448.0)], stroke);
+            }
+        }
+    }
+}
+
 /// Paints any vector icon cleanly inside `rect`.
 pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) {
+    let ppp = painter.ctx().pixels_per_point();
+    let rect = crate::icon_render::snap(rect, ppp);
+    if let Some(art) = RailArt::of(kind) {
+        art.paint(painter, rect, color);
+        return;
+    }
     let scale = (rect.width().min(rect.height()) / 16.0).max(0.75);
     let sw = 1.5 * scale;
     let stroke = Stroke::new(sw, color);
@@ -267,6 +352,13 @@ pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) 
     let r16 = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_max(p16(x, y), p16(x + w, y + h));
 
     match kind {
+        IconName::RailWorkspaces | IconName::RailFiles | IconName::RailDevices => {}
+        IconName::Check => {
+            painter.add(Shape::line(
+                vec![p16(3.0, 8.5), p16(6.5, 12.0), p16(13.0, 4.5)],
+                stroke,
+            ));
+        }
         IconName::Mic => {
             painter.rect_stroke(
                 r16(6.0, 2.0, 4.0, 7.5),
@@ -545,12 +637,7 @@ pub fn texture_icon_button(
     } else {
         Color32::from_rgba_unmultiplied(255, 255, 255, 200)
     };
-    ui.painter().image(
-        tex.id(),
-        icon_rect,
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        tint,
-    );
+    crate::icon_render::paint(ui.painter(), icon_rect, tex.id(), tint);
     if tooltip.is_empty() {
         resp
     } else {
@@ -627,12 +714,7 @@ pub fn bordered_plus_button(
 
 /// Draws a pre-rendered texture icon centered inside `rect` with full UV range.
 pub fn draw_tex_icon(painter: &Painter, rect: Rect, tex: &TextureHandle, tint: Color32) {
-    painter.image(
-        tex.id(),
-        rect,
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        tint,
-    );
+    crate::icon_render::paint(painter, rect, tex.id(), tint);
 }
 
 fn draw_agent_monogram(painter: &Painter, rect: Rect, letter: &str, tint: Color32, fg: Color32) {
@@ -787,4 +869,17 @@ pub fn draw_agent_badge(
         IconName::Prompt,
         palette.mute32(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strokes_cover_whole_pixels_at_every_scale() {
+        for ppp in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let pixels = crisp_width(0.5, ppp) * ppp;
+            assert!(pixels >= 1.0 && (pixels - pixels.round()).abs() < 1e-3);
+        }
+    }
 }

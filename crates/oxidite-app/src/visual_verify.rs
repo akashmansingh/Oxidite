@@ -11,7 +11,7 @@ use crate::core_state::TabMeta;
 use crate::design_system;
 use crate::diff_pane::{self, FileViewMode, FileViewerState};
 use crate::git_dock::{GitDockEvent, GitDockState};
-use crate::icons::{self, IconAtlas};
+use crate::icons::{self, IconAtlas, IconName};
 use crate::keybinding_editor::Recorder;
 use crate::keymap::AppAction;
 use crate::overlays::{self, StatusBarModel};
@@ -299,23 +299,19 @@ struct Assets {
 
 impl Assets {
     fn load(ctx: &egui::Context) -> Self {
-        let setting_rgba = include_bytes!("../icons/setting-32.rgba");
-        let setting_img = egui::ColorImage::from_rgba_unmultiplied([32, 32], setting_rgba);
-        let setting_tex = ctx.load_texture(
-            "oxidite-setting-icon",
-            setting_img,
-            egui::TextureOptions::LINEAR,
-        );
         Self {
             dot_grid_tex: design_system::create_dot_grid_texture(ctx),
-            setting_tex,
-            logo_tex: ctx.load_texture(
+            setting_tex: crate::icon_render::load(
+                ctx,
+                "oxidite-setting-icon",
+                32,
+                include_bytes!("../icons/setting-32.rgba"),
+            ),
+            logo_tex: crate::icon_render::load(
+                ctx,
                 "oxidite-brand-logo",
-                egui::ColorImage::from_rgba_unmultiplied(
-                    [64, 64],
-                    include_bytes!("../icons/icon-64.rgba"),
-                ),
-                egui::TextureOptions::LINEAR,
+                64,
+                include_bytes!("../icons/icon-64.rgba"),
             ),
             icon_atlas: IconAtlas::load(ctx),
         }
@@ -555,7 +551,6 @@ fn draw_sample_left_sidebar(
     ctx: &egui::Context,
     p: &UiPalette,
     activity_log: &VecDeque<ActivityItem>,
-    atlas: &crate::icons::IconAtlas,
 ) {
     egui::SidePanel::left("oxidite-side")
         .resizable(false)
@@ -581,39 +576,30 @@ fn draw_sample_left_sidebar(
                         |ui| {
                             ui.horizontal_centered(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                let _ = icons::texture_icon_button(
+                                let _ = icons::icon_button(
                                     ui,
-                                    &atlas.rail_workspaces,
-                                    icons::TextureIconStyle {
-                                        btn_size: Vec2::splat(26.0),
-                                        icon_px: 17.0,
-                                        pressed: true,
-                                        tint_fg: true,
-                                    },
+                                    IconName::RailWorkspaces,
+                                    Vec2::splat(26.0),
+                                    16.0,
+                                    true,
                                     p,
                                     "Workspaces",
                                 );
-                                let _ = icons::texture_icon_button(
+                                let _ = icons::icon_button(
                                     ui,
-                                    &atlas.rail_files,
-                                    icons::TextureIconStyle {
-                                        btn_size: Vec2::splat(26.0),
-                                        icon_px: 17.0,
-                                        pressed: false,
-                                        tint_fg: true,
-                                    },
+                                    IconName::RailFiles,
+                                    Vec2::splat(26.0),
+                                    16.0,
+                                    false,
                                     p,
                                     "Files / Worktree",
                                 );
-                                let _ = icons::texture_icon_button(
+                                let _ = icons::icon_button(
                                     ui,
-                                    &atlas.rail_devices,
-                                    icons::TextureIconStyle {
-                                        btn_size: Vec2::splat(26.0),
-                                        icon_px: 17.0,
-                                        pressed: false,
-                                        tint_fg: true,
-                                    },
+                                    IconName::RailDevices,
+                                    Vec2::splat(26.0),
+                                    16.0,
+                                    false,
                                     p,
                                     "Machines & paired devices",
                                 );
@@ -808,7 +794,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         pending_keys: None,
                     },
                 );
-                draw_sample_left_sidebar(ctx, p, &activity, &assets.icon_atlas);
+                draw_sample_left_sidebar(ctx, p, &activity);
                 egui::CentralPanel::default()
                     .frame(design_system::panel_frame(p.bg32()))
                     .show(ctx, |ui| {
@@ -1282,7 +1268,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         pending_keys: None,
                     },
                 );
-                draw_sample_left_sidebar(ctx, p, &activity, &assets.icon_atlas);
+                draw_sample_left_sidebar(ctx, p, &activity);
                 egui::SidePanel::right("oxidite-chg")
                     .resizable(false)
                     .exact_width(275.0)
@@ -1921,7 +1907,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                         pending_keys: None,
                     },
                 );
-                draw_sample_left_sidebar(ctx, p, &activity, &assets.icon_atlas);
+                draw_sample_left_sidebar(ctx, p, &activity);
                 egui::CentralPanel::default()
                     .frame(design_system::panel_frame(p.bg32()))
                     .show(ctx, |ui| {

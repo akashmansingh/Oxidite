@@ -17,6 +17,7 @@ mod host_control;
 mod hotkey;
 mod i18n;
 mod i18n_table;
+mod icon_render;
 mod icons;
 mod input;
 mod instance;

@@ -5,6 +5,8 @@
 - Fixed: quitting asks before discarding unsaved editor changes.
 - Fixed: `oxidite-edit` requests wait their turn instead of hanging when the editor is busy, and release the shell with Ctrl+C when a requested file or completion marker lies outside allowed gateway folders.
 - Fixed: the pull request panel refreshes after switching branches.
+- The branch list scrolls, "Stage all" is a split button like "Fetch", and the ribbon's "Cmd" and "?" buttons are gone (their shortcuts remain).
+- Sharper icons at every display scale.
 - Edit gateway files in a built-in editor with Markdown and CSV previews, and use it as your shell's `$EDITOR`.
 - Open files in Neovim, VS Code or OpenCode, and see their logos on tabs.
 - The Changes dock shows the branch's pull request and open issues, and can create a pull request (needs `gh`).

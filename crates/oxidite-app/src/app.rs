@@ -38,8 +38,8 @@ use crate::web_themes::{self, ALL_PALETTES, UiPalette};
 use crate::window_fx;
 use crate::winscp;
 use eframe::egui::{
-    self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Pos2,
-    Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Vec2,
+    self, Align, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Pos2, Rect,
+    RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, Vec2,
 };
 use oxidite_client::{
     AgentCliInfo, AttachmentUploadResponse, LinkState, ProjectReport, RestClient,
@@ -317,17 +317,18 @@ impl OxiditeApp {
         let vt_theme = pal.to_oxidite_theme();
         theme_sync::apply_web_palette_visuals(&cc.egui_ctx, pal);
 
-        let logo_rgba = include_bytes!("../icons/icon-64.rgba");
-        let logo_img = ColorImage::from_rgba_unmultiplied([64, 64], logo_rgba);
-        let logo_tex =
-            cc.egui_ctx
-                .load_texture("oxidite-brand-logo", logo_img, TextureOptions::LINEAR);
-
-        let setting_rgba = include_bytes!("../icons/setting-32.rgba");
-        let setting_img = ColorImage::from_rgba_unmultiplied([32, 32], setting_rgba);
-        let setting_tex =
-            cc.egui_ctx
-                .load_texture("oxidite-setting-icon", setting_img, TextureOptions::LINEAR);
+        let logo_tex = crate::icon_render::load(
+            &cc.egui_ctx,
+            "oxidite-brand-logo",
+            64,
+            include_bytes!("../icons/icon-64.rgba"),
+        );
+        let setting_tex = crate::icon_render::load(
+            &cc.egui_ctx,
+            "oxidite-setting-icon",
+            32,
+            include_bytes!("../icons/setting-32.rgba"),
+        );
         let dot_grid_tex = design_system::create_dot_grid_texture(&cc.egui_ctx);
         let icon_atlas = IconAtlas::load(&cc.egui_ctx);
 
@@ -3514,15 +3515,12 @@ impl eframe::App for OxiditeApp {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(hdr_inner), |ui| {
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if icons::texture_icon_button(
+                            if icons::icon_button(
                                 ui,
-                                &self.icon_atlas.rail_workspaces,
-                                icons::TextureIconStyle {
-                                    btn_size: Vec2::splat(26.0),
-                                    icon_px: 17.0,
-                                    pressed: self.core.left_rail == LeftRailTab::Workspaces,
-                                    tint_fg: true,
-                                },
+                                IconName::RailWorkspaces,
+                                Vec2::splat(26.0),
+                                16.0,
+                                self.core.left_rail == LeftRailTab::Workspaces,
                                 p,
                                 "Workspaces",
                             )
@@ -3530,15 +3528,12 @@ impl eframe::App for OxiditeApp {
                             {
                                 self.core.left_rail = LeftRailTab::Workspaces;
                             }
-                            if icons::texture_icon_button(
+                            if icons::icon_button(
                                 ui,
-                                &self.icon_atlas.rail_files,
-                                icons::TextureIconStyle {
-                                    btn_size: Vec2::splat(26.0),
-                                    icon_px: 17.0,
-                                    pressed: self.core.left_rail == LeftRailTab::Worktree,
-                                    tint_fg: true,
-                                },
+                                IconName::RailFiles,
+                                Vec2::splat(26.0),
+                                16.0,
+                                self.core.left_rail == LeftRailTab::Worktree,
                                 p,
                                 "Files / Worktree",
                             )
@@ -3546,16 +3541,13 @@ impl eframe::App for OxiditeApp {
                             {
                                 self.core.left_rail = LeftRailTab::Worktree;
                             }
-                            if icons::texture_icon_button(
+                            if icons::icon_button(
                                 ui,
-                                &self.icon_atlas.rail_devices,
-                                icons::TextureIconStyle {
-                                    btn_size: Vec2::splat(26.0),
-                                    icon_px: 17.0,
-                                    pressed: self.settings.open
-                                        && self.settings.section == SettingsSection::Devices,
-                                    tint_fg: true,
-                                },
+                                IconName::RailDevices,
+                                Vec2::splat(26.0),
+                                16.0,
+                                self.settings.open
+                                    && self.settings.section == SettingsSection::Devices,
                                 p,
                                 "Machines & paired devices",
                             )

@@ -611,22 +611,6 @@ fn show_tabbar_contents(
                         rib_more_clicked = true;
                         *model.rib_more_open = !*model.rib_more_open;
                     }
-                } else {
-                    if rib_text_btn(ui, p, "?", model.help_open, tr("Keyboard shortcuts")).clicked()
-                    {
-                        action = Some(TopRibbonAction::ToggleHelp);
-                    }
-                    if rib_text_btn(
-                        ui,
-                        p,
-                        "Cmd",
-                        model.composer_visible,
-                        tr("Toggle Terminal / Composer (Ctrl+Shift+L)"),
-                    )
-                    .clicked()
-                    {
-                        action = Some(TopRibbonAction::ToggleComposer);
-                    }
                 }
             });
         });

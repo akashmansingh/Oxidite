@@ -112,6 +112,7 @@ pub struct GitDockState {
     pub commit_expanded: bool,
     pub branch_menu_open: bool,
     pub fetch_menu_open: bool,
+    pub stage_menu_open: bool,
     pub commit_menu_open: bool,
     pub commit_msg_focused: bool,
     pub github: GithubPanel,
@@ -950,6 +951,7 @@ impl GitDockState {
                     if b_resp.clicked() {
                         self.branch_menu_open = !self.branch_menu_open;
                         self.fetch_menu_open = false;
+                        self.stage_menu_open = false;
                         self.commit_menu_open = false;
                     }
 
@@ -977,6 +979,7 @@ impl GitDockState {
                         }
                         if caret_clicked {
                             self.fetch_menu_open = !self.fetch_menu_open;
+                            self.stage_menu_open = false;
                             self.branch_menu_open = false;
                             self.commit_menu_open = false;
                         }
@@ -1001,17 +1004,26 @@ impl GitDockState {
                                                 .color(palette.mute32()),
                                         );
                                     } else {
-                                        for br in &branches {
-                                            if shadow_menu_row(
-                                                ui,
-                                                palette,
-                                                br,
-                                                "",
-                                                br == &cur_branch,
-                                            ) {
-                                                picked = Some(br.clone());
-                                            }
-                                        }
+                                        // Long lists scroll instead of running off the window.
+                                        let room = ui.ctx().screen_rect().bottom()
+                                            - b_rect.bottom()
+                                            - 32.0;
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("branch_list")
+                                            .max_height(room.clamp(120.0, 360.0))
+                                            .show(ui, |ui| {
+                                                for br in &branches {
+                                                    if shadow_menu_row(
+                                                        ui,
+                                                        palette,
+                                                        br,
+                                                        "",
+                                                        br == &cur_branch,
+                                                    ) {
+                                                        picked = Some(br.clone());
+                                                    }
+                                                }
+                                            });
                                     }
                                 },
                             );
@@ -1156,13 +1168,58 @@ impl GitDockState {
                         } else {
                             "Stage all"
                         };
-                        if draw_stage_all_btn(ui, palette, st_lbl, can_stage) {
+                        let (rect, main_clicked, caret_clicked) = draw_split_button(
+                            ui,
+                            palette,
+                            Some(IconName::Check),
+                            st_lbl,
+                            can_stage,
+                        );
+                        if caret_clicked {
+                            self.stage_menu_open = !self.stage_menu_open;
+                            self.branch_menu_open = false;
+                            self.fetch_menu_open = false;
+                            self.commit_menu_open = false;
+                        }
+                        let mut stage = (main_clicked && can_stage).then_some(!all_staged);
+                        if self.stage_menu_open {
+                            let menu_w = 150.0_f32;
+                            let dismiss = show_shadow_menu(
+                                ctx,
+                                ui.id().with("stage_shadow_menu"),
+                                ShadowMenuSpec {
+                                    anchor: Pos2::new(
+                                        (rect.right() - menu_w).max(8.0),
+                                        rect.bottom() + 4.0,
+                                    ),
+                                    width: menu_w,
+                                    anchor_bottom: false,
+                                },
+                                palette,
+                                |ui| {
+                                    for (label, value) in
+                                        [("Stage all", true), ("Unstage all", false)]
+                                    {
+                                        if shadow_menu_row(ui, palette, label, "", false)
+                                            && can_stage
+                                        {
+                                            stage = Some(value);
+                                        }
+                                    }
+                                },
+                            );
+                            if dismiss && !caret_clicked {
+                                self.stage_menu_open = false;
+                            }
+                        }
+                        if let Some(staged) = stage {
+                            self.stage_menu_open = false;
                             self.spawn_stage(
                                 rt,
                                 r.clone(),
                                 sid.to_string(),
                                 Vec::new(),
-                                !all_staged,
+                                staged,
                                 tx.clone(),
                                 ctx.clone(),
                             );
@@ -1650,32 +1707,6 @@ fn split_filename_dir(path: &str) -> (&str, &str) {
             None => (path, ""),
         },
     }
-}
-
-fn draw_stage_all_btn(ui: &mut egui::Ui, p: &UiPalette, label: &str, enabled: bool) -> bool {
-    let font = egui::FontId::proportional(12.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), p.mute32());
-    let w = galley.size().x + 14.0;
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), sense);
-    let fg = if !enabled {
-        Color32::from_rgba_unmultiplied(p.mute.r, p.mute.g, p.mute.b, 130)
-    } else if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(5), p.bg3_32());
-        p.fg32()
-    } else {
-        p.mute32()
-    };
-    ui.painter()
-        .text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
-    enabled && resp.clicked()
 }
 
 fn draw_stage_checkbox(

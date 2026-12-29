@@ -516,7 +516,7 @@ impl SettingsViewState {
                     ui.set_clip_rect(nav_top_rect);
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.image((logo.id(), Vec2::new(20.0, 20.0)));
+                            crate::icon_render::show(ui, logo.id(), 20.0, egui::Color32::WHITE);
                             ui.add_space(2.0);
                             ui.label(
                                 RichText::new(tr("Settings"))
