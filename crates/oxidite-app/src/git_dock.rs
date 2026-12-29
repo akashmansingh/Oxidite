@@ -74,6 +74,7 @@ pub enum GitDockEvent {
     },
     DiffLoaded {
         session_id: String,
+        seq: u64,
         path: String,
         diff: Result<String, String>,
     },
@@ -84,6 +85,7 @@ pub enum GitDockEvent {
     },
     FileReadLoaded {
         session_id: String,
+        seq: u64,
         res: Result<FsReadResponse, String>,
     },
     MdImageLoaded {
@@ -96,6 +98,7 @@ pub enum GitDockEvent {
         ok: bool,
         message: String,
         refresh: bool,
+        clear_commit_msg: bool,
     },
     /// Just branch and change counts, for the composer chips.
     Status {
@@ -118,6 +121,9 @@ pub struct GitDockState {
     pub github: GithubPanel,
     pub loaded_session: Option<String>,
     pub loaded_cwd: Option<String>,
+    pub requested_cwd: Option<String>,
+    pub diff_req_seq: u64,
+    pub file_req_seq: u64,
     pub busy: bool,
     pub fetch_label: Option<&'static str>,
     pub changes: GitChangesResponse,
@@ -140,6 +146,9 @@ impl GitDockState {
         if self.loaded_session != sid {
             self.loaded_session = sid;
             self.loaded_cwd = None;
+            self.requested_cwd = None;
+            self.diff_req_seq = self.diff_req_seq.wrapping_add(1);
+            self.file_req_seq = self.file_req_seq.wrapping_add(1);
             self.changes = GitChangesResponse::default();
             self.branches = GitBranchesResponse::default();
             self.history.clear();
@@ -168,7 +177,7 @@ impl GitDockState {
         tree_needed: bool,
     ) {
         let session_changed = self.loaded_session.as_deref() != Some(session_id.as_str());
-        let cwd_changed = cwd.is_some() && self.loaded_cwd != cwd;
+        let cwd_changed = cwd.is_some() && self.requested_cwd != cwd;
         let tree_missing = tree_needed && self.fs_root.is_empty() && !self.busy;
         if session_changed || cwd_changed || tree_missing {
             if cwd_changed {
@@ -178,7 +187,10 @@ impl GitDockState {
                 self.selected_diff_path = None;
                 self.diff_rows.clear();
             }
-            self.loaded_cwd = cwd;
+            if cwd.is_some() {
+                self.requested_cwd = cwd.clone();
+                self.loaded_cwd = cwd;
+            }
             self.spawn_refresh(rt, rest, session_id, tx, ctx);
         }
     }
@@ -263,6 +275,9 @@ impl GitDockState {
         tx: std_mpsc::Sender<GitDockEvent>,
         ctx: egui::Context,
     ) {
+        self.diff_req_seq = self.diff_req_seq.wrapping_add(1);
+        self.file_req_seq = self.file_req_seq.wrapping_add(1);
+        let seq = self.diff_req_seq;
         self.file_viewer.close();
         rt.spawn(async move {
             let diff = rest
@@ -271,6 +286,7 @@ impl GitDockState {
                 .map_err(|e| e.to_string());
             let _ = tx.send(GitDockEvent::DiffLoaded {
                 session_id,
+                seq,
                 path,
                 diff,
             });
@@ -359,10 +375,11 @@ impl GitDockState {
             }
             GitDockEvent::DiffLoaded {
                 session_id,
+                seq,
                 path,
                 diff,
             } => {
-                if active_sid != Some(session_id.as_str()) {
+                if active_sid != Some(session_id.as_str()) || seq != self.diff_req_seq {
                     return None;
                 }
                 match diff {
@@ -389,8 +406,12 @@ impl GitDockState {
                     Err(e) => self.status_banner = Some((false, e)),
                 }
             }
-            GitDockEvent::FileReadLoaded { session_id, res } => {
-                if active_sid != Some(session_id.as_str()) {
+            GitDockEvent::FileReadLoaded {
+                session_id,
+                seq,
+                res,
+            } => {
+                if active_sid != Some(session_id.as_str()) || seq != self.file_req_seq {
                     return None;
                 }
                 self.file_viewer.loading = false;
@@ -420,6 +441,7 @@ impl GitDockState {
                 ok,
                 message,
                 refresh,
+                clear_commit_msg,
             } => {
                 if active_sid != Some(session_id.as_str()) {
                     return None;
@@ -428,7 +450,7 @@ impl GitDockState {
                 self.fetch_label = None;
                 status_toast = Some(message.clone());
                 self.status_banner = Some((ok, message));
-                if ok {
+                if ok && clear_commit_msg {
                     self.commit_msg.clear();
                 }
                 if refresh && let Some(r) = rest {
@@ -604,6 +626,8 @@ impl GitDockState {
                     ctx_c.request_repaint();
                 });
             } else if crate::markdown::is_supported_image_ext(&file_path) {
+                self.file_req_seq = self.file_req_seq.wrapping_add(1);
+                self.diff_req_seq = self.diff_req_seq.wrapping_add(1);
                 self.file_viewer.open_image_loading(&file_path);
                 if self.file_viewer.loading {
                     self.file_viewer.images.insert_loading(file_path.clone());
@@ -626,6 +650,9 @@ impl GitDockState {
                     });
                 }
             } else {
+                self.file_req_seq = self.file_req_seq.wrapping_add(1);
+                self.diff_req_seq = self.diff_req_seq.wrapping_add(1);
+                let seq = self.file_req_seq;
                 self.file_viewer.open_loading();
                 rt.spawn(async move {
                     let res = r_c
@@ -634,6 +661,7 @@ impl GitDockState {
                         .map_err(|e| e.to_string());
                     let _ = tx_c.send(GitDockEvent::FileReadLoaded {
                         session_id: s_c,
+                        seq,
                         res,
                     });
                     ctx_c.request_repaint();
@@ -780,12 +808,13 @@ impl GitDockState {
     ) -> Option<GitDockAction> {
         let mut action = None;
 
-        let cwd_now = self
-            .changes
-            .folder
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or(self.loaded_cwd.as_deref());
+        let cwd_now = if !self.fs_root.is_empty() {
+            Some(self.fs_root.as_str())
+        } else {
+            self.loaded_cwd
+                .as_deref()
+                .or(self.changes.folder.as_deref().filter(|s| !s.is_empty()))
+        };
         self.github.show(
             ui,
             palette,
@@ -1596,6 +1625,7 @@ impl GitDockState {
                     Err(e) => e.to_string(),
                 },
                 refresh: true,
+                clear_commit_msg: false,
             });
             ctx.request_repaint();
         });
@@ -1634,6 +1664,7 @@ impl GitDockState {
                 ok,
                 message: msg,
                 refresh: true,
+                clear_commit_msg: false,
             });
             ctx.request_repaint();
         });
@@ -1667,6 +1698,7 @@ impl GitDockState {
                     Err(e) => e.to_string(),
                 },
                 refresh: true,
+                clear_commit_msg: false,
             });
             ctx.request_repaint();
         });
@@ -1693,6 +1725,7 @@ impl GitDockState {
                     Err(e) => e.to_string(),
                 },
                 refresh: true,
+                clear_commit_msg: true,
             });
             ctx.request_repaint();
         });

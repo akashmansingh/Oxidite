@@ -78,7 +78,6 @@ pub enum BlockContextAction {
     CopyWorkingDirectory(String),
     CopyGitBranch(String),
     Paste,
-    ShareSession,
     FindInBlock(u64),
     ClearBlocks,
     SplitRight,
@@ -990,7 +989,7 @@ impl CommandBlockList {
         viewport_h: f32,
         p: &UiPalette,
         is_zoomed: bool,
-        can_share: bool,
+        _can_share: bool,
     ) -> (Option<BlockContextAction>, bool) {
         let Some(blk_idx) = self.entries.iter().position(|b| b.id == menu.block_id) else {
             return (None, true);
@@ -1084,11 +1083,6 @@ impl CommandBlockList {
                             }
                             if block_menu_row(ui, p, "Paste", "Ctrl+Shift+V", true, false) {
                                 act = Some(BlockContextAction::Paste);
-                            }
-
-                            block_menu_divider(ui, p);
-                            if block_menu_row(ui, p, "Share session...", "", can_share, false) {
-                                act = Some(BlockContextAction::ShareSession);
                             }
 
                             block_menu_divider(ui, p);

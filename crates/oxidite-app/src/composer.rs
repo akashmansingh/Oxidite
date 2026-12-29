@@ -686,6 +686,7 @@ impl ComposerState {
 
                         out.changed = resp.changed();
                         if resp.changed() {
+                            self.req_seq = self.req_seq.wrapping_add(1);
                             self.history_cursor = None;
                             cursor_chars = TextEdit::load_state(ctx, ed_id)
                                 .and_then(|s| s.cursor.char_range().map(|r| r.primary.index))

@@ -98,6 +98,7 @@ struct PaneState {
     banner_dismissed: bool,
     pending_startup_cmd: Option<String>,
     seen_editor_requests: u64,
+    started_via_attach: bool,
     alert: Option<TabAlert>,
     /// Output arrived since the pane was last seen.
     new_unread: bool,
@@ -161,7 +162,6 @@ enum AppMsg {
     AgentClisLoaded(Vec<AgentCliInfo>),
     /// The formats could not be put on the clipboard, so only the text goes.
     CopyFailed(String),
-    ShareLinkReady(Result<String, String>),
     EditorMarkerWriteFailed(String),
     RemoteSettingsLoaded(oxidite_client::UserSettingsDto),
     WorktreeCreated(Result<(String, String, BackendSpec), String>),
@@ -229,6 +229,9 @@ pub struct OxiditeApp {
 
     remote_sessions: Vec<SessionRecord>,
     last_sessions_poll: Instant,
+    gateway_poll_misses: u8,
+    recovering_gateway: bool,
+    user_stopped_gateway: bool,
 
     git_dock: GitDockState,
     git_polled_at: Instant,
@@ -305,8 +308,10 @@ impl OxiditeApp {
         theme_sync::install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(DEFAULT_UI_ZOOM);
         let prefs = DesktopPrefs::load_from_disk();
+        let pal = prefs.palette();
         // Surfaces are only made translucent once the system has agreed to draw behind them.
-        let backdrop = window_fx::SUPPORTED && prefs.window_backdrop && window_fx::apply(cc);
+        let backdrop =
+            window_fx::SUPPORTED && prefs.window_backdrop && window_fx::apply(cc, pal.is_dark);
         // Matches what `main` asked of the window when it was created.
         let see_through = prefs.wants_transparency(window_fx::SUPPORTED);
         let surface_alpha = surface_alpha(&prefs, see_through, backdrop);
@@ -314,7 +319,6 @@ impl OxiditeApp {
         let restore = prefs.on_start == "restore";
         let launch_size_pending =
             prefs.launch_mode == "default" && (prefs.launch_cols > 0 || prefs.launch_rows > 0);
-        let pal = prefs.palette();
         let vt_theme = pal.to_oxidite_theme();
         theme_sync::apply_web_palette_visuals(&cc.egui_ctx, pal);
 
@@ -382,6 +386,9 @@ impl OxiditeApp {
             vt_theme,
             remote_sessions: Vec::new(),
             last_sessions_poll: Instant::now() - Duration::from_secs(10),
+            gateway_poll_misses: 0,
+            recovering_gateway: false,
+            user_stopped_gateway: false,
             git_dock: GitDockState::default(),
             git_polled_at: Instant::now(),
             summon: WindowSummon::default(),
@@ -553,6 +560,7 @@ impl OxiditeApp {
         };
         let pane_id = self.alloc_id();
         let can_resize = matches!(target, SessionTarget::Create { .. });
+        let started_via_attach = matches!(target, SessionTarget::Attach { .. });
         let initial_sid = match target {
             SessionTarget::Attach { session_id, .. } => Some(session_id),
             SessionTarget::Create { .. } => None,
@@ -598,6 +606,7 @@ impl OxiditeApp {
                 banner_dismissed: false,
                 pending_startup_cmd: None,
                 seen_editor_requests: 0,
+                started_via_attach,
                 alert: None,
                 new_unread: false,
                 watch: JobWatch::default(),
@@ -1011,13 +1020,16 @@ impl OxiditeApp {
         }
         // Asked whatever the warning settings say: this is the only copy of the text.
         if self.editor.as_ref().is_some_and(|e| e.buffer.dirty()) {
+            self.window_hidden = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             self.confirm_close = Some(CloseRequest::UnsavedFile);
             return;
         }
         if self.prefs.warn_close_multiple && self.core.tabs.len() > 1 && !self.close_confirmed {
+            self.window_hidden = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             self.confirm_close = Some(CloseRequest::Window);
         }
     }
@@ -1047,6 +1059,7 @@ impl OxiditeApp {
                     });
                 }
                 TrayAction::Exit => {
+                    self.window_hidden = false;
                     self.force_exit = true;
                     self.close_confirmed = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1584,8 +1597,8 @@ impl OxiditeApp {
                 continue;
             }
             pane.seen_editor_requests = count;
-            // History replayed on attach must not reopen old requests.
-            if pane.created_at.elapsed() < Duration::from_secs(3) {
+            // History replayed on reattach to an existing session must not reopen old requests.
+            if pane.started_via_attach && pane.created_at.elapsed() < Duration::from_secs(1) {
                 continue;
             }
             if let (Some((nonce, path)), Some(sid)) =
@@ -1815,6 +1828,9 @@ impl OxiditeApp {
         } else {
             self.open_requested();
         }
+        self.window_hidden = false;
+        tray::restore_main_window();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
@@ -1861,8 +1877,75 @@ impl OxiditeApp {
                 mode: AttachMode::Writer,
                 last_offset: None,
             },
-            // An ended SSH session would need credentials again, so it stays closed.
-            None if saved.ssh => return None,
+            // Ended SSH panes preserve their layout slot and target metadata for reconnect.
+            None if saved.ssh => {
+                let size = self.initial_pane_size();
+                let pane_id = self.alloc_id();
+                self.panes.insert(
+                    pane_id,
+                    PaneState {
+                        title: saved.title.clone(),
+                        session_id: None,
+                        canvas: TerminalCanvas::new(size.cols, size.rows),
+                        blocks: CommandBlockList::default(),
+                        composer: ComposerState::default(),
+                        raw_override: false,
+                        deferred_resize: None,
+                        last_resize_ev: None,
+                        can_resize: false,
+                        handle: None,
+                        event_rx: None,
+                        link: LinkState::Closed,
+                        session_state: SessionState::Failed {
+                            reason: "SSH session ended. Open SSH modal to reconnect.".into(),
+                        },
+                        attach_mode: AttachMode::Writer,
+                        viewers_count: 0,
+                        error_banner: Some(
+                            saved
+                                .ssh_target
+                                .as_ref()
+                                .map(|t| {
+                                    format!(
+                                        "Previous SSH session ended ({}@{}:{}). Start a new SSH session to reconnect.",
+                                        t.user, t.host, t.port
+                                    )
+                                })
+                                .unwrap_or_else(|| "Previous SSH session ended.".into()),
+                        ),
+                        prompt: None,
+                        bytes_rx: 0,
+                        is_ssh: true,
+                        ssh_target: saved.ssh_target.clone(),
+                        shell_kind: None,
+                        requested_shell: saved.shell.clone(),
+                        active_agent: None,
+                        project_report: None,
+                        project_scan_loading: false,
+                        last_scanned_cwd: None,
+                        banner_dismissed: false,
+                        pending_startup_cmd: None,
+                        seen_editor_requests: 0,
+                        started_via_attach: false,
+                        alert: None,
+                        new_unread: false,
+                        watch: JobWatch::default(),
+                        process_done: None,
+                        backend: None,
+                        seen_bells: 0,
+                        rang: false,
+                        restoring: None,
+                        created_at: Instant::now(),
+                        split: false,
+                        was_full_screen: false,
+                        raw_line_buf: String::new(),
+                        agent_seen_alt_screen: false,
+                        agent_exit_grace_until: None,
+                        git: PaneGit::default(),
+                    },
+                );
+                return Some(pane_id);
+            }
             None => SessionTarget::Create {
                 backend: BackendSpec::LocalPty {
                     shell: saved.shell.clone(),
@@ -2085,16 +2168,27 @@ impl OxiditeApp {
                     }
                     self.rest = r_opt;
                     self.bootstrap = Some(boot);
+                    self.gateway_poll_misses = 0;
+                    self.user_stopped_gateway = false;
+                    if self.recovering_gateway {
+                        self.recovering_gateway = false;
+                        if self.pending_layout.is_some() {
+                            self.core.tabs.clear();
+                            self.panes.clear();
+                        }
+                    }
                     self.last_status_msg = "Gateway connected".to_string();
                     self.push_activity(None, "gateway", "Connected", "Running");
                     self.poll_sessions_now();
                 }
                 AppMsg::GatewayReady(Err(err)) => {
+                    self.recovering_gateway = false;
                     self.gateway_error = Some(err.clone());
                     self.last_status_msg = err.clone();
                     self.push_activity(None, "gateway", err, "Failed");
                 }
                 AppMsg::RemoteSessions(Ok(list)) => {
+                    self.gateway_poll_misses = 0;
                     let mut panes_to_rescan: Vec<PaneId> = Vec::new();
                     let mut agent_resizes: Vec<(SessionClientHandle, TermSize)> = Vec::new();
                     for s in &list {
@@ -2170,7 +2264,55 @@ impl OxiditeApp {
                         self.spawn_local_tab();
                     }
                 }
-                AppMsg::RemoteSessions(Err(_)) => {}
+                AppMsg::RemoteSessions(Err(_)) => {
+                    let is_local = self
+                        .bootstrap
+                        .as_ref()
+                        .is_some_and(|b| gateway::is_loopback_base_url(b.base_url.as_str()));
+                    if is_local {
+                        self.gateway_poll_misses = self.gateway_poll_misses.saturating_add(1);
+                        if self.gateway_poll_misses == 2 {
+                            self.set_toast("Gateway stopped — prior sessions ended.");
+                            self.last_status_msg = "Gateway stopped — prior sessions ended".into();
+                            for pane in self.panes.values_mut() {
+                                if pane.link != LinkState::Closed {
+                                    pane.link = LinkState::Closed;
+                                    pane.session_state = SessionState::Failed {
+                                        reason: "Gateway stopped".into(),
+                                    };
+                                    if let Some(h) = pane.handle.take() {
+                                        self.rt.spawn(async move {
+                                            let _ = h.detach().await;
+                                        });
+                                    }
+                                }
+                            }
+                            if !self.user_stopped_gateway
+                                && !self.recovering_gateway
+                                && !self.panes.is_empty()
+                            {
+                                if let Some(json) = self.layout_json()
+                                    && let Ok(parsed) = serde_json::from_str::<SavedLayout>(&json)
+                                {
+                                    self.pending_layout = Some(parsed);
+                                }
+                                self.recovering_gateway = true;
+                                self.rest = None;
+                                self.bootstrap = None;
+                                self.set_toast(
+                                    "Local gateway stopped — restarting and restoring shells…",
+                                );
+                                let boot_tx = self.tx.clone();
+                                let boot_ctx = self.ctx.clone();
+                                self.rt.spawn(async move {
+                                    let res = gateway::ensure_local_gateway().await;
+                                    let _ = boot_tx.send(AppMsg::GatewayReady(res));
+                                    boot_ctx.request_repaint();
+                                });
+                            }
+                        }
+                    }
+                }
                 AppMsg::GitDock(ev) => {
                     if let Some(toast) = self.git_dock.apply_event(
                         ev,
@@ -2192,6 +2334,8 @@ impl OxiditeApp {
                     }
                 }
                 AppMsg::Settings(ev) => {
+                    let was_stopped_op =
+                        matches!(ev, SettingsBgEvent::GatewayToggled { started: false, .. });
                     let restarted = self.settings.apply_event(
                         ev,
                         &self.rt,
@@ -2199,7 +2343,13 @@ impl OxiditeApp {
                         &self.settings_tx,
                         &self.ctx,
                     );
+                    if was_stopped_op && !self.settings.gateway_running {
+                        self.user_stopped_gateway = true;
+                        self.rest = None;
+                        self.bootstrap = None;
+                    }
                     if restarted {
+                        self.user_stopped_gateway = false;
                         let boot_tx = self.tx.clone();
                         let boot_ctx = self.ctx.clone();
                         self.rt.spawn(async move {
@@ -2216,13 +2366,6 @@ impl OxiditeApp {
                 AppMsg::CopyFailed(text) => {
                     self.ctx.copy_text(text);
                     self.set_toast("Copied as plain text");
-                }
-                AppMsg::ShareLinkReady(Ok(url)) => {
-                    self.ctx.copy_text(url);
-                    self.set_toast("Copied read-only session share link (1h)");
-                }
-                AppMsg::ShareLinkReady(Err(err)) => {
-                    self.set_toast(format!("Share failed: {err}"));
                 }
                 AppMsg::EditorMarkerWriteFailed(path) => {
                     self.set_toast(format!(
@@ -2659,8 +2802,8 @@ impl OxiditeApp {
             alt: chord.alt,
             ctrl: chord.ctrl,
             shift: chord.shift,
-            mac_cmd: false,
-            command: chord.ctrl,
+            mac_cmd: cfg!(target_os = "macos") && chord.cmd,
+            command: chord.ctrl || (cfg!(target_os = "macos") && chord.cmd),
         };
         for pid in self.core.input_targets() {
             let Some(pane) = self.panes.get(&pid) else {
@@ -2706,6 +2849,12 @@ impl OxiditeApp {
         let timeout = Duration::from_millis(self.prefs.chord_timeout_ms);
         self.chords.expire(now, timeout);
         // The keybinding recorder owns the keyboard while it is listening.
+        let has_term_selection = self.active_pane().is_some_and(|p| {
+            p.canvas
+                .selected_copy(&self.vt_theme, &self.prefs.copy_formats)
+                .is_some()
+        });
+        let allow_copy = !any_modal_open && !self.text_input_focused && has_term_selection;
         let (actions, events) = if self.settings.is_recording() {
             self.chords.reset();
             (Vec::new(), events)
@@ -2713,6 +2862,9 @@ impl OxiditeApp {
             let map = Keymap::new(&self.prefs.keymap);
             let (actions, kept) =
                 keymap::process_events(&mut self.chords, &map, events, cur_modifiers, now, |act| {
+                    if act == AppAction::CopySelection {
+                        return allow_copy;
+                    }
                     !any_modal_open
                         || matches!(
                             act,
@@ -2827,10 +2979,14 @@ impl OxiditeApp {
                 if plain_ctrl_v && matches!(ev, egui::Event::Paste(_)) {
                     continue;
                 }
-                if matches!(ev, egui::Event::Copy) && (cur_modifiers.shift || has_key_c) {
+                if matches!(ev, egui::Event::Copy)
+                    && (cur_modifiers.shift || cur_modifiers.mac_cmd || has_key_c)
+                {
                     continue;
                 }
-                if matches!(ev, egui::Event::Cut) && (cur_modifiers.shift || has_key_x) {
+                if matches!(ev, egui::Event::Cut)
+                    && (cur_modifiers.shift || cur_modifiers.mac_cmd || has_key_x)
+                {
                     continue;
                 }
                 if let egui::Event::Paste(raw) = ev {
@@ -3156,8 +3312,9 @@ fn apply_session_event(pane: &mut PaneState, event: SessionEvent) {
             pane.bytes_rx = pane.bytes_rx.saturating_add(bytes.len() as u64);
             pane.canvas.feed_bytes(&bytes);
             pane.blocks.sync_from_terminal(&pane.canvas);
-            // Bells replayed from history are not news.
+            // Bells and editor requests replayed from history are not news.
             pane.seen_bells = pane.canvas.terminal.bell_count;
+            pane.seen_editor_requests = pane.canvas.terminal.editor_requests;
             pane.watch
                 .rebase(pane.canvas.terminal.commands_finished, false);
         }
@@ -3366,6 +3523,13 @@ impl eframe::App for OxiditeApp {
                 .update(ctx, &self.prefs.global_hotkey, &self.prefs.quake_edge)
         {
             self.set_toast(message);
+        } else if !self.window_hidden && ctx.input(|i| i.viewport().focused == Some(true)) {
+            self.window_hidden = false;
+        }
+        if ctx
+            .input(|i| i.viewport().minimized == Some(false) && i.viewport().focused == Some(true))
+        {
+            self.window_hidden = false;
         }
 
         // Flush any debounced terminal resize (~45ms after last divider/window drag frame)
@@ -3490,14 +3654,21 @@ impl eframe::App for OxiditeApp {
         } else if self.broadcasting() {
             "Typing into all panes (Ctrl+Shift+I to stop)".to_string()
         } else if let Some(pane) = self.active_pane() {
-            match &pane.session_state {
-                SessionState::Running => "Running".to_string(),
-                SessionState::Starting => "Starting…".to_string(),
-                SessionState::Degraded => "Degraded connection".to_string(),
-                SessionState::Reconnecting { attempt } => format!("Reconnecting (#{attempt})…"),
-                SessionState::Detached => "Detached".to_string(),
-                SessionState::Exited { code } => format!("Exited ({code:?})"),
-                SessionState::Failed { reason } => format!("Failed: {reason}"),
+            match &pane.link {
+                LinkState::Connecting => "Connecting…".to_string(),
+                LinkState::Retrying { attempt } => format!("Reconnecting (#{attempt})…"),
+                LinkState::AuthRequired => "Authentication required".to_string(),
+                LinkState::Connected | LinkState::Closed => match &pane.session_state {
+                    SessionState::Running => "Running".to_string(),
+                    SessionState::Starting => "Starting…".to_string(),
+                    SessionState::Degraded => "Degraded connection".to_string(),
+                    SessionState::Reconnecting { attempt } => {
+                        format!("Reconnecting (#{attempt})…")
+                    }
+                    SessionState::Detached => "Detached".to_string(),
+                    SessionState::Exited { code } => format!("Exited ({code:?})"),
+                    SessionState::Failed { reason } => format!("Failed: {reason}"),
+                },
             }
         } else {
             self.last_status_msg.clone()
@@ -3744,6 +3915,28 @@ impl eframe::App for OxiditeApp {
 
         // 3b. Dedicated GitHub Issues Side Panel (opened from Issues button)
         if self.git_dock.github.issues_panel_open && !self.core.focus_mode {
+            if !self.core.show_git_dock {
+                let fallback_cwd = self
+                    .active_pane()
+                    .and_then(|p| p.canvas.terminal.cwd.as_ref())
+                    .map(|c| c.display().to_string());
+                let cwd_now = if !self.git_dock.fs_root.is_empty() {
+                    Some(self.git_dock.fs_root.as_str())
+                } else {
+                    self.git_dock
+                        .loaded_cwd
+                        .as_deref()
+                        .or(fallback_cwd.as_deref())
+                };
+                self.git_dock.github.sync_context(
+                    active_sid.as_deref(),
+                    cwd_now,
+                    &self.git_dock.branches.current,
+                    &self.rt,
+                    self.rest.as_ref(),
+                    ctx,
+                );
+            }
             let side_used = if self.core.show_sidebar {
                 self.side_w_last
             } else {
@@ -4601,7 +4794,6 @@ impl OxiditeApp {
         let mut pending_attach = None;
         let mut pending_find = false;
         let mut pending_paste_pane: Option<PaneId> = None;
-        let mut pending_share_sid: Option<SessionId> = None;
         let mut pending_split_req: Option<(PaneId, SplitAxis, bool)> = None;
         let mut pending_toast: Option<&'static str> = None;
         let mut active_find_rect: Option<Rect> = None;
@@ -4952,9 +5144,6 @@ impl OxiditeApp {
                         BlockContextAction::Paste => {
                             pending_paste_pane = Some(pane_id);
                         }
-                        BlockContextAction::ShareSession => {
-                            pending_share_sid = pane.session_id;
-                        }
                         BlockContextAction::FindInBlock(blk_id) => {
                             pane.blocks.scope_find_to_block(Some(blk_id));
                             self.find_bar.open = true;
@@ -5181,23 +5370,6 @@ impl OxiditeApp {
                 ctx.memory_mut(|m| m.request_focus(ComposerState::editor_id(pid)));
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-        }
-        if let Some(sid) = pending_share_sid
-            && let Some(r_c) = self.rest.clone()
-        {
-            let tx_c = self.tx.clone();
-            let ctx_c = self.ctx.clone();
-            let base = r_c.base_url().as_str().trim_end_matches('/').to_string();
-            let sid_str = sid.to_string();
-            self.rt.spawn(async move {
-                let res = r_c
-                    .create_share(&sid_str, "viewer", 3600)
-                    .await
-                    .map(|resp| format!("{base}/#token={}&session={sid_str}", resp.token))
-                    .map_err(|e| e.to_string());
-                let _ = tx_c.send(AppMsg::ShareLinkReady(res));
-                ctx_c.request_repaint();
-            });
         }
         if let Some(pid) = toggle_zoom_pane
             && let Some(tab_mut) = self.core.tabs.get_mut(tab_idx)

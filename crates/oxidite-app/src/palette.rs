@@ -85,13 +85,14 @@ impl PaletteState {
             self.selected = 0;
         }
 
-        let (up, down, enter) = ctx.input(|i| {
+        let (up, down, enter) = ctx.input_mut(|i| {
             (
-                i.key_pressed(Key::ArrowUp),
-                i.key_pressed(Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
                 i.key_pressed(Key::Enter),
             )
         });
+        let moved = up || down;
         if up && !filtered.is_empty() {
             self.selected = self.selected.saturating_sub(1);
         }
@@ -183,6 +184,9 @@ impl PaletteState {
                                 })
                                 .response
                                 .interact(egui::Sense::click());
+                            if is_sel && moved {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                            }
                             if resp.clicked() {
                                 picked = Some(item.command.clone());
                             }

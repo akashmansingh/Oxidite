@@ -361,6 +361,7 @@ impl Editor {
             Pending::Saving(rx, sent) => match rx.try_recv() {
                 Ok(Ok(())) => {
                     self.buffer.saved = sent;
+                    self.confirm_close = false;
                     self.status = Some(("Saved".into(), true));
                 }
                 Ok(Err(e)) => self.status = Some((format!("Not saved: {e}"), false)),
@@ -374,6 +375,7 @@ impl Editor {
         if self.buffer.read_only.is_some() || !matches!(self.pending, Pending::Idle) {
             return;
         }
+        self.confirm_close = false;
         let sent = self.buffer.text.clone();
         let content = self.buffer.on_disk(&sent);
         let expected = self.buffer.on_disk(&self.buffer.saved);

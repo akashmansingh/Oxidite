@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 use std::collections::{HashMap, VecDeque};
 
-const MAX_CACHED_IMAGES: usize = 24;
+const MAX_CACHED_IMAGES: usize = 64;
 
 pub enum MdImageEntry {
     Loading,
@@ -82,6 +82,15 @@ impl MdImageCache {
                 self.entries.remove(&old);
             }
         }
+    }
+
+    pub fn can_accept_new_request(&self) -> bool {
+        let loading_count = self
+            .entries
+            .values()
+            .filter(|e| matches!(e, MdImageEntry::Loading))
+            .count();
+        loading_count < MAX_CACHED_IMAGES
     }
 }
 
@@ -782,7 +791,7 @@ fn parse_inline(text: &str) -> Vec<InlineSeg> {
                 } else {
                     segs.push(InlineSeg::Plain(alt));
                 }
-                i += 3 + rb1 + 2 + rp1 + 3 + rp2 + 1;
+                i += 3 + rest[..rb1 + 2 + rp1 + 3 + rp2 + 1].chars().count();
                 continue;
             }
         }
@@ -1017,8 +1026,26 @@ pub fn show_markdown_with_images<'a>(
                     };
 
                     if let Some(cache) = image_cache.as_deref_mut() {
+                        let mut suppressed_cap = false;
                         if !cache.entries.contains_key(&resolved) {
-                            request_image(cache, &resolved);
+                            if cache.entries.len() < MAX_CACHED_IMAGES
+                                && cache.can_accept_new_request()
+                            {
+                                request_image(cache, &resolved);
+                            } else {
+                                suppressed_cap = true;
+                            }
+                        }
+                        if suppressed_cap && !cache.entries.contains_key(&resolved) {
+                            ui.label(
+                                RichText::new(format!(
+                                    "[image: {}]",
+                                    if alt.is_empty() { &src } else { &alt }
+                                ))
+                                .size(12.0)
+                                .color(p.mute32()),
+                            );
+                            continue;
                         }
                         match cache.entries.get(&resolved) {
                             Some(MdImageEntry::Ready { texture, size }) => {
@@ -1511,5 +1538,19 @@ mod tests {
         assert!(read_local_image_fallback(&bad_img.to_string_lossy(), &[&root_str]).is_none());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_non_ascii_badge_links_without_utf8_offset_mismatch() {
+        let segs = parse_inline("[![café ☕](https://a.example/img.png)](https://b.example/p) ok");
+        assert!(segs.iter().any(|s| matches!(
+            s,
+            InlineSeg::Link { label, url }
+                if label == "café ☕" && url == "https://b.example/p"
+        )));
+        assert!(
+            segs.iter()
+                .any(|s| matches!(s, InlineSeg::Plain(t) if t == " ok"))
+        );
     }
 }

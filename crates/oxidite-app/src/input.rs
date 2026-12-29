@@ -71,9 +71,9 @@ pub fn encode_egui_event(
 /// Encodes a pressed `egui::Key` + `Modifiers` into VT bytes.
 #[must_use]
 pub fn encode_key(key: Key, modifiers: Modifiers, app_cursor_keys: bool) -> Option<Vec<u8>> {
-    if (modifiers.ctrl || modifiers.command)
-        && let Some(ctrl_byte) = encode_ctrl_key(key)
-    {
+    // On macOS, Command (mac_cmd / Super) is an OS shortcut modifier, never terminal Ctrl.
+    let ctrl = modifiers.ctrl || (modifiers.command && !modifiers.mac_cmd);
+    if ctrl && let Some(ctrl_byte) = encode_ctrl_key(key) {
         return if modifiers.alt {
             Some(vec![0x1b, ctrl_byte])
         } else {
@@ -138,7 +138,7 @@ fn xterm_modifier(m: Modifiers) -> Option<u8> {
     if m.alt {
         code += 2;
     }
-    if m.ctrl || m.command {
+    if m.ctrl || (m.command && !m.mac_cmd) {
         code += 4;
     }
     (code > 1).then_some(code)

@@ -40,7 +40,7 @@ fn open_link(url: &str) {
 
 fn parse_hex_color(hex: &str) -> Option<Color32> {
     let h = hex.trim().trim_start_matches('#');
-    if h.len() != 6 {
+    if h.len() != 6 || !h.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&h[0..2], 16).ok()?;
@@ -174,12 +174,8 @@ impl GithubPanel {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn show(
+    pub fn sync_context(
         &mut self,
-        ui: &mut egui::Ui,
-        p: &UiPalette,
-        atlas: &IconAtlas,
         session: Option<&str>,
         cwd: Option<&str>,
         branch: &str,
@@ -187,7 +183,6 @@ impl GithubPanel {
         rest: Option<&RestClient>,
         ctx: &egui::Context,
     ) {
-        self.typing = false;
         let Some(session) = session else {
             return;
         };
@@ -209,6 +204,33 @@ impl GithubPanel {
             self.branch = branch.to_string();
         }
         self.poll();
+        if reload
+            && self.reply.is_none()
+            && let Some(rest) = rest
+        {
+            self.load(rt, rest.clone(), ctx.clone(), session.to_string());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &UiPalette,
+        atlas: &IconAtlas,
+        session: Option<&str>,
+        cwd: Option<&str>,
+        branch: &str,
+        rt: &Runtime,
+        rest: Option<&RestClient>,
+        ctx: &egui::Context,
+    ) {
+        self.typing = false;
+        let Some(session) = session else {
+            return;
+        };
+        self.sync_context(Some(session), cwd, branch, rt, rest, ctx);
+        let mut reload = false;
         let busy = self.reply.is_some();
 
         Frame::new()
@@ -597,5 +619,20 @@ fn draw_issue_label_pill(ui: &mut egui::Ui, p: &UiPalette, label: &GithubLabel) 
         .response;
     if !label.description.is_empty() {
         let _ = resp.on_hover_text(&label.description);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_color_handles_non_ascii_without_panicking() {
+        assert_eq!(
+            parse_hex_color("#ff00aa"),
+            Some(Color32::from_rgb(255, 0, 170))
+        );
+        assert_eq!(parse_hex_color("🚀ab"), None);
+        assert_eq!(parse_hex_color("gggggg"), None);
     }
 }

@@ -160,9 +160,22 @@ pub const ACTIONS: &[(AppAction, &str, &str, &[&str])] = {
             A::CopySelection,
             "copy",
             "Copy selection",
-            &["Ctrl+Shift+C"],
+            if cfg!(target_os = "macos") {
+                &["Cmd+C", "Ctrl+Shift+C"]
+            } else {
+                &["Ctrl+Shift+C"]
+            },
         ),
-        (A::PasteClipboard, "paste", "Paste", &["Ctrl+Shift+V"]),
+        (
+            A::PasteClipboard,
+            "paste",
+            "Paste",
+            if cfg!(target_os = "macos") {
+                &["Cmd+V", "Ctrl+Shift+V"]
+            } else {
+                &["Ctrl+Shift+V"]
+            },
+        ),
         (
             A::ScrollPageUp,
             "scroll_up",
