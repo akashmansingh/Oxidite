@@ -47,10 +47,26 @@ pub fn serialize_snapshot(terminal: &Terminal) -> Vec<u8> {
         b"\x1b[?2004l"
     });
     out.extend_from_slice(if terminal.modes.mouse_reporting {
-        b"\x1b[?1006h"
+        b"\x1b[?1000h\x1b[?1006h"
     } else {
-        b"\x1b[?1006l"
+        b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
     });
+    // Restore active SGR style and active OSC 8 hyperlink for subsequent output after cursor placement.
+    if !terminal.attrs.is_empty() || terminal.fg != Color::Default || terminal.bg != Color::Default
+    {
+        emit_sgr_diff(
+            &mut out,
+            Attrs::empty(),
+            Color::Default,
+            Color::Default,
+            terminal.attrs,
+            terminal.fg,
+            terminal.bg,
+        );
+    }
+    if let Some(ref url) = terminal.current_hyperlink {
+        let _ = write!(out, "\x1b]8;;{url}\x1b\\");
+    }
     out
 }
 
@@ -81,6 +97,7 @@ fn write_grid_snapshot(out: &mut Vec<u8>, grid: &Grid, cursor_visible: bool) {
     let mut cur_fg = Color::Default;
     let mut cur_bg = Color::Default;
     let mut cur_attrs = Attrs::empty();
+    let mut cur_hyperlink_id: u16 = 0;
 
     for row_idx in 0..grid.rows {
         let row = &grid[row_idx];
@@ -98,10 +115,22 @@ fn write_grid_snapshot(out: &mut Vec<u8>, grid: &Grid, cursor_visible: bool) {
 
         for col_idx in 0..last_non_empty {
             let cell = &row[col_idx];
-            // Skip trailing continuation half of 2-cell wide (CJK/emoji) characters so the
-            // receiving terminal never prints a spurious extra space and shifts the line.
+            // Skip trailing continuation half of 2-cell wide (CJK/emoji) characters when
+            // preceded by a valid lead half; emit a space if orphaned so columns never shift left.
             if cell.is_wide_continuation() {
-                continue;
+                let has_lead = col_idx > 0 && row[col_idx - 1].is_wide_lead();
+                if has_lead {
+                    continue;
+                }
+            }
+
+            if cell.hyperlink_id != cur_hyperlink_id {
+                if let Some(url) = grid.lookup_hyperlink(cell.hyperlink_id) {
+                    let _ = write!(out, "\x1b]8;;{url}\x1b\\");
+                } else {
+                    out.extend_from_slice(b"\x1b]8;;\x1b\\");
+                }
+                cur_hyperlink_id = cell.hyperlink_id;
             }
 
             if cell.attrs != cur_attrs || cell.fg != cur_fg || cell.bg != cur_bg {
@@ -115,6 +144,10 @@ fn write_grid_snapshot(out: &mut Vec<u8>, grid: &Grid, cursor_visible: bool) {
             let encoded = cell.ch.encode_utf8(&mut char_buf);
             out.extend_from_slice(encoded.as_bytes());
         }
+    }
+
+    if cur_hyperlink_id != 0 {
+        out.extend_from_slice(b"\x1b]8;;\x1b\\");
     }
 
     // Reset SGR attributes at end of screen
@@ -280,5 +313,29 @@ mod tests {
         assert_eq!(second.grid[0][2].ch, 'A');
         assert_eq!(second.grid[0][3].ch, '🦀');
         assert_eq!(second.grid[0][5].ch, 'B');
+    }
+
+    #[test]
+    fn snapshot_preserves_active_sgr_and_osc8_hyperlinks() {
+        let mut term = Terminal::new(40, 4);
+        let mut parser = Parser::new();
+        parser.advance(
+            &mut term,
+            b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ \x1b[1;32m",
+        );
+
+        let snapshot = serialize_snapshot(&term);
+        let mut restored = Terminal::new(40, 4);
+        let mut rp = Parser::new();
+        rp.advance(&mut restored, &snapshot);
+
+        let link_id = restored.grid[0][0].hyperlink_id;
+        assert_ne!(link_id, 0);
+        assert_eq!(
+            restored.grid.lookup_hyperlink(link_id),
+            Some("https://example.com")
+        );
+        assert_eq!(restored.fg, Color::Indexed(2));
+        assert!(restored.attrs.contains(Attrs::BOLD));
     }
 }

@@ -131,8 +131,9 @@ impl vte::Perform for Dispatcher<'_> {
                 _ => {}
             }
         } else if matches!(params.first().copied(), Some(b"8")) {
-            let url = if params.len() > 2 && !params[2].is_empty() {
-                Some(String::from_utf8_lossy(params[2]).into_owned())
+            let url = if params.len() > 2 && !params[2..].iter().all(|p| p.is_empty()) {
+                let joined = params[2..].join(&b';');
+                Some(String::from_utf8_lossy(&joined).into_owned())
             } else {
                 None
             };
@@ -144,9 +145,12 @@ impl vte::Perform for Dispatcher<'_> {
         &mut self,
         params: &vte::Params,
         intermediates: &[u8],
-        _ignore: bool,
+        ignore: bool,
         action: char,
     ) {
+        if ignore {
+            return;
+        }
         if intermediates.is_empty() {
             self.dispatch_csi_standard(params, action);
         } else if intermediates == b"?" {
@@ -156,7 +160,10 @@ impl vte::Perform for Dispatcher<'_> {
         }
     }
 
-    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if ignore {
+            return;
+        }
         if intermediates.is_empty() {
             match byte {
                 b'7' => self.handler.save_cursor(),
@@ -1132,6 +1139,33 @@ mod tests {
                 "set_cursor_shape(Bar, false)",
             ]
         );
+    }
+
+    #[test]
+    fn parser_preserves_semicolons_in_osc8_and_respects_decstbm_defaults_and_ignore() {
+        let mut parser = Parser::new();
+        let mut term = crate::terminal::Terminal::new(20, 10);
+        parser.advance(&mut term, b"\x1b]8;;https://example.com/?a=1;b=2\x1b\\");
+        assert_eq!(
+            term.current_hyperlink.as_deref(),
+            Some("https://example.com/?a=1;b=2")
+        );
+
+        // CSI 5 r sets scroll region 4..=9 on a 10-row grid
+        parser.advance(&mut term, b"\x1b[5r");
+        assert_eq!(term.grid.scroll_region, 4..=9);
+
+        // CSI 2 ; 999 r clamps bottom to last row (9)
+        parser.advance(&mut term, b"\x1b[2;999r");
+        assert_eq!(term.grid.scroll_region, 1..=9);
+
+        // Overlong CSI sequence (>32 params) or double intermediates set ignore=true and must not execute.
+        let mut handler = LoggingHandler::new();
+        parser.advance(
+            &mut handler,
+            b"\x1b[0;1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20;21;22;23;24;25;26;27;28;29;30;31;32;33H",
+        );
+        assert_eq!(handler.events.len(), 0);
     }
 }
 

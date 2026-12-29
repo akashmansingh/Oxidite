@@ -527,7 +527,7 @@ impl Handler for Terminal {
             return;
         }
         let p = std::path::PathBuf::from(path_str);
-        if p.is_absolute() && p.is_dir() {
+        if p.is_absolute() || path_str.starts_with('/') {
             self.cwd = Some(p);
         }
     }
