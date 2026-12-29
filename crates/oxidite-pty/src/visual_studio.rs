@@ -166,8 +166,9 @@ pub(crate) fn instances() -> &'static [VsInstance] {
             .output()
             .ok()
             .filter(|out| out.status.success())
-            .map(|out| parse_vswhere(&String::from_utf8_lossy(&out.stdout)))
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |out| {
+                parse_vswhere(&String::from_utf8_lossy(&out.stdout))
+            })
     })
 }
 
