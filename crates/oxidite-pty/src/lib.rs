@@ -74,11 +74,19 @@ fn detect_default_shell() -> (String, Vec<String>) {
 }
 
 #[cfg(not(windows))]
+pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
 fn which_in_path(binary: &str) -> bool {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let full = dir.join(binary);
-            if full.is_file() {
+            if is_executable_file(&full) {
                 return true;
             }
         }
@@ -324,19 +332,6 @@ fn resolve_cmd_exe() -> Option<String> {
 
 #[cfg(windows)]
 fn resolve_git_bash() -> Option<String> {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let dir_l = dir.to_string_lossy().to_ascii_lowercase();
-            // Skip System32\bash.exe (WSL shim) and Microsoft Store WindowsApps
-            if dir_l.contains("system32") || dir_l.contains("windowsapps") {
-                continue;
-            }
-            let full = dir.join("bash.exe");
-            if full.is_file() {
-                return Some(full.to_string_lossy().into_owned());
-            }
-        }
-    }
     let mut candidates = Vec::new();
     for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
         if let Some(root) = std::env::var_os(var) {
@@ -357,10 +352,31 @@ fn resolve_git_bash() -> Option<String> {
                 .join("bash.exe"),
         );
     }
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .map(|p| p.to_string_lossy().into_owned())
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found.to_string_lossy().into_owned());
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let dir_l = dir.to_string_lossy().to_ascii_lowercase();
+            // Skip System32\bash.exe (WSL), Store WindowsApps, MSYS2, and Cygwin bashes.
+            if dir_l.contains("system32")
+                || dir_l.contains("windowsapps")
+                || dir_l.contains("msys")
+                || dir_l.contains("cygwin")
+            {
+                continue;
+            }
+            let full = dir.join("bash.exe");
+            let looks_like_git = dir_l.contains("git")
+                || dir
+                    .parent()
+                    .is_some_and(|p| p.join("cmd").join("git.exe").is_file());
+            if full.is_file() && looks_like_git {
+                return Some(full.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -378,23 +394,51 @@ fn find_wsl_exe() -> Option<String> {
 
 #[cfg(windows)]
 fn detect_wsl_distros() -> Vec<String> {
+    use std::io::Read;
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let Some(wsl_bin) = find_wsl_exe() else {
         return Vec::new();
     };
-    let Ok(out) = std::process::Command::new(wsl_bin)
+    let Ok(mut child) = std::process::Command::new(wsl_bin)
         .args(["-l", "-q"])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
     else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
+    let stdout = child.stdout.take();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Vec::new();
+                }
+                let mut buf = Vec::new();
+                if let Some(out) = stdout {
+                    let _ = out.take(64 * 1024).read_to_end(&mut buf);
+                }
+                return decode_wsl_list_output(&buf);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Vec::new();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Vec::new();
+            }
+        }
     }
-    decode_wsl_list_output(&out.stdout)
 }
 
 #[cfg(not(windows))]
@@ -406,7 +450,7 @@ fn resolve_unix_shell(name: &str) -> Option<String> {
         format!("/opt/homebrew/bin/{name}"),
     ];
     for c in candidates {
-        if std::path::Path::new(&c).is_file() {
+        if is_executable_file(std::path::Path::new(&c)) {
             return Some(c);
         }
     }
@@ -700,7 +744,13 @@ fn resolve_named_unix_or_git_bash(id: &str, unix_bin: &str) -> Result<ShellComma
 /// Under no circumstances is a browser allowed to pass an arbitrary executable path.
 pub fn resolve_safe_shell(shell_id: Option<&str>) -> Result<ShellCommand, ShellError> {
     match shell_id {
-        None | Some("" | "default" | "azure-cli" | "gcloud") => Ok(ShellCommand::default_shell()),
+        None | Some("" | "default") => Ok(ShellCommand::default_shell()),
+        Some("azure-cli") => env_discover::find_command_in_env("az")
+            .map(|_| ShellCommand::default_shell())
+            .ok_or_else(|| ShellError::ProfileUnavailable("azure-cli".to_string())),
+        Some("gcloud") => env_discover::find_command_in_env("gcloud")
+            .map(|_| ShellCommand::default_shell())
+            .ok_or_else(|| ShellError::ProfileUnavailable("gcloud".to_string())),
         Some("SystemPowerShell" | "powershell") => {
             #[cfg(windows)]
             if shell_id == Some("SystemPowerShell")
@@ -767,6 +817,11 @@ pub fn resolve_safe_shell(shell_id: Option<&str>) -> Result<ShellCommand, ShellE
         Some(other) if other.starts_with("vs-cmd:") || other.starts_with("vs-ps:") => {
             resolve_vs_profile(other)
         }
+        #[cfg(not(windows))]
+        Some(other) => env_discover::resolve_etc_shell_by_id(other)
+            .map(ShellCommand::new)
+            .ok_or_else(|| ShellError::ArbitraryPathRejected(other.to_string())),
+        #[cfg(windows)]
         Some(other) => Err(ShellError::ArbitraryPathRejected(other.to_string())),
     }
 }

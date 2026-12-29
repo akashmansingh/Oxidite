@@ -46,7 +46,9 @@ impl ProcessProbeCache {
             if tpgid <= 0 || tpgid == pgrp {
                 return None;
             }
-            return tidy(&read(format!("/proc/{tpgid}/comm"))?);
+            if let Some(name) = read(format!("/proc/{tpgid}/comm")).and_then(|s| tidy(&s)) {
+                return Some(name);
+            }
         }
         self.descendants_of(shell_pid)
             .iter()

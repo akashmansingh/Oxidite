@@ -507,17 +507,44 @@ impl ProcessProbeCache {
                 .or_else(|| base.strip_suffix(".cmd"))
                 .or_else(|| base.strip_suffix(".ps1"))
                 .unwrap_or(&base);
-            if let Some(hit) = custom.iter().find(|c| {
-                c.id.eq_ignore_ascii_case(stem)
-                    || c.command.eq_ignore_ascii_case(stem)
-                    || c.aliases.iter().any(|a| a == stem)
-            }) {
-                let lbl = if hit.label.trim().is_empty() {
-                    hit.id.clone()
-                } else {
-                    hit.label.clone()
-                };
-                return Some((hit.id.clone(), lbl));
+            let matches_custom = |candidate: &str| -> Option<(String, String)> {
+                let c_base = basename_lower(candidate);
+                let c_stem = c_base
+                    .strip_suffix(".exe")
+                    .or_else(|| c_base.strip_suffix(".cmd"))
+                    .or_else(|| c_base.strip_suffix(".ps1"))
+                    .unwrap_or(&c_base);
+                custom
+                    .iter()
+                    .find(|c| {
+                        c.id.eq_ignore_ascii_case(c_stem)
+                            || c.command.eq_ignore_ascii_case(c_stem)
+                            || c.aliases.iter().any(|a| a == c_stem)
+                    })
+                    .map(|hit| {
+                        let lbl = if hit.label.trim().is_empty() {
+                            hit.id.clone()
+                        } else {
+                            hit.label.clone()
+                        };
+                        (hit.id.clone(), lbl)
+                    })
+            };
+            if let Some(found) = matches_custom(stem) {
+                return Some(found);
+            }
+            if is_runtime_wrapper(&base)
+                && let Some((mut a0, mut a1)) = read_process_argv01(node.pid)
+            {
+                let found = a0
+                    .as_deref()
+                    .and_then(matches_custom)
+                    .or_else(|| a1.as_deref().and_then(matches_custom));
+                a0.zeroize();
+                a1.zeroize();
+                if let Some(found) = found {
+                    return Some(found);
+                }
             }
         }
         None

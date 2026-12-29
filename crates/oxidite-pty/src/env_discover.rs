@@ -230,7 +230,7 @@ pub fn find_command_in_env(binary: &str) -> Option<PathBuf> {
         #[cfg(not(windows))]
         {
             let p = dir.join(trimmed);
-            if p.is_file() {
+            if crate::is_executable_file(&p) {
                 return Some(p);
             }
         }
@@ -238,37 +238,156 @@ pub fn find_command_in_env(binary: &str) -> Option<PathBuf> {
     None
 }
 
+fn parse_json_string_at(bytes: &[u8], mut i: usize) -> Option<(String, usize)> {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    let mut out = String::new();
+    let mut raw = Vec::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if !raw.is_empty() {
+                    out.push_str(&String::from_utf8_lossy(&raw));
+                    raw.clear();
+                }
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => out.push(char::from(esc)),
+                }
+                i += 1;
+            }
+            b'"' => {
+                if !raw.is_empty() {
+                    out.push_str(&String::from_utf8_lossy(&raw));
+                }
+                return Some((out, i + 1));
+            }
+            b => {
+                raw.push(b);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth_sq = 0usize;
+    let mut depth_cu = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'[' => depth_sq += 1,
+                b']' if depth_sq > 0 => depth_sq -= 1,
+                b'{' => depth_cu += 1,
+                b'}' if depth_cu > 0 => depth_cu -= 1,
+                b',' | b'}' if depth_sq == 0 && depth_cu == 0 => break,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    i
+}
+
 /// Minimal dependency-free parser for `~/.oxidite/agents.json` array objects.
 fn parse_agents_json(raw: &str) -> Vec<CustomAgentEntry> {
     let mut entries = Vec::new();
-    for chunk in raw.split('{').skip(1) {
-        let Some((obj, _)) = chunk.split_once('}') else {
-            continue;
-        };
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] != b'{' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        i += 1;
         let mut id = String::new();
         let mut label = String::new();
         let mut command = String::new();
         let mut aliases = Vec::new();
 
-        for part in obj.split(',') {
-            let Some((k_raw, v_raw)) = part.split_once(':') else {
+        while i < bytes.len() {
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'}') {
+                i += 1;
+                break;
+            }
+            let Some((key, mut pos)) = parse_json_string_at(bytes, i) else {
+                i += 1;
                 continue;
             };
-            let k = k_raw.trim().trim_matches('"');
-            let v = v_raw.trim().trim_matches('"');
-            match k {
-                "id" => id = v.to_string(),
-                "label" => label = v.to_string(),
-                "command" => command = v.to_string(),
-                "aliases" => {
-                    for a in v.trim_matches(['[', ']']).split(',') {
-                        let a_clean = a.trim().trim_matches('"').to_ascii_lowercase();
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if bytes.get(pos) != Some(&b':') {
+                i = pos;
+                continue;
+            }
+            pos += 1;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if key == "aliases" && bytes.get(pos) == Some(&b'[') {
+                pos += 1;
+                while pos < bytes.len() {
+                    while pos < bytes.len()
+                        && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',')
+                    {
+                        pos += 1;
+                    }
+                    if bytes.get(pos) == Some(&b']') {
+                        pos += 1;
+                        break;
+                    }
+                    if let Some((item, next)) = parse_json_string_at(bytes, pos) {
+                        let a_clean = item.trim().to_ascii_lowercase();
                         if !a_clean.is_empty() {
                             aliases.push(a_clean);
                         }
+                        pos = next;
+                    } else {
+                        pos = skip_json_value(bytes, pos);
+                        break;
                     }
                 }
-                _ => {}
+                i = pos;
+            } else if let Some((val, next)) = parse_json_string_at(bytes, pos) {
+                match key.as_str() {
+                    "id" => id = val,
+                    "label" => label = val,
+                    "command" => command = val,
+                    _ => {}
+                }
+                i = next;
+            } else {
+                i = skip_json_value(bytes, pos);
             }
         }
         if !id.is_empty() {
@@ -416,7 +535,7 @@ pub(crate) fn read_etc_shells() -> Vec<(String, String, String)> {
     let mut seen = HashSet::new();
     for line in text.lines() {
         let path = line.trim();
-        if path.is_empty() || path.starts_with('#') || !Path::new(path).is_file() {
+        if path.is_empty() || path.starts_with('#') || !crate::is_executable_file(Path::new(path)) {
             continue;
         }
         let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
@@ -438,6 +557,30 @@ pub(crate) fn read_etc_shells() -> Vec<(String, String, String)> {
         out.push((lower.clone(), label, lower));
     }
     out
+}
+
+/// Resolves a shell ID listed in `/etc/shells` back to its full trusted executable path.
+#[cfg(not(windows))]
+pub(crate) fn resolve_etc_shell_by_id(id: &str) -> Option<String> {
+    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+        return None;
+    }
+    let text = std::fs::read_to_string("/etc/shells").ok()?;
+    for line in text.lines() {
+        let path = line.trim();
+        if path.is_empty() || path.starts_with('#') {
+            continue;
+        }
+        let p = Path::new(path);
+        if p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(id))
+            && crate::is_executable_file(p)
+        {
+            return Some(path.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -466,11 +609,12 @@ mod tests {
 
     #[test]
     fn parses_custom_agents_json_without_external_crate() {
-        let raw = r#"[{"id": "myagent", "label": "My Agent", "command": "my-agent-cli"}]"#;
+        let raw = r#"[{"id": "myagent", "label": "My Agent", "command": "my-agent-cli", "aliases": ["ma", "my\"agent"]}]"#;
         let parsed = parse_agents_json(raw);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].id, "myagent");
         assert_eq!(parsed[0].label, "My Agent");
         assert_eq!(parsed[0].command, "my-agent-cli");
+        assert_eq!(parsed[0].aliases, vec!["ma", "my\"agent"]);
     }
 }

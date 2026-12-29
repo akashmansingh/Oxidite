@@ -29,7 +29,7 @@ pub fn tmux_command(session_id: &str) -> String {
 fn tmux_or_fallback_shell_command(session_id: &str) -> String {
     let name = format!("oxidite-{session_id}");
     format!(
-        "if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s {name}; else printf '\\r\\n[oxidite] Warning: tmux is not installed on this host (no persistence on disconnect).\\r\\n'; exec \"${{SHELL:-sh}}\" -l; fi"
+        "/bin/sh -c 'if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s {name}; else printf \"\\r\\n[oxidite] Warning: tmux is not installed on this host (no persistence on disconnect).\\r\\n\"; exec \"${{SHELL:-/bin/sh}}\" -l; fi'"
     )
 }
 
@@ -190,6 +190,14 @@ pub struct SshBackend {
     resize_tx: Option<watch::Sender<TermSize>>,
     kill_tx: Option<oneshot::Sender<()>>,
     pub killed: bool,
+}
+
+impl Drop for SshBackend {
+    fn drop(&mut self) {
+        if let Some(kill_tx) = self.kill_tx.take() {
+            let _ = kill_tx.send(());
+        }
+    }
 }
 
 impl SshBackend {
@@ -356,7 +364,7 @@ async fn establish_ssh_channel(
 
     let client_cfg = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(config.keepalive_interval_secs.max(1))),
-        keepalive_max: config.keepalive_max_misses.max(1) as usize,
+        keepalive_max: config.keepalive_max_misses.saturating_sub(1) as usize,
         inactivity_timeout: None,
         nodelay: true,
         ..Default::default()
@@ -371,7 +379,21 @@ async fn establish_ssh_channel(
         hostkey_error: hostkey_error.clone(),
     };
 
-    // Wait longer when a human might inspect a TOFU prompt during KEX.
+    let tcp = tokio::time::timeout(
+        SSH_RPC_TIMEOUT,
+        tokio::net::TcpStream::connect((&*config.host, config.port)),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "Timed out connecting to SSH server {}:{}",
+            config.host, config.port
+        )
+    })?
+    .map_err(|e| format!("SSH connection failed: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+
+    // Wait longer only during handshake/TOFU when a human may respond to prompts.
     let kex_timeout = if allow_tofu_prompt {
         Duration::from_secs(135)
     } else {
@@ -380,12 +402,12 @@ async fn establish_ssh_channel(
 
     let connect_res = tokio::time::timeout(
         kex_timeout,
-        client::connect(client_cfg, (&*config.host, config.port), handler),
+        client::connect_stream(client_cfg, tcp, handler),
     )
     .await
     .map_err(|_| {
         format!(
-            "Timed out connecting to SSH server {}:{}",
+            "Timed out authenticating with SSH server {}:{}",
             config.host, config.port
         )
     })?;
@@ -596,12 +618,19 @@ async fn run_ssh_pump(
 ) {
     const MAX_RECONNECT_ATTEMPTS: u32 = 5;
     let mut tmux_missing = false;
+    let mut marker_tail: Vec<u8> = Vec::new();
+    let keepalive_secs = config.keepalive_interval_secs.max(1);
 
     loop {
         let mut exit_code: Option<i32> = None;
         let mut clean_exit = false;
         let mut killed = false;
         let mut pending_out: Option<BackendEvent> = None;
+        let mut last_channel_activity = tokio::time::Instant::now();
+        let mut degraded_emitted = false;
+        let mut quiet_tick = tokio::time::interval(Duration::from_secs(keepalive_secs));
+        quiet_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        quiet_tick.tick().await;
 
         loop {
             tokio::select! {
@@ -615,12 +644,24 @@ async fn run_ssh_pump(
                     .await;
                     break;
                 }
+                _ = quiet_tick.tick(), if !degraded_emitted => {
+                    if last_channel_activity.elapsed()
+                        >= Duration::from_secs(keepalive_secs.saturating_mul(2))
+                    {
+                        degraded_emitted = true;
+                        let _ = out_tx.try_send(BackendEvent::State(SessionState::Degraded));
+                    }
+                }
                 Ok(permit) = out_tx.reserve(), if pending_out.is_some() => {
                     if let Some(ev) = pending_out.take() {
                         permit.send(ev);
                     }
                 }
-                Some(bytes) = in_rx.recv() => {
+                maybe_bytes = in_rx.recv() => {
+                    let Some(bytes) = maybe_bytes else {
+                        killed = true;
+                        break;
+                    };
                     match tokio::time::timeout(SSH_RPC_TIMEOUT, channel.data(&bytes[..])).await {
                         Ok(Ok(())) => {}
                         _ => break,
@@ -640,15 +681,26 @@ async fn run_ssh_pump(
                     .await;
                 }
                 msg = channel.wait(), if pending_out.is_none() => {
+                    last_channel_activity = tokio::time::Instant::now();
+                    if degraded_emitted {
+                        degraded_emitted = false;
+                        let _ = out_tx.try_send(BackendEvent::State(SessionState::Running));
+                    }
                     match msg {
                         Some(ChannelMsg::Data { data }) => {
                             let bytes = data.to_vec();
-                            if !tmux_missing
-                                && bytes
+                            if !tmux_missing {
+                                marker_tail.extend_from_slice(&bytes);
+                                if marker_tail
                                     .windows(TMUX_MISSING_MARKER.len())
                                     .any(|w| w == TMUX_MISSING_MARKER)
-                            {
-                                tmux_missing = true;
+                                {
+                                    tmux_missing = true;
+                                    marker_tail.clear();
+                                } else if marker_tail.len() > TMUX_MISSING_MARKER.len() {
+                                    let keep = marker_tail.len() - TMUX_MISSING_MARKER.len();
+                                    marker_tail.drain(..keep);
+                                }
                             }
                             if let Err(err) = out_tx.try_send(BackendEvent::Output(bytes)) {
                                 match err {
@@ -661,8 +713,22 @@ async fn run_ssh_pump(
                             }
                         }
                         Some(ChannelMsg::ExtendedData { data, .. }) => {
+                            let bytes = data.to_vec();
+                            if !tmux_missing {
+                                marker_tail.extend_from_slice(&bytes);
+                                if marker_tail
+                                    .windows(TMUX_MISSING_MARKER.len())
+                                    .any(|w| w == TMUX_MISSING_MARKER)
+                                {
+                                    tmux_missing = true;
+                                    marker_tail.clear();
+                                } else if marker_tail.len() > TMUX_MISSING_MARKER.len() {
+                                    let keep = marker_tail.len() - TMUX_MISSING_MARKER.len();
+                                    marker_tail.drain(..keep);
+                                }
+                            }
                             if let Err(err) =
-                                out_tx.try_send(BackendEvent::Output(data.to_vec()))
+                                out_tx.try_send(BackendEvent::Output(bytes))
                             {
                                 match err {
                                     mpsc::error::TrySendError::Full(ev) => pending_out = Some(ev),
@@ -681,13 +747,14 @@ async fn run_ssh_pump(
                             exit_code = Some(-1);
                             clean_exit = true;
                         }
-                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
+                        // RFC 4254 delivers ExitStatus after Eof and before Close; wait for Close.
+                        Some(ChannelMsg::Eof) => {}
+                        Some(ChannelMsg::Close) | None => {
                             if exit_code.is_some() {
                                 clean_exit = true;
                             }
                             break;
                         }
-                        None => break,
                         _ => {}
                     }
                 }
@@ -695,7 +762,7 @@ async fn run_ssh_pump(
         }
 
         if let Some(ev) = pending_out.take() {
-            let _ = tokio::time::timeout(Duration::from_millis(250), out_tx.send(ev)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), out_tx.send(ev)).await;
         }
 
         if killed {
@@ -717,12 +784,15 @@ async fn run_ssh_pump(
             break;
         }
 
-        let _ = out_tx
-            .send(BackendEvent::State(SessionState::Degraded))
-            .await;
+        if !degraded_emitted {
+            let _ = out_tx
+                .send(BackendEvent::State(SessionState::Degraded))
+                .await;
+        }
 
         let policy = ReconnectPolicy::default();
         let mut reconnected = None;
+        let mut fatal_reconnect_err: Option<String> = None;
 
         for attempt in 1..=MAX_RECONNECT_ATTEMPTS {
             let _ = out_tx
@@ -744,9 +814,21 @@ async fn run_ssh_pump(
                     break;
                 }
                 res = establish_ssh_channel(session_id, &config, size, &known_hosts, None, false) => {
-                    if let Ok((new_handle, new_channel)) = res {
-                        reconnected = Some((new_handle, new_channel));
-                        break;
+                    match res {
+                        Ok((new_handle, new_channel)) => {
+                            reconnected = Some((new_handle, new_channel));
+                            break;
+                        }
+                        Err(err)
+                            if err.contains("Host key")
+                                || err.contains("Untrusted host key")
+                                || err.contains("authentication failed")
+                                || err.contains("Interactive prompts cannot be relayed") =>
+                        {
+                            fatal_reconnect_err = Some(err);
+                            break;
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -766,10 +848,11 @@ async fn run_ssh_pump(
                 .send(BackendEvent::State(SessionState::Running))
                 .await;
         } else {
+            let reason = fatal_reconnect_err.unwrap_or_else(|| {
+                format!("SSH reconnect failed after {MAX_RECONNECT_ATTEMPTS} attempts")
+            });
             let _ = out_tx
-                .send(BackendEvent::State(SessionState::Failed {
-                    reason: format!("SSH reconnect failed after {MAX_RECONNECT_ATTEMPTS} attempts"),
-                }))
+                .send(BackendEvent::State(SessionState::Failed { reason }))
                 .await;
             break;
         }
@@ -812,6 +895,7 @@ impl Backend for SshBackend {
 pub struct KnownHostsStore {
     hosts: Arc<RwLock<HashMap<String, String>>>,
     path: Option<Arc<PathBuf>>,
+    persist_lock: Arc<Mutex<()>>,
 }
 
 impl KnownHostsStore {
@@ -819,6 +903,7 @@ impl KnownHostsStore {
         Self {
             hosts: Arc::new(RwLock::new(HashMap::new())),
             path: None,
+            persist_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -840,6 +925,7 @@ impl KnownHostsStore {
         Self {
             hosts: Arc::new(RwLock::new(hosts)),
             path: Some(Arc::new(path)),
+            persist_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -864,6 +950,7 @@ impl KnownHostsStore {
         if clean_host.is_empty() || clean_fp.is_empty() {
             return;
         }
+        let _persist = self.persist_lock.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = {
             let mut hosts = self.hosts.write();
             hosts.insert(clean_host, clean_fp);
