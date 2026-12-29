@@ -130,5 +130,5 @@ docker compose -f deploy/docker-compose.yml up -d --build postgres gateway-1 gat
 
 ## Documentation & License
 
-- [Architecture](docs/architecture.md) · [Configuration](docs/config.md) · [Multi-Node Clustering](docs/multi-node.md) · [Changelog](docs/CHANGELOG.md)
+- [Architecture](docs/architecture.md) · [Configuration](docs/config.md) · [Multi-Node Clustering](docs/multi-node.md) · [Changelog](docs/CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 - Licensed under the [MIT License](LICENSE)
