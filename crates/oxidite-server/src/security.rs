@@ -377,11 +377,11 @@ fn is_sensitive_system_path(path: &std::path::Path) -> bool {
 /// Single colons in filenames are valid on POSIX filesystems and are only restricted on Windows.
 #[must_use]
 pub fn has_ntfs_ads(raw: &str) -> bool {
+    if raw.contains("::") {
+        return true;
+    }
     #[cfg(windows)]
     {
-        if raw.contains("::") {
-            return true;
-        }
         // Allow a single leading Windows drive letter colon (e.g. `C:\...`), reject any later `:`.
         let bytes = raw.as_bytes();
         let skip = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
@@ -393,7 +393,6 @@ pub fn has_ntfs_ads(raw: &str) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = raw;
         false
     }
 }

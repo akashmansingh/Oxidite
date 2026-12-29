@@ -63,7 +63,7 @@ mod imp {
     }
 
     fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
-        if fs::read(path).map(|old| old == bytes).unwrap_or(false) {
+        if fs::read(path).is_ok_and(|old| old == bytes) {
             return Ok(false);
         }
         if let Some(parent) = path.parent() {

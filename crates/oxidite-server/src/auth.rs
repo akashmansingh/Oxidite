@@ -190,8 +190,7 @@ impl UserStore {
             .unwrap_or_else(|p| p.into_inner());
         owners
             .get(&session_id)
-            .map(|owner| owner == user_id)
-            .unwrap_or(false)
+            .is_some_and(|owner| owner == user_id)
     }
 
     /// Removes session ownership upon termination.
