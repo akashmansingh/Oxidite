@@ -56,17 +56,23 @@ impl RunningGateway {
 ///
 /// When `bind_override` is `Some`, binds that address instead of `OXIDITE_HOST`/`OXIDITE_PORT`.
 fn default_oxidite_dir() -> PathBuf {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(|h| {
-            let dir = Path::new(&h).join(".oxidite");
-            let _ = std::fs::create_dir_all(&dir);
+    std::env::var("OXIDITE_DATA_DIR")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .ok_or(std::env::VarError::NotPresent)
+        .or_else(|_| {
+            std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOME"))
+                .map(|h| Path::new(&h).join(".oxidite"))
+        })
+        .inspect(|dir| {
+            let _ = std::fs::create_dir_all(dir);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
             }
-            dir
         })
         .unwrap_or_else(|_| PathBuf::from("."))
 }
@@ -363,7 +369,6 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
         }
     };
 
-    let static_dir = std::env::var("OXIDITE_WEB_DIR").unwrap_or_else(|_| "web/dist".into());
     let node_id = std::env::var("OXIDITE_NODE_ID")
         .ok()
         .map(|v| v.trim().to_string())
@@ -516,6 +521,15 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
     {
         security.ssh_key_dir = Some(std::path::PathBuf::from(ssh_dir.trim()));
     }
+    if let Ok(max_sess) = std::env::var("OXIDITE_MAX_SESSIONS_PER_USER")
+        && let Ok(parsed) = max_sess.trim().parse::<usize>()
+        && parsed >= 1
+    {
+        security.max_sessions_per_user = parsed.clamp(1, 4096);
+    } else if !security.is_non_loopback() {
+        // Loopback desktop usage permits unconstrained split panes and tabs cleanly.
+        security.max_sessions_per_user = 256;
+    }
     if security.is_non_loopback() && security.workspace_roots.is_empty() {
         tracing::warn!(
             "Gateway bound to non-loopback address without OXIDITE_WORKSPACE_ROOTS confinement; set OXIDITE_WORKSPACE_ROOTS to restrict host filesystem and Git access"
@@ -554,7 +568,24 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
         .with_idle_timeout(std::time::Duration::from_secs(idle_suspend_secs))
         .with_on_session_exit({
             let auth = auth.clone();
-            Arc::new(move |sid| auth.remove_session_owner(sid))
+            let pg_pool = devices.pg_pool().cloned();
+            let exit_node_id = node_id.clone();
+            Arc::new(move |sid| {
+                auth.remove_session_owner(sid);
+                if let Some(pool) = pg_pool.clone()
+                    && let Ok(rt) = tokio::runtime::Handle::try_current()
+                {
+                    let node = exit_node_id.clone();
+                    rt.spawn(async move {
+                        let _ = crate::cluster_adoption::mark_session_exited(
+                            &pool,
+                            &sid.to_string(),
+                            &node,
+                        )
+                        .await;
+                    });
+                }
+            })
         });
 
     let cluster = crate::cluster::ClusterConfig::from_env(&node_id)?.map(Arc::new);
@@ -565,7 +596,6 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
     let state = AppState {
         manager,
         token: token.clone(),
-        static_dir,
         known_hosts,
         security,
         auth,
@@ -651,17 +681,14 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
         let (merged_tx, merged_rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
             tokio::select! {
-                _ = shutdown_rx => {}
-                _ = admin_shutdown.notified() => {}
+                _ = shutdown_rx => { crate::trigger_graceful_shutdown(); }
+                _ = admin_shutdown.notified() => { crate::trigger_graceful_shutdown(); }
             }
             let _ = merged_tx.send(());
         });
 
         if let Some(ts_url) = detected_tailscale_url {
             println!("Remote URL (Private Tailscale HTTPS): {ts_url}");
-            println!(
-                "Open Oxidite Console -> Pair New Device (QR) (or run `oxidited pair`) for a 10-minute single-use phone QR code."
-            );
         }
         if let Some(cfg) = tls_config {
             tracing::info!("Oxidite session gateway listening on https://{bound_addr}");

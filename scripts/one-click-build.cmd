@@ -8,5 +8,5 @@ if errorlevel 1 (
     exit /b 1
 )
 echo.
-echo [DONE] Release build complete and Oxidite Console launched.
+echo [DONE] Release build complete and Oxidite launched.
 pause

@@ -24,24 +24,31 @@ const COMPLETE_RATE_LIMIT_MIN: u32 = 600;
 
 const POWERSHELL_BUILTINS: &[&str] = &[
     "cd",
-    "chdir",
     "ls",
-    "dir",
-    "pwd",
+    "git",
     "cat",
+    "grep",
+    "rg",
+    "find",
+    "fd",
+    "rm",
     "cp",
     "mv",
-    "rm",
     "mkdir",
-    "rmdir",
+    "touch",
+    "head",
+    "tail",
+    "pwd",
     "clear",
     "cls",
     "echo",
     "exit",
-    "git",
     "cargo",
     "rustc",
     "rustup",
+    "python",
+    "pip",
+    "uv",
     "bun",
     "bunx",
     "npm",
@@ -50,13 +57,33 @@ const POWERSHELL_BUILTINS: &[&str] = &[
     "yarn",
     "node",
     "deno",
+    "claude",
+    "codex",
+    "agy",
+    "devin",
+    "cursor-agent",
+    "ssh",
+    "scp",
+    "docker",
+    "kubectl",
+    "gh",
+    "curl",
+    "wget",
+    "vim",
+    "nvim",
+    "nano",
+    "less",
+    "code",
+    "make",
+    "cmake",
+    "go",
+    "chdir",
+    "dir",
+    "rmdir",
     "winget",
     "choco",
     "scoop",
-    "python",
-    "pip",
     "pipx",
-    "uv",
     "poetry",
     "dotnet",
     "mvn",
@@ -64,12 +91,6 @@ const POWERSHELL_BUILTINS: &[&str] = &[
     "composer",
     "bundle",
     "gem",
-    "docker",
-    "kubectl",
-    "code",
-    "curl",
-    "ssh",
-    "scp",
     "pushd",
     "popd",
     "sl",
@@ -109,8 +130,33 @@ const POWERSHELL_BUILTINS: &[&str] = &[
 ];
 
 const GIT_SUBCOMMANDS: &[&str] = &[
-    "status", "switch", "checkout", "branch", "commit", "diff", "log", "add", "restore", "fetch",
-    "pull", "push", "merge", "rebase", "stash", "show", "reset", "clone", "init", "tag",
+    "status",
+    "diff",
+    "add",
+    "commit",
+    "push",
+    "pull",
+    "checkout",
+    "switch",
+    "branch",
+    "log",
+    "stash",
+    "fetch",
+    "rebase",
+    "merge",
+    "restore",
+    "reset",
+    "show",
+    "clone",
+    "tag",
+    "init",
+    "cherry-pick",
+    "worktree",
+    "remote",
+];
+
+const CARGO_SUBCOMMANDS: &[&str] = &[
+    "build", "test", "run", "check", "clippy", "fmt", "update", "add", "bench", "doc", "clean",
 ];
 
 #[derive(Deserialize)]
@@ -160,8 +206,12 @@ fn parse_line_at_cursor(line: &str, cursor_chars: usize) -> ParsedLine {
     let mut i = 0;
     let bytes = slice.as_bytes();
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+        while i < slice.len() {
+            let ch = slice[i..].chars().next().unwrap_or(' ');
+            if !ch.is_whitespace() {
+                break;
+            }
+            i += ch.len_utf8();
         }
         if i >= bytes.len() {
             break;
@@ -184,7 +234,7 @@ fn parse_line_at_cursor(line: &str, cursor_chars: usize) -> ParsedLine {
         } else {
             while i < slice.len() {
                 let ch = slice[i..].chars().next().unwrap_or(' ');
-                if ch.is_ascii_whitespace() {
+                if ch.is_whitespace() {
                     break;
                 }
                 raw.push(ch);
@@ -194,10 +244,7 @@ fn parse_line_at_cursor(line: &str, cursor_chars: usize) -> ParsedLine {
         tokens.push((start_byte, i, raw, quote_char));
     }
 
-    let trailing_ws = slice
-        .chars()
-        .last()
-        .is_some_and(|c| c.is_ascii_whitespace());
+    let trailing_ws = slice.chars().last().is_some_and(char::is_whitespace);
 
     if slice.is_empty() || (trailing_ws && tokens.last().is_none_or(|t| t.1 < slice.len())) {
         let char_pos = slice.chars().count();
@@ -316,6 +363,9 @@ fn list_dir_entries(
 
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        if !typed_prefix.starts_with('.') && name.starts_with('.') {
+            continue;
+        }
         let name_lower = name.to_ascii_lowercase();
         let is_prefix = name_lower.starts_with(&prefix_lower);
         let is_sub = !is_prefix && prefix_lower.len() >= 2 && name_lower.contains(&prefix_lower);
@@ -551,17 +601,13 @@ fn complete_commands(prefix: &str) -> Vec<CompletionItem> {
     let mut seen_lower: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
 
-    // Prioritize curated shell builtins and common developer tools before full PATH scan
-    let mut builtin_matches: Vec<&str> = POWERSHELL_BUILTINS
-        .iter()
-        .copied()
-        .filter(|cmd| cmd.to_ascii_lowercase().starts_with(&lower))
-        .collect();
-    builtin_matches.sort_by_key(|c| (c.len(), c.to_ascii_lowercase()));
-
-    for cmd in builtin_matches {
+    // Prioritize curated shell builtins and common developer tools in frequency order
+    for &cmd in POWERSHELL_BUILTINS {
+        if out.len() >= MAX_CANDIDATES {
+            break;
+        }
         let lc = cmd.to_ascii_lowercase();
-        if seen_lower.insert(lc) {
+        if lc.starts_with(&lower) && seen_lower.insert(lc) {
             out.push(CompletionItem {
                 value: cmd.to_string(),
                 display: cmd.to_string(),
@@ -625,7 +671,28 @@ pub async fn complete_handler(
         .map(|v| v.to_ascii_lowercase())
         .unwrap_or_default();
 
-    // 1. Git subcommands and branches
+    // 1. Git & Cargo subcommands and branches
+    if verb == "cargo"
+        && parsed.prev_tokens.len() == 1
+        && !parsed.active_raw.contains(['/', '\\', '.'])
+    {
+        let lower = parsed.active_raw.to_ascii_lowercase();
+        let candidates = CARGO_SUBCOMMANDS
+            .iter()
+            .filter(|s| s.starts_with(&lower))
+            .take(MAX_CANDIDATES)
+            .map(|s| CompletionItem {
+                value: (*s).to_string(),
+                display: (*s).to_string(),
+                kind: "cmd".into(),
+            })
+            .collect();
+        return Ok(Json(CompleteResponse {
+            replace_start: parsed.replace_start,
+            replace_end: parsed.replace_end,
+            candidates,
+        }));
+    }
     if verb == "git" {
         if parsed.prev_tokens.len() == 1 && !parsed.active_raw.contains(['/', '\\', '.']) {
             let lower = parsed.active_raw.to_ascii_lowercase();
@@ -859,6 +926,34 @@ mod tests {
         // `..` resolves to `child` outside workspace_roots -> only the literal `..\` token remains, parent contents are NOT leaked
         let jailed_up = complete_filesystem_paths(&sub, &sec_jailed, "..", None, true);
         assert!(!jailed_up.iter().any(|c| c.display.contains("target_sub")));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn complete_commands_prioritizes_common_verbs_over_shorter_aliases() {
+        let g_items = complete_commands("g");
+        let values: Vec<&str> = g_items.iter().map(|c| c.value.as_str()).collect();
+        let git_pos = values.iter().position(|v| *v == "git").unwrap();
+        if let Some(gl_pos) = values.iter().position(|v| *v == "gl") {
+            assert!(git_pos < gl_pos, "expected git before gl: {values:?}");
+        }
+        assert!(GIT_SUBCOMMANDS.starts_with(&["status", "diff", "add", "commit", "push"]));
+    }
+
+    #[test]
+    fn list_dir_entries_hides_dotfiles_unless_dot_typed() {
+        let base = std::env::temp_dir().join(format!("oxidite-dot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".docker")).unwrap();
+        std::fs::create_dir_all(base.join("Desktop")).unwrap();
+
+        let no_dot = list_dir_entries(&base, "", "d", '/', None, true);
+        assert!(no_dot.iter().any(|c| c.value == "Desktop/"));
+        assert!(!no_dot.iter().any(|c| c.value == ".docker/"));
+
+        let with_dot = list_dir_entries(&base, "", ".d", '/', None, true);
+        assert!(with_dot.iter().any(|c| c.value == ".docker/"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

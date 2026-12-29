@@ -25,6 +25,14 @@ pub enum AgentKind {
     Devin,
     Cursor,
     Antigravity,
+    OpenCode,
+    Hermes,
+    Aider,
+    Cline,
+    Goose,
+    Amp,
+    Gemini,
+    Qwen,
 }
 
 impl AgentKind {
@@ -35,6 +43,14 @@ impl AgentKind {
             Self::Devin => "devin",
             Self::Cursor => "cursor",
             Self::Antigravity => "antigravity",
+            Self::OpenCode => "opencode",
+            Self::Hermes => "hermes",
+            Self::Aider => "aider",
+            Self::Cline => "cline",
+            Self::Goose => "goose",
+            Self::Amp => "amp",
+            Self::Gemini => "gemini",
+            Self::Qwen => "qwen",
         }
     }
 
@@ -45,6 +61,14 @@ impl AgentKind {
             Self::Devin => "Devin",
             Self::Cursor => "Cursor",
             Self::Antigravity => "Antigravity",
+            Self::OpenCode => "OpenCode",
+            Self::Hermes => "Hermes Agent",
+            Self::Aider => "Aider",
+            Self::Cline => "Cline",
+            Self::Goose => "Goose",
+            Self::Amp => "Amp",
+            Self::Gemini => "Gemini CLI",
+            Self::Qwen => "Qwen Code",
         }
     }
 }
@@ -134,37 +158,78 @@ fn match_token(base_lower: &str) -> Option<AgentKind> {
         // Plain `cursor` is the IDE launcher, not the agent CLI: only `cursor-agent` counts.
         "cursor-agent" => Some(AgentKind::Cursor),
         "antigravity" | "agy" => Some(AgentKind::Antigravity),
+        "opencode" => Some(AgentKind::OpenCode),
+        "hermes" | "hermes-agent" => Some(AgentKind::Hermes),
+        "aider" | "aider-ce" => Some(AgentKind::Aider),
+        "cline" | "cline-cli" => Some(AgentKind::Cline),
+        "goose" => Some(AgentKind::Goose),
+        "amp" => Some(AgentKind::Amp),
+        "gemini" => Some(AgentKind::Gemini),
+        "qwen" => Some(AgentKind::Qwen),
         _ => None,
     }
+}
+
+fn has_script_segment(norm_lower: &str, name: &str) -> bool {
+    let base = norm_lower.rsplit('/').next().unwrap_or(norm_lower);
+    let stem = base
+        .strip_suffix(".js")
+        .or_else(|| base.strip_suffix(".mjs"))
+        .or_else(|| base.strip_suffix(".cjs"))
+        .or_else(|| base.strip_suffix(".ts"))
+        .or_else(|| base.strip_suffix(".py"))
+        .unwrap_or(base);
+    if stem == name {
+        return true;
+    }
+    norm_lower.split('/').any(|seg| seg == name)
 }
 
 fn match_script_path(argv1: &str) -> Option<AgentKind> {
     let lower = argv1.trim().trim_matches('"').to_ascii_lowercase();
     let norm = lower.replace('\\', "/");
 
-    if norm.contains("@openai/codex")
-        || norm.ends_with("/codex")
-        || norm.ends_with("/codex.js")
-        || norm.ends_with("/codex.mjs")
-    {
+    if norm.contains("@openai/codex") || has_script_segment(&norm, "codex") {
         return Some(AgentKind::Codex);
     }
     if norm.contains("@anthropic-ai/claude-code")
-        || norm.contains("/claude-code/")
-        || norm.ends_with("/claude.js")
-        || norm.ends_with("/claude.mjs")
-        || norm.ends_with("/claude")
+        || has_script_segment(&norm, "claude-code")
+        || has_script_segment(&norm, "claude")
     {
         return Some(AgentKind::ClaudeCode);
     }
-    if norm.contains("/devin/") || norm.ends_with("/devin") || norm.ends_with("/devin.js") {
+    if has_script_segment(&norm, "devin") {
         return Some(AgentKind::Devin);
     }
     if norm.contains("cursor-agent") {
         return Some(AgentKind::Cursor);
     }
-    if norm.contains("/antigravity/") || norm.ends_with("/antigravity") || norm.ends_with("/agy") {
+    if has_script_segment(&norm, "antigravity") || has_script_segment(&norm, "agy") {
         return Some(AgentKind::Antigravity);
+    }
+    if norm.contains("@opencode/")
+        || has_script_segment(&norm, "opencode")
+        || has_script_segment(&norm, "opencode-ai")
+    {
+        return Some(AgentKind::OpenCode);
+    }
+    if has_script_segment(&norm, "hermes") || has_script_segment(&norm, "hermes-agent") {
+        return Some(AgentKind::Hermes);
+    }
+    if has_script_segment(&norm, "aider")
+        || has_script_segment(&norm, "aider_chat")
+        || has_script_segment(&norm, "aider-chat")
+    {
+        return Some(AgentKind::Aider);
+    }
+    if norm.contains("@cline/") || has_script_segment(&norm, "cline") {
+        return Some(AgentKind::Cline);
+    }
+    if norm.contains("gemini-cli") || has_script_segment(&norm, "gemini") {
+        return Some(AgentKind::Gemini);
+    }
+    if norm.contains("qwen-code") || has_script_segment(&norm, "qwen") {
+        return Some(AgentKind::Qwen);
     }
     None
 }
@@ -224,6 +289,18 @@ fn match_title(title: &str) -> Option<AgentKind> {
     }
     if lower.contains("cursor agent") || lower == "cursor" {
         return Some(AgentKind::Cursor);
+    }
+    if title_matches_cli_label(&lower, "opencode", &["opencode"]) {
+        return Some(AgentKind::OpenCode);
+    }
+    if title_matches_cli_label(&lower, "hermes", &["hermes agent"]) {
+        return Some(AgentKind::Hermes);
+    }
+    if title_matches_cli_label(&lower, "aider", &["aider"]) {
+        return Some(AgentKind::Aider);
+    }
+    if title_matches_cli_label(&lower, "cline", &["cline"]) {
+        return Some(AgentKind::Cline);
     }
     None
 }
@@ -321,10 +398,10 @@ pub fn extract_first_two_args(cmdline: &str) -> (Option<String>, Option<String>)
 }
 
 #[derive(Debug, Clone)]
-struct ProcNode {
+pub(crate) struct ProcNode {
     pid: u32,
     ppid: u32,
-    exe_name: String,
+    pub(crate) exe_name: String,
     #[cfg_attr(not(unix), allow(dead_code))]
     start_time: Option<u64>,
 }
@@ -343,7 +420,7 @@ pub struct ProcessProbeCache {
 
 impl Default for ProcessProbeCache {
     fn default() -> Self {
-        Self::new(Duration::from_secs(2))
+        Self::new(Duration::from_millis(300))
     }
 }
 
@@ -408,7 +485,72 @@ impl ProcessProbeCache {
         }
     }
 
-    fn descendants_of(&self, root_pid: u32) -> Vec<ProcNode> {
+    /// Dynamic detection returning `(id, label)` for built-in agents OR custom user-configured
+    /// agents from `~/.oxidite/agents.json` / `OXIDITE_AGENT_CLIS`.
+    pub fn detect_for_shell_dynamic(
+        &self,
+        shell_pid: u32,
+        osc_title: Option<&str>,
+    ) -> Option<(String, String)> {
+        if let Some(kind) = self.detect_for_shell(shell_pid, osc_title) {
+            return Some((kind.id().to_string(), kind.label().to_string()));
+        }
+        let custom = crate::env_discover::load_custom_agents();
+        if custom.is_empty() {
+            return None;
+        }
+        let descendants = self.descendants_of(shell_pid);
+        for node in descendants {
+            let base = basename_lower(&node.exe_name);
+            let stem = base
+                .strip_suffix(".exe")
+                .or_else(|| base.strip_suffix(".cmd"))
+                .or_else(|| base.strip_suffix(".ps1"))
+                .unwrap_or(&base);
+            let matches_custom = |candidate: &str| -> Option<(String, String)> {
+                let c_base = basename_lower(candidate);
+                let c_stem = c_base
+                    .strip_suffix(".exe")
+                    .or_else(|| c_base.strip_suffix(".cmd"))
+                    .or_else(|| c_base.strip_suffix(".ps1"))
+                    .unwrap_or(&c_base);
+                custom
+                    .iter()
+                    .find(|c| {
+                        c.id.eq_ignore_ascii_case(c_stem)
+                            || c.command.eq_ignore_ascii_case(c_stem)
+                            || c.aliases.iter().any(|a| a == c_stem)
+                    })
+                    .map(|hit| {
+                        let lbl = if hit.label.trim().is_empty() {
+                            hit.id.clone()
+                        } else {
+                            hit.label.clone()
+                        };
+                        (hit.id.clone(), lbl)
+                    })
+            };
+            if let Some(found) = matches_custom(stem) {
+                return Some(found);
+            }
+            if is_runtime_wrapper(&base)
+                && let Some((mut a0, mut a1)) = read_process_argv01(node.pid)
+            {
+                let found = a0
+                    .as_deref()
+                    .and_then(matches_custom)
+                    .or_else(|| a1.as_deref().and_then(matches_custom));
+                a0.zeroize();
+                a1.zeroize();
+                if let Some(found) = found {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn descendants_of(&self, root_pid: u32) -> Vec<ProcNode> {
         let mut guard = self
             .cache
             .lock()
@@ -927,7 +1069,7 @@ mod tests {
             detect_agent_from_argv_and_title(
                 Some(r"C:\Program Files\nodejs\node.exe"),
                 Some(
-                    r"C:\Users\akash\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js"
+                    r"C:\Users\dev\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js"
                 ),
                 None,
             ),
@@ -936,7 +1078,7 @@ mod tests {
         assert_eq!(
             detect_agent_from_argv_and_title(
                 Some("node.exe"),
-                Some(r"C:\Users\akash\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js"),
+                Some(r"C:\Users\dev\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js"),
                 None,
             ),
             Some(AgentKind::Codex)
@@ -1125,5 +1267,25 @@ mod tests {
         assert_eq!(nodes[2].pid, 206);
         assert_eq!(nodes[2].ppid, 205);
         assert_eq!(nodes[2].exe_name, "claude");
+    }
+
+    #[test]
+    fn ordinary_scripts_are_not_misdetected_as_coding_agents() {
+        assert_eq!(
+            detect_agent_from_argv_and_title(Some("python3"), Some("decline.py"), None),
+            None
+        );
+        assert_eq!(
+            detect_agent_from_argv_and_title(Some("node"), Some("/work/my-raider-tool.js"), None),
+            None
+        );
+        assert_eq!(
+            detect_agent_from_argv_and_title(Some("node"), Some("/work/@cline/cli/cline.js"), None),
+            Some(AgentKind::Cline)
+        );
+        assert_eq!(
+            detect_agent_from_argv_and_title(Some("python3"), Some("/opt/aider/aider.py"), None),
+            Some(AgentKind::Aider)
+        );
     }
 }

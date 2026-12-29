@@ -62,6 +62,21 @@ impl Default for Modes {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressKind {
+    Normal,
+    Error,
+    Indeterminate,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub kind: ProgressKind,
+    /// `0..=100`; meaningless while indeterminate.
+    pub percent: u8,
+}
+
 /// Full terminal state owning grid storage, alternate buffer, modes, and title.
 #[derive(Debug, Clone)]
 pub struct Terminal {
@@ -83,6 +98,13 @@ pub struct Terminal {
     pub cwd: Option<std::path::PathBuf>,
     /// Number of bell events received.
     pub bell_count: u64,
+    /// Progress last reported through `OSC 9;4`, until cleared or the next prompt.
+    pub progress: Option<Progress>,
+    /// The latest `$EDITOR` request as `(nonce, path)`, and how many have arrived.
+    pub editor_request: Option<(String, String)>,
+    pub editor_requests: u64,
+    /// Commands that started (`OSC 133 ; C`) and then finished (`OSC 133 ; D`).
+    pub commands_finished: u64,
     /// Flags marking which visible rows need redrawing.
     pub dirty_rows: Vec<bool>,
     /// Whether the cursor is currently configured to blink.
@@ -97,6 +119,7 @@ pub struct Terminal {
     pub current_hyperlink: Option<String>,
     /// Active OSC 8 hyperlink ID registered in the active grid.
     pub current_hyperlink_id: u16,
+    last_printed_char: Option<char>,
 }
 
 /// Current execution state of the shell command cycle (`OSC 133`).
@@ -157,6 +180,10 @@ impl Terminal {
             attrs: Attrs::empty(),
             cwd: None,
             bell_count: 0,
+            progress: None,
+            editor_request: None,
+            editor_requests: 0,
+            commands_finished: 0,
             dirty_rows: vec![true; actual_rows],
             cursor_blinking: true,
             command_state: CommandState::default(),
@@ -164,6 +191,7 @@ impl Terminal {
             active_command: None,
             current_hyperlink: None,
             current_hyperlink_id: 0,
+            last_printed_char: None,
         }
     }
 
@@ -285,6 +313,7 @@ impl Terminal {
 impl Handler for Terminal {
     /// Writes a printable character at the cursor using active colors and styles.
     fn print(&mut self, c: char) {
+        self.last_printed_char = Some(c);
         let prev_row = self.grid.cursor.row;
         self.grid.put_char_with_link(
             c,
@@ -416,6 +445,44 @@ impl Handler for Terminal {
         }
     }
 
+    fn editor_request(&mut self, nonce: &str, path: &str) {
+        // The nonce becomes part of a file name, so it is strictly validated.
+        let valid_nonce =
+            (8..=32).contains(&nonce.len()) && nonce.bytes().all(|b| b.is_ascii_alphanumeric());
+        if valid_nonce
+            && !path.is_empty()
+            && path.len() <= 4096
+            && !path.chars().any(char::is_control)
+            // Bidirectional overrides would make the path read as something else when shown.
+            && !path
+                .chars()
+                .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        {
+            self.editor_request = Some((nonce.to_string(), path.to_string()));
+            self.editor_requests = self.editor_requests.wrapping_add(1);
+        }
+    }
+
+    fn set_progress(&mut self, state: u8, percent: u8) {
+        let kind = match state {
+            1 => ProgressKind::Normal,
+            2 => ProgressKind::Error,
+            3 => ProgressKind::Indeterminate,
+            4 => ProgressKind::Paused,
+            _ => {
+                self.progress = None;
+                return;
+            }
+        };
+        // Error and pause reports may omit the value; keep what was last shown.
+        let keeps_last = matches!(kind, ProgressKind::Error | ProgressKind::Paused);
+        let percent = match self.progress {
+            Some(last) if keeps_last && percent == 0 => last.percent,
+            _ => percent,
+        };
+        self.progress = Some(Progress { kind, percent });
+    }
+
     /// Sets the current working directory from an OSC 7 or OSC 9;9 sequence.
     ///
     /// Security: Rejects remote `file://<remote-host>/...` URIs and UNC paths (`\\...`, `//...`)
@@ -464,7 +531,7 @@ impl Handler for Terminal {
             return;
         }
         let p = std::path::PathBuf::from(path_str);
-        if p.is_absolute() && p.is_dir() {
+        if p.is_absolute() || path_str.starts_with('/') {
             self.cwd = Some(p);
         }
     }
@@ -532,9 +599,44 @@ impl Handler for Terminal {
         self.mark_row_dirty(self.grid.cursor.row);
     }
 
+    fn move_cursor_to_col(&mut self, col: usize) {
+        let row = self.grid.cursor.row;
+        self.grid.move_cursor_to(row, col);
+        self.mark_row_dirty(row);
+    }
+
+    fn move_cursor_to_row(&mut self, row: usize) {
+        let prev = self.grid.cursor.row;
+        let col = self.grid.cursor.col;
+        self.grid.move_cursor_to(row, col);
+        self.mark_row_dirty(prev);
+        self.mark_row_dirty(self.grid.cursor.row);
+    }
+
+    fn repeat_last_char(&mut self, count: usize) {
+        let Some(c) = self.last_printed_char else {
+            return;
+        };
+        let cap = self.grid.cols.saturating_mul(self.grid.rows);
+        for _ in 0..count.min(cap) {
+            let prev_row = self.grid.cursor.row;
+            self.grid.put_char_with_link(
+                c,
+                self.fg,
+                self.bg,
+                self.attrs,
+                self.modes.autowrap,
+                self.current_hyperlink_id,
+            );
+            self.mark_row_dirty(prev_row);
+            self.mark_row_dirty(self.grid.cursor.row);
+        }
+    }
+
     /// Marks the start of a command prompt (`OSC 133 ; A`).
     fn shell_prompt_start(&mut self) {
         const MAX_COMMAND_MARKERS: usize = 512;
+        self.progress = None;
         if let Some(mut prev) = self.active_command.take() {
             if prev.end_line.is_none() {
                 prev.end_line = Some(self.current_abs_line());
@@ -576,6 +678,9 @@ impl Handler for Terminal {
     /// Marks the completion of a command with an optional exit code (`OSC 133 ; D`).
     fn shell_command_finished(&mut self, exit_code: Option<i32>) {
         const MAX_COMMAND_MARKERS: usize = 512;
+        if self.command_state == CommandState::Executing {
+            self.commands_finished = self.commands_finished.wrapping_add(1);
+        }
         self.command_state = CommandState::None;
         let line = self.current_abs_line();
         if let Some(mut cmd) = self.active_command.take() {
@@ -969,5 +1074,149 @@ mod tests {
         let long_title = "A".repeat(2000);
         term.set_title(long_title);
         assert_eq!(term.title.chars().count(), 512);
+    }
+
+    #[test]
+    fn handles_cha_vpa_cnl_cpl_and_rep_csi_sequences() {
+        let mut term = Terminal::new(40, 10);
+        let mut parser = crate::parser::Parser::new();
+
+        // CSI G (CHA) keeps word gaps intact; CSI b repeats '.' ; CSI d sets row
+        parser.advance(
+            &mut term,
+            b"Welcome\x1b[9Gto\x1b[12GClaude\x1b[19GCode\x1b[24G.\x1b[4b\x1b[3dLine3",
+        );
+
+        let r0: String = term
+            .grid
+            .row(0)
+            .unwrap()
+            .iter()
+            .take(28)
+            .map(|c| c.ch)
+            .collect();
+        assert_eq!(r0, "Welcome to Claude Code .....");
+
+        let r2: String = term
+            .grid
+            .row(2)
+            .unwrap()
+            .iter()
+            .skip(28)
+            .take(5)
+            .map(|c| c.ch)
+            .collect();
+        assert_eq!(r2, "Line3");
+
+        parser.advance(&mut term, b"\x1b[2ENext\x1b[1FPrev");
+        let r4: String = term
+            .grid
+            .row(4)
+            .unwrap()
+            .iter()
+            .take(4)
+            .map(|c| c.ch)
+            .collect();
+        assert_eq!(r4, "Next");
+        let r3: String = term
+            .grid
+            .row(3)
+            .unwrap()
+            .iter()
+            .take(4)
+            .map(|c| c.ch)
+            .collect();
+        assert_eq!(r3, "Prev");
+    }
+
+    #[test]
+    fn osc_9_4_progress_is_set_and_cleared() {
+        let mut term = Terminal::new(20, 5);
+        let mut parser = crate::parser::Parser::new();
+        parser.advance(&mut term, b"\x1b]9;4;1;40\x07");
+        assert_eq!(
+            term.progress,
+            Some(Progress {
+                kind: ProgressKind::Normal,
+                percent: 40
+            })
+        );
+        parser.advance(&mut term, b"\x1b]9;4;0\x07");
+        assert_eq!(term.progress, None);
+    }
+
+    #[test]
+    fn truecolor_survives_a_repaint_snapshot() {
+        let mut term = Terminal::new(20, 3);
+        let mut parser = crate::parser::Parser::new();
+        parser.advance(&mut term, b"\x1b[38;2;1;2;3;48;2;250;251;252mX");
+        parser.advance(&mut term, b"\x1b[0m\x1b[38:2::9:8:7;48;5;200mY");
+        let mut restored = Terminal::new(20, 3);
+        crate::parser::Parser::new()
+            .advance(&mut restored, &crate::snapshot::serialize_snapshot(&term));
+        for t in [&term, &restored] {
+            let row = t.grid.row(0).unwrap();
+            assert_eq!(row.cells[0].fg, crate::grid::Color::Rgb(1, 2, 3));
+            assert_eq!(row.cells[1].fg, crate::grid::Color::Rgb(9, 8, 7));
+            assert_eq!(row.cells[1].bg, crate::grid::Color::Indexed(200));
+        }
+    }
+
+    #[test]
+    fn underline_color_parameters_do_not_leak_into_other_attributes() {
+        let mut term = Terminal::new(20, 3);
+        let mut parser = crate::parser::Parser::new();
+        parser.advance(&mut term, b"\x1b[31m\x1b[58;2;0;0;0mA\x1b[58;5;1mB");
+        for cell in &term.grid.row(0).unwrap().cells[..2] {
+            assert_eq!(cell.fg, crate::grid::Color::Indexed(1));
+            assert_eq!(cell.attrs, Attrs::default());
+        }
+    }
+
+    #[test]
+    fn error_and_pause_without_a_percentage_keep_the_last_one() {
+        let mut term = Terminal::new(20, 3);
+        let mut parser = crate::parser::Parser::new();
+        parser.advance(&mut term, b"\x1b]9;4;1;60\x07\x1b]9;4;2\x07");
+        let p = term.progress.unwrap();
+        assert_eq!((p.kind, p.percent), (ProgressKind::Error, 60));
+        parser.advance(&mut term, b"\x1b]9;4;4;0\x07");
+        assert_eq!(term.progress.unwrap().percent, 60);
+        parser.advance(&mut term, b"\x1b]9;4;3\x07");
+        assert_eq!(term.progress.unwrap().kind, ProgressKind::Indeterminate);
+    }
+
+    #[test]
+    fn counts_only_commands_that_actually_started() {
+        let mut term = Terminal::new(20, 3);
+        let mut parser = crate::parser::Parser::new();
+        parser.advance(&mut term, b"\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;B\x07");
+        assert_eq!(term.commands_finished, 0);
+        parser.advance(
+            &mut term,
+            b"\x1b]133;C\x07out\x1b]133;D;0\x07\x1b]133;A\x07",
+        );
+        assert_eq!(term.commands_finished, 1);
+    }
+
+    #[test]
+    fn accepts_only_well_formed_editor_requests() {
+        let mut term = Terminal::new(20, 3);
+        let mut parser = crate::parser::Parser::new();
+        parser.advance(
+            &mut term,
+            b"\x1b]5522;edit;../../x;/a\x07\x1b]5522;edit;short;/a\x07",
+        );
+        assert_eq!(term.editor_requests, 0);
+        parser.advance(
+            &mut term,
+            "\x1b]5522;edit;abc12345;/w/\u{202e}txt.sh\x07".as_bytes(),
+        );
+        assert_eq!(term.editor_requests, 0);
+        parser.advance(&mut term, b"\x1b]5522;edit;abc12345;/w/a;b.txt\x07");
+        assert_eq!(
+            term.editor_request,
+            Some(("abc12345".into(), "/w/a;b.txt".into()))
+        );
     }
 }

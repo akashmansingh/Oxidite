@@ -229,6 +229,24 @@ impl Row {
             }
         }
     }
+
+    fn clear_wide_span_edges(&mut self, start: usize, end: usize) {
+        let len = self.cells.len();
+        if start >= len || start >= end {
+            return;
+        }
+        let end = end.min(len);
+        if start > 0 && self.cells[start].is_wide_continuation() {
+            self.cells[start - 1].reset();
+        }
+        if end < len
+            && end > 0
+            && self.cells[end - 1].is_wide_lead()
+            && self.cells[end].is_wide_continuation()
+        {
+            self.cells[end].reset();
+        }
+    }
 }
 
 impl std::ops::Deref for Row {
@@ -477,9 +495,10 @@ impl Grid {
         self.cols = new_cols;
         self.rows = new_rows;
 
-        // 3. Re-clamp cursor and reset wrap
+        // 3. Re-clamp cursor, display_offset, and reset wrap
         self.cursor.row = self.cursor.row.min(self.rows.saturating_sub(1));
         self.cursor.col = self.cursor.col.min(self.cols.saturating_sub(1));
+        self.display_offset = self.display_offset.min(self.scrollback.len());
         self.wrap_pending = false;
 
         if let Some(ref mut saved) = self.saved_cursor {
@@ -574,12 +593,14 @@ impl Grid {
 
         match mode {
             crate::handler::EraseMode::ToEnd => {
+                row.clear_wide_span_edges(col, self.cols);
                 for cell in &mut row.cells[col..] {
                     cell.reset();
                 }
             }
             crate::handler::EraseMode::ToStart => {
                 let end = (col + 1).min(self.cols);
+                row.clear_wide_span_edges(0, end);
                 for cell in &mut row.cells[..end] {
                     cell.reset();
                 }
@@ -598,6 +619,7 @@ impl Grid {
         match mode {
             crate::handler::EraseMode::ToEnd => {
                 // Erase from cursor to end of current line
+                self.visible_rows[cur_row].clear_wide_span_edges(cur_col, self.cols);
                 for cell in &mut self.visible_rows[cur_row].cells[cur_col..] {
                     cell.reset();
                 }
@@ -613,6 +635,7 @@ impl Grid {
                 }
                 // Erase from start of line through cursor
                 let end = (cur_col + 1).min(self.cols);
+                self.visible_rows[cur_row].clear_wide_span_edges(0, end);
                 for cell in &mut self.visible_rows[cur_row].cells[..end] {
                     cell.reset();
                 }
@@ -638,7 +661,9 @@ impl Grid {
         }
         let start = self.cursor.col.min(self.cols);
         let end = (start + count).min(self.cols);
-        for cell in &mut self.visible_rows[self.cursor.row].cells[start..end] {
+        let row = &mut self.visible_rows[self.cursor.row];
+        row.clear_wide_span_edges(start, end);
+        for cell in &mut row.cells[start..end] {
             cell.reset();
         }
     }
@@ -651,10 +676,19 @@ impl Grid {
         self.wrap_pending = false;
         let col = self.cursor.col;
         let row = &mut self.visible_rows[self.cursor.row];
+        if col > 0 && row.cells[col].is_wide_continuation() {
+            row.cells[col - 1].reset();
+            row.cells[col].reset();
+        }
         let count = count.min(self.cols - col);
         for _ in 0..count {
             row.cells.pop();
             row.cells.insert(col, Cell::empty());
+        }
+        if let Some(last) = row.cells.last_mut()
+            && last.is_wide_lead()
+        {
+            last.reset();
         }
     }
 
@@ -667,6 +701,7 @@ impl Grid {
         let col = self.cursor.col;
         let row = &mut self.visible_rows[self.cursor.row];
         let count = count.min(self.cols - col);
+        row.clear_wide_span_edges(col, col + count);
         for _ in 0..count {
             row.cells.remove(col);
             row.cells.push(Cell::empty());
@@ -727,12 +762,18 @@ impl Grid {
             self.reset_cell(row, col + 2);
         }
 
+        let stored_width = if char_width == 2 && col + 1 < self.cols {
+            2u8
+        } else {
+            1u8
+        };
+
         // Write the character
         if let Some(cell) = self.get_mut(row, col) {
-            *cell = Cell::with_hyperlink(c, fg, bg, attrs, char_width, hyperlink_id);
+            *cell = Cell::with_hyperlink(c, fg, bg, attrs, stored_width, hyperlink_id);
         }
 
-        if char_width == 2 {
+        if stored_width == 2 {
             if let Some(next) = self.get_mut(row, col + 1) {
                 *next = Cell::with_hyperlink(' ', fg, bg, attrs, 0, hyperlink_id);
             }
@@ -758,10 +799,16 @@ impl Grid {
     /// The parameters `top` and `bottom` are 0-indexed row boundaries.
     /// Resets the cursor to (0, 0) and clears pending wrap.
     pub fn set_scroll_region(&mut self, top: usize, bottom: usize) {
-        if top < bottom && bottom < self.rows {
+        let last_row = self.rows.saturating_sub(1);
+        let bottom = if bottom == 0 {
+            last_row
+        } else {
+            bottom.min(last_row)
+        };
+        if top < bottom {
             self.scroll_region = top..=bottom;
         } else {
-            self.scroll_region = 0..=(self.rows.saturating_sub(1));
+            self.scroll_region = 0..=last_row;
         }
         self.move_cursor_to(0, 0);
     }
@@ -1423,5 +1470,30 @@ mod tests {
         grid.scroll_to_top();
         assert_eq!(grid.display_offset(), 1);
         assert_eq!(grid.display_row(0).unwrap()[0].ch, '1');
+    }
+
+    #[test]
+    fn resize_clamps_display_offset_and_wide_erase_clears_halves() {
+        let mut grid = Grid::new(6, 2);
+        grid.put_char('a', Color::Default, Color::Default, Attrs::empty(), false);
+        grid.scroll_up(1);
+        grid.scroll_display(1);
+        assert_eq!(grid.display_offset(), 1);
+        // Expanding rows pops scrollback, so display_offset must re-clamp to 0.
+        grid.resize(6, 3);
+        assert_eq!(grid.display_offset(), 0);
+        assert!(grid.display_row(0).is_some());
+
+        // Erasing continuation half clears the lead half too.
+        grid.move_cursor_to(0, 0);
+        grid.put_char('語', Color::Default, Color::Default, Attrs::empty(), false);
+        grid.move_cursor_to(0, 1);
+        grid.erase_chars(1);
+        assert!(grid[0][0].is_empty());
+        assert!(grid[0][1].is_empty());
+
+        // Scroll region defaults and clamps Pb > rows.
+        grid.set_scroll_region(1, usize::MAX);
+        assert_eq!(grid.scroll_region, 1..=2);
     }
 }

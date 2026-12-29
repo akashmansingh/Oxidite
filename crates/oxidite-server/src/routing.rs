@@ -1,6 +1,6 @@
 //! Route classification and cache policy for gateway responses.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 /// A cache policy class independent of user or session identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,27 +55,6 @@ pub const fn cache_control(class: RouteClass) -> &'static str {
         RouteClass::Html | RouteClass::Static => "no-cache",
         RouteClass::Api | RouteClass::Metrics => "no-store",
     }
-}
-
-/// Resolves a static asset only when every path component is a normal non-hidden child.
-#[must_use]
-pub fn resolve_static_path(static_dir: &Path, request_path: &str) -> Option<PathBuf> {
-    if request_path.is_empty() || request_path.contains('\0') {
-        return None;
-    }
-    let relative = Path::new(request_path);
-    let mut has_component = false;
-    for component in relative.components() {
-        let Component::Normal(segment) = component else {
-            return None;
-        };
-        let s = segment.to_str()?;
-        if s.starts_with('.') && s != ".well-known" {
-            return None;
-        }
-        has_component = true;
-    }
-    has_component.then(|| static_dir.join(relative))
 }
 
 fn is_fingerprinted_asset(path: &str) -> bool {

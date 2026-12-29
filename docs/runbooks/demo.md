@@ -1,5 +1,8 @@
 # Golden Demo Runbook: Oxidite Platform
 
+> [!NOTE]
+> Written for the browser client, which has been removed. The server behaviour it describes still applies; do the "browser" steps with a client such as the `oxidite` app. These steps have not been re-run that way.
+
 This runbook guides evaluators and engineers through the complete Oxidite platform demonstration from initial launch through failure injection, live collaboration, and node failover.
 
 ---

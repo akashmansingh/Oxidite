@@ -37,7 +37,7 @@ pub enum Multiplexer {
     Tmux,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthSpec {
     Password(String),
     PublicKey {
@@ -47,10 +47,49 @@ pub enum AuthSpec {
     Interactive,
 }
 
+impl std::fmt::Debug for AuthSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Password(_) => f.debug_tuple("Password").field(&"[REDACTED]").finish(),
+            Self::PublicKey {
+                key_path,
+                passphrase,
+            } => f
+                .debug_struct("PublicKey")
+                .field("key_path", key_path)
+                .field("passphrase", &passphrase.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::Interactive => f.write_str("Interactive"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellCapability {
     pub id: String,
     pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellProfileInfo {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCliInfo {
+    pub id: String,
+    pub label: String,
+    pub command: String,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +105,8 @@ pub enum BackendSpec {
         auth: AuthSpec,
         multiplexer: Multiplexer,
     },
+    /// Unencrypted. Added last so older messages decode unchanged.
+    Telnet { host: String, port: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,22 +138,33 @@ impl SessionState {
                 Self::Running | Self::Failed { .. } | Self::Exited { .. }
             ) | (
                 Self::Running,
-                Self::Degraded | Self::Detached | Self::Exited { .. } | Self::Failed { .. },
+                Self::Degraded
+                    | Self::Reconnecting { .. }
+                    | Self::Detached
+                    | Self::Exited { .. }
+                    | Self::Failed { .. },
             ) | (
                 Self::Degraded,
                 Self::Running
                     | Self::Reconnecting { .. }
+                    | Self::Detached
                     | Self::Exited { .. }
                     | Self::Failed { .. },
             ) | (
                 Self::Reconnecting { .. },
                 Self::Running
+                    | Self::Degraded
                     | Self::Reconnecting { .. }
+                    | Self::Detached
                     | Self::Failed { .. }
                     | Self::Exited { .. },
             ) | (
                 Self::Detached,
-                Self::Running | Self::Exited { .. } | Self::Failed { .. }
+                Self::Running
+                    | Self::Degraded
+                    | Self::Reconnecting { .. }
+                    | Self::Exited { .. }
+                    | Self::Failed { .. },
             )
         )
     }
@@ -149,7 +201,7 @@ pub enum ErrorCode {
     InternalError,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
     Hello {
         protocol_version: u16,
@@ -186,6 +238,59 @@ pub enum ClientMsg {
     TakeoverWriter,
     Detach,
     Kill,
+}
+
+impl std::fmt::Debug for ClientMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hello {
+                protocol_version, ..
+            } => f
+                .debug_struct("Hello")
+                .field("protocol_version", protocol_version)
+                .field("token", &"[REDACTED]")
+                .finish(),
+            Self::Create { backend, size } => f
+                .debug_struct("Create")
+                .field("backend", backend)
+                .field("size", size)
+                .finish(),
+            Self::CreateWithId {
+                request_id,
+                backend,
+                size,
+            } => f
+                .debug_struct("CreateWithId")
+                .field("request_id", request_id)
+                .field("backend", backend)
+                .field("size", size)
+                .finish(),
+            Self::Attach {
+                session,
+                last_offset,
+                mode,
+            } => f
+                .debug_struct("Attach")
+                .field("session", session)
+                .field("last_offset", last_offset)
+                .field("mode", mode)
+                .finish(),
+            Self::Input(bytes) => write!(f, "Input([REDACTED {} bytes])", bytes.len()),
+            Self::Resize(size) => f.debug_tuple("Resize").field(size).finish(),
+            Self::Ack { offset } => f.debug_struct("Ack").field("offset", offset).finish(),
+            Self::HostKeyDecision { accept } => f
+                .debug_struct("HostKeyDecision")
+                .field("accept", accept)
+                .finish(),
+            Self::AuthResponse { answers } => {
+                write!(f, "AuthResponse([REDACTED {} answers])", answers.len())
+            }
+            Self::Ping { nonce } => f.debug_struct("Ping").field("nonce", nonce).finish(),
+            Self::TakeoverWriter => f.write_str("TakeoverWriter"),
+            Self::Detach => f.write_str("Detach"),
+            Self::Kill => f.write_str("Kill"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +433,22 @@ mod tests {
         // Terminal states cannot transition anywhere
         assert!(!s_exit.can_transition_to(&s1));
         assert!(!s_fail.can_transition_to(&s1));
+        assert!(s_det.can_transition_to(&s_deg));
+        assert!(s_det.can_transition_to(&s_rec));
+        assert!(s1.can_transition_to(&s_rec));
+    }
+
+    #[test]
+    fn test_debug_redacts_secrets() {
+        let auth = AuthSpec::Password("super-secret-pw".into());
+        assert!(!format!("{auth:?}").contains("super-secret-pw"));
+        let msg = ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token: "oxg_secret_token".into(),
+        };
+        assert!(!format!("{msg:?}").contains("oxg_secret_token"));
+        let inp = ClientMsg::Input(b"secret-keystrokes".to_vec());
+        assert!(!format!("{inp:?}").contains("secret-keystrokes"));
     }
 
     #[test]

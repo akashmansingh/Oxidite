@@ -78,7 +78,6 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -97,7 +96,7 @@ jobs:
           name: windows-release
           path: |
             dist/v${{ needs.meta.outputs.version }}/oxidited-windows-x64.exe
-            dist/v${{ needs.meta.outputs.version }}/oxidite-console-windows-x64.exe
+            dist/v${{ needs.meta.outputs.version }}/oxidite-windows-x64.exe
             dist/v${{ needs.meta.outputs.version }}/oxidite-${{ needs.meta.outputs.version }}-x64.msi
             dist/v${{ needs.meta.outputs.version }}/SHA256SUMS.windows.txt
 
@@ -116,20 +115,14 @@ jobs:
             libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libgl1-mesa-dev libegl1-mesa-dev libwayland-dev libssl-dev
 
-      - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build web assets
-        working-directory: web
-        run: |
-          bun install --frozen-lockfile
-          bun run build
 
-      - name: Build oxidited & oxidite-console release binaries
+      - name: Build oxidited & oxidite release binaries
         run: |
           cargo build --release --locked -p oxidite-server --bin oxidited
-          cargo build --release --locked -p oxidite-console --bin oxidite-console
+          cargo build --release --locked -p oxidite-app --bin oxidite
 
       - name: Package Debian (.deb) and portable .tar.gz
         run: bash packaging/linux/build-deb.sh "${{ needs.meta.outputs.version }}" amd64 dist/linux
@@ -158,20 +151,14 @@ jobs:
             libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libgl1-mesa-dev libegl1-mesa-dev libwayland-dev libssl-dev
 
-      - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build web assets
-        working-directory: web
-        run: |
-          bun install --frozen-lockfile
-          bun run build
 
-      - name: Build oxidited & oxidite-console release binaries (arm64)
+      - name: Build oxidited & oxidite release binaries (arm64)
         run: |
           cargo build --release --locked -p oxidite-server --bin oxidited
-          cargo build --release --locked -p oxidite-console --bin oxidite-console
+          cargo build --release --locked -p oxidite-app --bin oxidite
 
       - name: Package Debian (.deb) and portable .tar.gz (arm64)
         run: |
@@ -192,20 +179,14 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build web assets
-        working-directory: web
-        run: |
-          bun install --frozen-lockfile
-          bun run build
 
-      - name: Build oxidited & oxidite-console release binaries
+      - name: Build oxidited & oxidite release binaries
         run: |
           cargo build --release --locked -p oxidite-server --bin oxidited
-          cargo build --release --locked -p oxidite-console --bin oxidite-console
+          cargo build --release --locked -p oxidite-app --bin oxidite
 
       - name: Package macOS .app, .dmg & .tar.gz
         run: bash packaging/macos/build-dmg.sh "${{ needs.meta.outputs.version }}" arm64 dist/macos
@@ -215,6 +196,7 @@ jobs:
           name: macos-release
           path: |
             dist/macos/oxidite-*.dmg
+            dist/macos/oxidite-*.tar.gz
             dist/macos/SHA256SUMS.macos.txt
 
   publish:
@@ -277,18 +259,17 @@ jobs:
 
           ### Windows (\`oxidite-${VER}-x64.msi\`)
           1. Download and run \`oxidite-${VER}-x64.msi\` (no admin prompt required — installs to \`%LOCALAPPDATA%\Oxidite\bin\`).
-          2. Open **Oxidite Console** from the Start Menu and turn the **Gateway** switch ON.
-          3. Click **Launch Terminal** to open the browser terminal, or click **Enable Phone (QR)** to pair your phone over Tailscale.
+          2. Open **Oxidite** from the Start Menu or Desktop. It starts the local gateway for you.
 
-          ### macOS (\`oxidite-${TAG}-macos-arm64.dmg\`)
-          1. Open \`oxidite-${TAG}-macos-arm64.dmg\` and drag **Oxidite.app** to **Applications**.
-          2. Open **Oxidite** (on first launch, right-click -> **Open** if Gatekeeper prompts) and turn the **Gateway** switch ON.
-          3. Click **Launch Terminal** or **Enable Phone (QR)** to pair mobile devices.
+          ### macOS (\`oxidite-v${VER}-macos-arm64.dmg\`)
+          1. Open \`oxidite-v${VER}-macos-arm64.dmg\` and drag **Oxidite.app** to **Applications**.
+          2. Open **Oxidite** (on first launch, right-click -> **Open** if Gatekeeper prompts).
 
           ### Linux (\`oxidite_${VER}_amd64.deb\` / \`install.sh\`)
           1. Install with \`sudo apt install ./oxidite_${VER}_amd64.deb\` (or \`curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | bash\`).
-          2. Start \`oxidited\` (or launch **Oxidite Console** from your application menu).
-          3. Open \`http://127.0.0.1:3030\` in your browser and pair using your gateway token.
+          2. Run \`oxidite\` or open **Oxidite** from your application menu.
+
+          > This release has no browser or phone client. Use the desktop app.
           EOF
             if [ -n "$prev_tag" ]; then
               echo ""

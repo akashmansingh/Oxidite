@@ -36,6 +36,7 @@ pub struct UserStore {
     users: Arc<RwLock<HashMap<String, User>>>,
     tokens: Arc<RwLock<HashMap<String, SessionToken>>>,
     session_owners: Arc<RwLock<HashMap<SessionId, String>>>,
+    pending_creates: Arc<RwLock<HashMap<String, usize>>>,
 }
 
 impl UserStore {
@@ -71,7 +72,7 @@ impl UserStore {
         password: &str,
         role: UserRole,
     ) -> Result<User, String> {
-        let mut users = self.users.write().unwrap();
+        let mut users = self.users.write().unwrap_or_else(|p| p.into_inner());
         if users.contains_key(username) {
             return Err(format!("User '{username}' already exists"));
         }
@@ -89,7 +90,7 @@ impl UserStore {
     /// Authenticates a user by username and password synchronously (releases lock before Argon2).
     pub fn login(&self, username: &str, password: &str, ttl: Duration) -> Option<SessionToken> {
         let (user_id, password_hash) = {
-            let users = self.users.read().unwrap();
+            let users = self.users.read().unwrap_or_else(|p| p.into_inner());
             let user = users.get(username)?;
             (user.id.clone(), user.password_hash.clone())
         };
@@ -107,7 +108,7 @@ impl UserStore {
         ttl: Duration,
     ) -> Option<SessionToken> {
         let (user_id, password_hash) = {
-            let users = self.users.read().unwrap();
+            let users = self.users.read().unwrap_or_else(|p| p.into_inner());
             let user = users.get(&username)?;
             (user.id.clone(), user.password_hash.clone())
         };
@@ -135,7 +136,7 @@ impl UserStore {
             expires_at,
         };
 
-        let mut tokens = self.tokens.write().unwrap();
+        let mut tokens = self.tokens.write().unwrap_or_else(|p| p.into_inner());
         tokens.retain(|_, t| t.expires_at > now);
         if tokens.len() >= MAX_ACTIVE_TOKENS
             && let Some(oldest_key) = tokens
@@ -151,7 +152,7 @@ impl UserStore {
 
     /// Validates a bearer token, returning the user id if valid and unexpired.
     pub fn validate_token(&self, token: &str) -> Option<String> {
-        let tokens = self.tokens.read().unwrap();
+        let tokens = self.tokens.read().unwrap_or_else(|p| p.into_inner());
         if let Some(t) = tokens.get(token) {
             if t.expires_at > Instant::now() {
                 return Some(t.user_id.clone());
@@ -165,7 +166,7 @@ impl UserStore {
         if user_id == "admin" {
             return UserRole::Admin;
         }
-        let users = self.users.read().unwrap();
+        let users = self.users.read().unwrap_or_else(|p| p.into_inner());
         users
             .values()
             .find(|u| u.id == user_id)
@@ -177,40 +178,78 @@ impl UserStore {
     pub fn set_session_owner(&self, session_id: SessionId, user_id: &str) {
         self.session_owners
             .write()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .insert(session_id, user_id.to_string());
     }
 
     /// Checks if a user owns a given session.
     pub fn is_session_owner(&self, session_id: SessionId, user_id: &str) -> bool {
-        let owners = self.session_owners.read().unwrap();
+        let owners = self
+            .session_owners
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         owners
             .get(&session_id)
-            .map(|owner| owner == user_id)
-            .unwrap_or(false)
+            .is_some_and(|owner| owner == user_id)
     }
 
     /// Removes session ownership upon termination.
     pub fn remove_session_owner(&self, session_id: SessionId) {
-        self.session_owners.write().unwrap().remove(&session_id);
+        self.session_owners
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&session_id);
     }
 
     pub fn prune_expired_tokens(&self) {
         let now = Instant::now();
         self.tokens
             .write()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .retain(|_, t| t.expires_at > now);
     }
 
     /// Lists session IDs owned by a user.
     pub fn user_sessions(&self, user_id: &str) -> Vec<SessionId> {
-        let owners = self.session_owners.read().unwrap();
+        let owners = self
+            .session_owners
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         owners
             .iter()
             .filter(|(_, owner)| *owner == user_id)
             .map(|(sid, _)| *sid)
             .collect()
+    }
+
+    pub fn inc_pending_create(&self, user_id: &str) {
+        let mut pending = self
+            .pending_creates
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        *pending.entry(user_id.to_string()).or_insert(0) += 1;
+    }
+
+    pub fn dec_pending_create(&self, user_id: &str) {
+        let mut pending = self
+            .pending_creates
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = pending.get_mut(user_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pending.remove(user_id);
+            }
+        }
+    }
+
+    pub fn pending_creates_for(&self, user_id: &str) -> usize {
+        self.pending_creates
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(user_id)
+            .copied()
+            .unwrap_or(0)
     }
 }
 

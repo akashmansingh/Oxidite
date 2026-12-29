@@ -46,7 +46,7 @@ impl DeviceConnectionRegistry {
         connection_id: u64,
         close_tx: mpsc::Sender<()>,
     ) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.connections.len() >= self.max_connections {
             return false;
         }
@@ -70,7 +70,7 @@ impl DeviceConnectionRegistry {
     pub fn is_connected(&self, device_id: Uuid) -> bool {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .by_device
             .get(&device_id)
             .is_some_and(|ids| !ids.is_empty())
@@ -78,7 +78,7 @@ impl DeviceConnectionRegistry {
 
     /// Atomically unregisters a connection when it disconnects or terminates.
     pub fn unregister(&self, connection_id: u64) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(conn) = inner.connections.remove(&connection_id)
             && let Some(list) = inner.by_device.get_mut(&conn.device_id)
         {
@@ -92,7 +92,7 @@ impl DeviceConnectionRegistry {
     /// Atomically closes all active local connections associated with `device_id`.
     pub fn close_local(&self, device_id: Uuid) {
         let to_close: Vec<mpsc::Sender<()>> = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let conn_ids = inner.by_device.remove(&device_id).unwrap_or_default();
             conn_ids
                 .into_iter()
@@ -106,7 +106,7 @@ impl DeviceConnectionRegistry {
 
     /// Checks whether this connection has exceeded `max_age` since its last validation.
     pub fn requires_revalidation(&self, connection_id: u64, max_age: Duration) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         match inner.connections.get(&connection_id) {
             Some(conn) => conn.last_validated.elapsed() >= max_age,
             None => false,
@@ -115,7 +115,7 @@ impl DeviceConnectionRegistry {
 
     /// Updates the last validated timestamp for a connection.
     pub fn mark_validated(&self, connection_id: u64) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(conn) = inner.connections.get_mut(&connection_id) {
             conn.last_validated = Instant::now();
         }

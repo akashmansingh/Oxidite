@@ -1,5 +1,63 @@
 # Changelog
 
+## v0.5.0
+
+Native pure-Rust desktop release (`eframe` / `egui`) backed by the persistent `oxidited` session server, retiring the legacy browser UI and `oxidite-console`.
+
+- Fixed split-pane resize/clipping on Windows ConPTY & narrow splits, responsive Settings cards/dropdowns with zero overlap, crisp pixel-snapped vector Settings/Focus ribbon icons with full-compartment hover highlight, and clean vertical spacing around Git dock `Stage all`/`Fetch` controls.
+- Raised default loopback `max_sessions_per_user` to 256 (`OXIDITE_MAX_SESSIONS_PER_USER` configurable) and restored-pane cap to 128 so desktop multi-pane splitting is unconstrained while remote/non-loopback binds retain conservative limits.
+- Fixed WebSocket/UI correctness & hardening: chunked >64 KiB pastes (`16 KiB` frames), handshake input drop guard, `ProtocolMismatch` non-looping error exit, server rejection of Viewer `Resize` (`#32`) + interaction-gated resize (`#46`), bounded per-pane UI event backpressure (`#53`), suppressed GPU repaint timers while minimized/tray-hidden (`#54`), immediate structural layout persistence (`#55`), Find bar Enter/Shift+Enter/Escape (`#37`), stable block IDs for context menu & Find-within-block (`#42`, `#43`), POSIX `:` filenames allowed on non-Windows (`#34`), runtime-path-scoped agent detection (`#38`), and live session fallback for editor Save (`#40`).
+
+- Security: file names are quoted for the shell that receives them, and names it cannot take safely are refused.
+- Security: a program's request to open a file in the editor now shows the full path and waits for your approval.
+- Security: PowerShell panes on Windows no longer override your execution policy.
+- Fixed: quitting asks before discarding unsaved editor changes.
+- Fixed: `oxidite-edit` requests wait their turn instead of hanging when the editor is busy, and release the shell with Ctrl+C when a requested file or completion marker lies outside allowed gateway folders.
+- Fixed: the pull request panel refreshes after switching branches.
+- The branch list scrolls, "Stage all" is a split button like "Fetch", and the ribbon's "Cmd" and "?" buttons are gone (their shortcuts remain).
+- Sharper icons at every display scale.
+- Edit gateway files in a built-in editor with Markdown and CSV previews, and use it as your shell's `$EDITOR`.
+- Open files in Neovim, VS Code or OpenCode, and see their logos on tabs.
+- The Changes dock shows the branch's pull request and open issues, and can create a pull request (needs `gh`).
+- New icons for the Workspaces, Files and Devices buttons.
+- Copy from the terminal view as HTML, RTF or both, keeping colors.
+- Settings, pop-up questions and the top menus can be shown in Spanish, French or German.
+- New launches can open in the last used window, and `oxidite -e program` runs a program.
+- Linux: Oxidite can be set as the default terminal application.
+- The window can snap to whole character cells when resized.
+- Fixed: Chinese, Japanese and Korean input methods now work in the terminal view.
+- Every Settings page uses the same cards, switches and dropdowns, with "Save" and "Discard changes" at the bottom.
+- New "Startup" page: default profile, what opens at start, launch on sign-in, launch size, mode and position.
+- New interaction settings: rectangular selection (Alt+drag), word delimiters, a web search for the selection (`Ctrl+Shift+S`), colored selections, focus on hover, window opacity and `Ctrl+Tab` tab switching.
+- Oxidite now asks before closing several tabs or a split tab, and before pasting large or multi-line text into the shell.
+- Fixed: `Ctrl` + scroll now changes the font size, and double-click selects a word in the terminal view.
+- Settings has a searchable picker with hundreds of community ANSI and Base16 color schemes, and loads your own Base16 files.
+- Shortcuts are editable, including multi-key sequences such as `Ctrl+A` then `C` (Settings, "Actions").
+- Right-click a tab to rename, duplicate or color it, and to be notified when it finishes or prints.
+- Fixed: underline color sequences (`SGR 58`) no longer disturb text styling.
+- Windows shell menu now lists Developer Command Prompt and Developer PowerShell for each installed Visual Studio.
+- The active tab is marked by a bar under it; split tabs no longer draw their own underline.
+- Ctrl/Cmd+click opens URLs and IP addresses and shows file paths in the file manager; right-click paste is optional.
+- `Ctrl+Shift+I` types into every pane of a tab.
+- Background tabs show `OSC 9;4` progress and mark new output and bells.
+- Tabs and panes are reopened on the next start.
+- Command Prompt loads Clink when it is installed.
+- The composer now has the branch list, the changes chip, attach, find (which also searches command blocks) and, on Windows, voice typing. The split and changes buttons left the top bar, and the changes pane starts hidden.
+- Split panes always keep their composer, with thinner borders and scrollbars. A coding agent or full-screen program takes the whole pane until it exits.
+- Fixed: a text size or theme changed outside Settings is no longer lost at the next launch.
+- Telnet sessions (new session, "Telnet"). Telnet is not encrypted, and the dialog says so.
+- "Open in WinSCP" in the command palette for SSH panes, when WinSCP is installed (Windows). No password is passed.
+- Explorer "Open in Oxidite" menu on folders (installer and MSI), and `oxidite --cwd DIR`.
+- Portable mode: a `portable` file beside the program keeps all data in `data/` next to it.
+- Tabs can sit at the top, bottom, left or right (Settings, "Tab bar position").
+- A global hotkey shows or minimises the window, and quake mode docks it to a screen edge (Settings, "Global show/hide hotkey" and "Quake mode"). Both start off.
+- Optional translucent background on Windows (Mica or Acrylic) and macOS (vibrancy), applied after a restart.
+- The native `oxidite` app is now the client. It ships with `oxidited` in every installer and archive.
+- Removed the web client. `oxidited` no longer serves a browser UI, so there is no browser or phone access for now.
+- `Ctrl+K` goes to the shell again; the command palette is `Ctrl+Shift+P` (or `Cmd+K` on macOS).
+- Removed `oxidite-console`; installers delete the old binary and shortcuts.
+- Removed the Share dialog, phone QR pairing and `oxidited pair`, which only produced links for the web client.
+
 ## v0.4.0
 
 Fourth release. Replaces the Tauri launcher with a pure-Rust GPU `oxidite-console`, adds cross-OS attachments, worktrees, agent UX, and completes deep security & resource-bound hardening.

@@ -10,14 +10,14 @@ pub mod cluster_adoption;
 pub mod complete_api;
 pub mod device_connections;
 pub mod devices;
-pub mod embedded_web;
+pub mod files_api;
 pub mod git_api;
 pub mod git_network;
+pub mod github_api;
 pub mod lease_keeper;
 pub mod metrics;
 pub mod origin_guard;
 pub mod project_scan;
-pub mod qr;
 pub mod routing;
 pub mod runner;
 pub mod security;
@@ -49,9 +49,22 @@ fn process_probe_cache() -> &'static Arc<oxidite_pty::agent_detect::ProcessProbe
     PROBE.get_or_init(|| Arc::new(oxidite_pty::agent_detect::ProcessProbeCache::default()))
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static SHUTDOWN_TRIGGERED: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn graceful_shutdown_notify() -> &'static Arc<tokio::sync::Notify> {
     static SHUTDOWN: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
     SHUTDOWN.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+}
+
+pub(crate) fn trigger_graceful_shutdown() {
+    SHUTDOWN_TRIGGERED.store(true, Ordering::Release);
+    graceful_shutdown_notify().notify_waiters();
+}
+
+pub(crate) fn is_graceful_shutdown() -> bool {
+    SHUTDOWN_TRIGGERED.load(Ordering::Acquire)
 }
 
 pub(crate) fn origin_policy_for(state: &AppState) -> origin_guard::OriginPolicy {
@@ -120,7 +133,6 @@ use crate::share::ShareStore;
 pub struct AppState {
     pub manager: SessionManager,
     pub token: String,
-    pub static_dir: String,
     pub known_hosts: oxidite_ssh::KnownHostsStore,
     pub security: SecurityConfig,
     pub auth: UserStore,
@@ -154,6 +166,9 @@ pub struct SessionInfo {
     pub active_agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_label: Option<String>,
+    /// Program in the shell's foreground; absent at a prompt and for remote sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foreground_process: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shell_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -267,14 +282,28 @@ pub fn create_app(state: AppState) -> Router {
                 patch(rename_device_handler).delete(revoke_device_handler),
             )
             .route("/runtime/shells", get(runtime_shells_handler))
+            .route(
+                "/runtime/shell-profiles",
+                get(runtime_shell_profiles_handler),
+            )
+            .route("/runtime/agents", get(runtime_agents_handler))
             .route("/runtime/device-hint", get(runtime_device_hint_handler))
-            .route("/runtime/open-console", post(runtime_open_console_handler))
             .route(
                 "/settings",
                 get(settings::get_settings_handler).put(settings::put_settings_handler),
             )
             .route("/fs/list", get(fs_list_handler))
             .route("/fs/read", get(fs_read_handler))
+            .route("/fs/raw", get(fs_raw_handler))
+            // JSON escaping can grow a file several times over.
+            .route(
+                "/fs/write",
+                post(files_api::fs_write_handler).layer(axum::extract::DefaultBodyLimit::max(
+                    files_api::MAX_FILE_BYTES * 6,
+                )),
+            )
+            .route("/github/overview", get(github_api::overview_handler))
+            .route("/github/pr", post(github_api::create_pr_handler))
             .route("/project/scan", get(api_project_scan))
             .route("/git/changes", get(git_api::git_changes_handler))
             .route("/git/diff", get(git_api::git_diff_handler))
@@ -297,7 +326,6 @@ pub fn create_app(state: AppState) -> Router {
         .nest("/api/v1", api_routes())
         .nest("/api", api_routes())
         .route("/ws", get(ws::ws_handler))
-        .fallback(embedded_web::serve_embedded_web)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             route_metrics_middleware,
@@ -381,6 +409,7 @@ async fn admin_shutdown_handler(
     let principal = authz::authenticate_bearer(&state, &headers).await?;
     authz::authorize(&principal, authz::Action::AdminShutdown)?;
     graceful_shutdown_notify().notify_waiters();
+    SHUTDOWN_TRIGGERED.store(true, Ordering::Release);
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -587,6 +616,7 @@ async fn enroll_device_handler(
                 label: res.label,
             }))
         }
+        Err(devices::DeviceAuthError::Storage(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
         Err(_) => Err(StatusCode::UNAUTHORIZED),
     }
 }
@@ -727,6 +757,7 @@ async fn revoke_device_grant_handler(
 pub struct ListDevicesQuery {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+    #[serde(alias = "include_revoked")]
     pub revoked: Option<bool>,
     pub q: Option<String>,
     pub envelope: Option<bool>,
@@ -968,104 +999,6 @@ fn local_machine_hostname() -> Option<String> {
     None
 }
 
-#[derive(Serialize)]
-struct OpenConsoleResponse {
-    launched: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
-}
-
-fn find_oxidite_console_binary() -> Option<std::path::PathBuf> {
-    let exe_name = if cfg!(windows) {
-        "oxidite-console.exe"
-    } else {
-        "oxidite-console"
-    };
-    if let Ok(cur_exe) = std::env::current_exe()
-        && let Some(dir) = cur_exe.parent()
-    {
-        let sibling = dir.join(exe_name);
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    #[cfg(windows)]
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let installed = std::path::PathBuf::from(local_app)
-            .join("Oxidite")
-            .join("bin")
-            .join(exe_name);
-        if installed.is_file() {
-            return Some(installed);
-        }
-    }
-    None
-}
-
-/// Launches or focuses the native desktop `oxidite-console` binary ONLY for authenticated
-/// direct loopback callers (never over Tailscale or LAN proxies).
-async fn runtime_open_console_handler(
-    State(state): State<AppState>,
-    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
-    headers: HeaderMap,
-) -> Result<Json<OpenConsoleResponse>, api_error::ApiError> {
-    let peer_addr = peer.map(|c| c.0);
-    let is_direct_loopback = peer_addr.is_some_and(|p| p.ip().is_loopback());
-    if !is_direct_loopback || security::is_proxied_request(&headers) {
-        return Err(api_error::ApiError::forbidden(
-            "Desktop console launch is restricted to direct local loopback sessions",
-        ));
-    }
-
-    let rl_key = security::rate_limit_key_for_peer(peer_addr, &headers, "open_console");
-    if !state
-        .rate_limiter
-        .check_limit(&rl_key, 15, Duration::from_secs(60))
-    {
-        return Err(api_error::ApiError::rate_limited(
-            "Too many console launch requests",
-        ));
-    }
-    let _principal = authz::authenticate_bearer(&state, &headers).await?;
-
-    let Some(bin) = find_oxidite_console_binary() else {
-        return Ok(Json(OpenConsoleResponse {
-            launched: false,
-            reason: Some("oxidite-console executable not found beside oxidited".into()),
-        }));
-    };
-
-    let spawn_res = tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new(&bin);
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .env_remove("OXIDITE_TOKEN")
-            .env_remove("OXIDITE_DEVICE_TOKEN")
-            .env_remove("OXIDITE_CLUSTER_TOKEN");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            cmd.creation_flags(DETACHED_PROCESS);
-        }
-        cmd.spawn().map(|_| ())
-    })
-    .await
-    .map_err(|_| api_error::ApiError::internal("Failed to spawn desktop console task"))?;
-
-    match spawn_res {
-        Ok(()) => Ok(Json(OpenConsoleResponse {
-            launched: true,
-            reason: None,
-        })),
-        Err(e) => Ok(Json(OpenConsoleResponse {
-            launched: false,
-            reason: Some(format!("Could not launch desktop console: {e}")),
-        })),
-    }
-}
-
 async fn revoke_device_handler(
     State(state): State<AppState>,
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
@@ -1125,6 +1058,8 @@ pub struct FsReadResponse {
     pub name: String,
     pub content: String,
     pub truncated: bool,
+    /// Not valid UTF-8: `content` has replacement characters and must not be saved back.
+    pub lossy: bool,
 }
 
 async fn fs_list_handler(
@@ -1194,14 +1129,13 @@ async fn fs_list_handler(
     }))
 }
 
-async fn fs_read_handler(
-    State(state): State<AppState>,
-    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
-    headers: HeaderMap,
-    axum::extract::Query(q): axum::extract::Query<FsListQuery>,
-) -> Result<Json<FsReadResponse>, StatusCode> {
-    const MAX_PREVIEW_BYTES: usize = 256 * 1024;
-    let user_id = git_api::check_auth(&state, peer.map(|c| c.0), &headers).await?;
+async fn resolve_readable_workspace_file(
+    state: &AppState,
+    peer: Option<std::net::SocketAddr>,
+    headers: &HeaderMap,
+    q: &FsListQuery,
+) -> Result<std::path::PathBuf, StatusCode> {
+    let user_id = git_api::check_auth(state, peer, headers).await?;
     let raw = q
         .path
         .as_deref()
@@ -1211,13 +1145,12 @@ async fn fs_read_handler(
     if security::has_ntfs_ads(raw) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let cwd = git_api::resolve_session_cwd(&state, &user_id, q.session.as_deref())
+    let cwd = git_api::resolve_session_cwd(state, &user_id, q.session.as_deref())
         .await?
         .ok_or(StatusCode::FORBIDDEN)?;
     let raw_owned = raw.to_string();
     let sec = state.security.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<FsReadResponse, StatusCode> {
-        use std::io::Read;
+    tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, StatusCode> {
         let p = std::path::PathBuf::from(raw_owned);
         let candidate = if p.is_absolute() { p } else { cwd.join(p) };
         let canon = security::canonical_clean_path(&candidate).ok_or(StatusCode::NOT_FOUND)?;
@@ -1227,6 +1160,22 @@ async fn fs_read_handler(
         if !canon.is_file() {
             return Err(StatusCode::BAD_REQUEST);
         }
+        Ok(canon)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
+
+async fn fs_read_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<FsListQuery>,
+) -> Result<Json<FsReadResponse>, StatusCode> {
+    const MAX_PREVIEW_BYTES: usize = files_api::MAX_FILE_BYTES;
+    let canon = resolve_readable_workspace_file(&state, peer.map(|c| c.0), &headers, &q).await?;
+    let res = tokio::task::spawn_blocking(move || -> Result<FsReadResponse, StatusCode> {
+        use std::io::Read;
         let file = std::fs::File::open(&canon).map_err(|_| StatusCode::FORBIDDEN)?;
         let mut buf = Vec::new();
         file.take((MAX_PREVIEW_BYTES + 1) as u64)
@@ -1239,6 +1188,7 @@ async fn fs_read_handler(
         if buf.contains(&0) {
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
+        let lossy = std::str::from_utf8(&buf).is_err();
         let content = String::from_utf8_lossy(&buf).into_owned();
         let path_str = canon.to_string_lossy().into_owned();
         let name = canon
@@ -1251,12 +1201,70 @@ async fn fs_read_handler(
             name,
             content,
             truncated,
+            lossy,
         })
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
 
     Ok(Json(res))
+}
+
+async fn fs_raw_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<FsListQuery>,
+) -> Result<axum::response::Response, StatusCode> {
+    const MAX_RAW_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+    let canon = resolve_readable_workspace_file(&state, peer.map(|c| c.0), &headers, &q).await?;
+    let ext = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let content_type = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        _ => return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+    };
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, StatusCode> {
+        use std::io::Read;
+        let file = std::fs::File::open(&canon).map_err(|_| StatusCode::FORBIDDEN)?;
+        let mut buf = Vec::new();
+        file.take((MAX_RAW_IMAGE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if buf.len() > MAX_RAW_IMAGE_BYTES {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+
+    let mut resp = axum::response::Response::new(axum::body::Body::from(bytes));
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(content_type),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -1316,6 +1324,75 @@ async fn runtime_shells_handler(
     ];
 
     Ok(Json(capabilities))
+}
+
+async fn runtime_shell_profiles_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<oxidite_proto::ShellProfileInfo>>, api_error::ApiError> {
+    enforce_peer_rate_limit(
+        &state,
+        peer,
+        &headers,
+        "runtime_shells",
+        "Rate limit exceeded on runtime shells endpoint",
+    )?;
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    authz::authorize(&principal, authz::Action::AccessWorkspace)?;
+
+    if !state.security.is_local_pty_allowed() {
+        return Ok(Json(Vec::new()));
+    }
+    let detected = tokio::task::spawn_blocking(oxidite_pty::detect_shell_profiles)
+        .await
+        .unwrap_or_default();
+    let profiles = detected
+        .into_iter()
+        .enumerate()
+        .map(|(idx, p)| oxidite_proto::ShellProfileInfo {
+            id: p.id,
+            label: p.label,
+            kind: p.kind,
+            shortcut: (idx < 9).then(|| format!("Ctrl+Alt+{}", idx + 1)),
+            is_default: p.is_default,
+        })
+        .collect();
+    Ok(Json(profiles))
+}
+
+async fn runtime_agents_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<oxidite_proto::AgentCliInfo>>, api_error::ApiError> {
+    enforce_peer_rate_limit(
+        &state,
+        peer,
+        &headers,
+        "runtime_shells",
+        "Rate limit exceeded on runtime agents endpoint",
+    )?;
+    let principal = authz::authenticate_bearer(&state, &headers).await?;
+    authz::authorize(&principal, authz::Action::AccessWorkspace)?;
+
+    if !state.security.is_local_pty_allowed() {
+        return Ok(Json(Vec::new()));
+    }
+    let discovered = tokio::task::spawn_blocking(oxidite_pty::env_discover::discover_agent_clis)
+        .await
+        .unwrap_or_default();
+    let agents = discovered
+        .into_iter()
+        .map(|a| oxidite_proto::AgentCliInfo {
+            id: a.id,
+            label: a.label,
+            command: a.command,
+            installed: a.installed,
+            source: a.source,
+        })
+        .collect();
+    Ok(Json(agents))
 }
 
 #[derive(Deserialize, Default)]
@@ -1405,22 +1482,24 @@ async fn collect_sessions(state: &AppState, principal: &authz::AuthPrincipal) ->
                 };
 
                 let probe = process_probe_cache().clone();
-                let agent = tokio::task::spawn_blocking(move || {
+                let (agent, foreground_process) = tokio::task::spawn_blocking(move || {
+                    let foreground = shell_pid.and_then(|pid| probe.foreground_for_shell(pid));
                     let osc = (!title.trim().is_empty()).then_some(title.as_str());
-                    match shell_pid {
-                        Some(pid) => probe.detect_for_shell(pid, osc),
+                    let agent = match shell_pid {
+                        Some(pid) => probe.detect_for_shell_dynamic(pid, osc),
                         None => oxidite_pty::agent_detect::detect_agent_from_argv_and_title(
                             None, None, osc,
-                        ),
-                    }
+                        )
+                        .map(|a| (a.id().to_string(), a.label().to_string())),
+                    };
+                    (agent, foreground)
                 })
                 .await
-                .ok()
-                .flatten();
+                .unwrap_or_default();
 
                 let custom_label = state.manager.get_label(id);
-                let active_agent = agent.map(|a| a.id().to_string());
-                let agent_label = agent.map(|a| a.label().to_string());
+                let active_agent = agent.as_ref().map(|(id, _)| id.clone());
+                let agent_label = agent.map(|(_, lbl)| lbl);
                 list.push(SessionInfo {
                     id: id.to_string(),
                     state: sess_state,
@@ -1436,6 +1515,7 @@ async fn collect_sessions(state: &AppState, principal: &authz::AuthPrincipal) ->
                     home_dir: home_dir.clone(),
                     active_agent,
                     agent_label,
+                    foreground_process,
                     shell_kind: shell_kind.map(String::from),
                     owner_node_id: Some(state.node_id.clone()),
                     is_local: Some(true),
@@ -1490,6 +1570,7 @@ async fn collect_sessions(state: &AppState, principal: &authz::AuthPrincipal) ->
                         home_dir: None,
                         active_agent: cr.active_agent,
                         agent_label: cr.agent_label,
+                        foreground_process: None,
                         shell_kind: None,
                         owner_node_id: Some(cr.owner_node_id),
                         is_local: Some(false),

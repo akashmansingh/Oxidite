@@ -996,6 +996,23 @@ fn worktree_dir_name(branch: &str) -> String {
     branch.replace('/', "-")
 }
 
+/// The checked-out branch, or `None` when detached.
+pub(crate) async fn current_branch(repo_root: &Path) -> Option<String> {
+    let out = run_git_output(
+        repo_root.to_path_buf(),
+        vec![
+            "symbolic-ref".into(),
+            "--short".into(),
+            "-q".into(),
+            "HEAD".into(),
+        ],
+    )
+    .await
+    .ok()?;
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !name.is_empty()).then_some(name)
+}
+
 /// Finds the main repository root for `repo_root`, even when `repo_root` is itself a linked
 /// worktree, so new worktrees are siblings of the main checkout and never nest.
 async fn resolve_main_repo_root(repo_root: &Path) -> PathBuf {

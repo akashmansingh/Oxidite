@@ -139,11 +139,25 @@ pub trait Handler {
     /// Erases `count` characters starting at the cursor (`CSI Ps X`, ECH).
     fn erase_chars(&mut self, _count: usize) {}
 
+    /// Moves the cursor to 0-indexed column `col` on the current row (`CSI Ps G` / `` ` ``).
+    fn move_cursor_to_col(&mut self, _col: usize) {}
+
+    /// Moves the cursor to 0-indexed row `row` on the current column (`CSI Ps d`, VPA).
+    fn move_cursor_to_row(&mut self, _row: usize) {}
+
+    /// Repeats the last printed graphic character `count` times (`CSI Ps b`, REP).
+    fn repeat_last_char(&mut self, _count: usize) {}
+
     /// Sets the cursor shape/style and blinking state (`CSI Ps SP q`, DECSCUSR).
     fn set_cursor_shape(&mut self, _shape: crate::grid::CursorShape, _blinking: bool) {}
 
     /// Sets the current working directory from an OSC 7 escape sequence.
     fn set_working_directory(&mut self, _uri: &str) {}
+
+    /// `OSC 9;4`: taskbar-style progress. State 0 clears it.
+    fn set_progress(&mut self, _state: u8, _percent: u8) {}
+    /// `OSC 5522 ; edit ; nonce ; path`: a shell asks for its `$EDITOR`.
+    fn editor_request(&mut self, _nonce: &str, _path: &str) {}
 
     /// Marks the start of a shell command prompt (`OSC 133 ; A`).
     fn shell_prompt_start(&mut self) {}

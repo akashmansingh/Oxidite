@@ -1,10 +1,9 @@
 ﻿<#
 .SYNOPSIS
     Builds release artifacts for Oxidite:
-      1. web/dist (including console.html + index.html)
-      2. oxidited.exe (single-file gateway with embedded web/dist)
-      3. oxidite-console.exe (native pure-Rust GPU control panel — zero WebView2)
-      4. SHA256SUMS.txt and per-user WiX .msi bundling both executables
+      1. oxidited.exe (single-file session gateway)
+      2. oxidite.exe (native pure-Rust desktop terminal app)
+      3. SHA256SUMS.txt and per-user WiX .msi bundling both executables
 #>
 [CmdletBinding()]
 param(
@@ -26,47 +25,24 @@ $ChecksumFile = Join-Path $DistDir "SHA256SUMS.txt"
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 if (Test-Path $ChecksumFile) { Remove-Item $ChecksumFile -Force }
 
-# 1. Build frontend bundle (web/dist with index.html & console.html)
-Write-Host "[1/4] Building web/dist..." -ForegroundColor Cyan
-Push-Location (Join-Path $RepoRoot "web")
-try {
-    if (Get-Command bun -ErrorAction SilentlyContinue) {
-        & bun install --frozen-lockfile
-        & bun test
-        & bun run build
-    } else {
-        & npm ci
-        & npm run build
-    }
-    if ($LASTEXITCODE -ne 0) { throw "Frontend build failed (exit $LASTEXITCODE)" }
-} finally {
-    Pop-Location
-}
-
-$ConsoleHtmlDist = Join-Path $RepoRoot "web\dist\console.html"
-if (-not (Test-Path $ConsoleHtmlDist)) {
-    throw "web/dist/console.html was not emitted by Vite. Ensure vite.config.ts rollupOptions.input includes console.html."
-}
-
-# 2. Build release oxidited.exe and oxidite-console.exe
-Write-Host "[2/4] Building release oxidited.exe and oxidite-console.exe..." -ForegroundColor Cyan
+# 1. Build release oxidited.exe and oxidite.exe
+Write-Host "[1/3] Building release oxidited.exe and oxidite.exe..." -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
     & cargo build --release -p oxidite-server --bin oxidited
     if ($LASTEXITCODE -ne 0) { throw "oxidited build failed (exit $LASTEXITCODE)" }
 
-    & cargo build --release -p oxidite-console --bin oxidite-console
-    if ($LASTEXITCODE -ne 0) { throw "oxidite-console build failed (exit $LASTEXITCODE)" }
+    & cargo build --release -p oxidite-app --bin oxidite
+    if ($LASTEXITCODE -ne 0) { throw "oxidite build failed (exit $LASTEXITCODE)" }
 } finally {
     Pop-Location
 }
 
 $GatewayBuilt = Join-Path $RepoRoot "target\release\oxidited.exe"
-$ConsoleBuilt = Join-Path $RepoRoot "target\release\oxidite-console.exe"
+$AppBuilt = Join-Path $RepoRoot "target\release\oxidite.exe"
 if (-not (Test-Path $GatewayBuilt)) { throw "Missing built binary: $GatewayBuilt" }
-if (-not (Test-Path $ConsoleBuilt)) { throw "Missing built binary: $ConsoleBuilt" }
+if (-not (Test-Path $AppBuilt)) { throw "Missing built binary: $AppBuilt" }
 
-# oxidite-console is a standalone pure-Rust native GPU binary (no WebView2Loader.dll needed).
 
 function Invoke-AuthenticodeSign {
     param([string]$FilePath)
@@ -99,14 +75,14 @@ function Invoke-AuthenticodeSign {
 }
 
 Invoke-AuthenticodeSign -FilePath $GatewayBuilt
-Invoke-AuthenticodeSign -FilePath $ConsoleBuilt
+Invoke-AuthenticodeSign -FilePath $AppBuilt
 
-# 3. Copy standalone .exe release artifacts and compute SHA-256 checksums
-Write-Host "[3/4] Packaging standalone executables and checksums..." -ForegroundColor Cyan
+# 2. Copy standalone .exe release artifacts and compute SHA-256 checksums
+Write-Host "[2/3] Packaging standalone executables and checksums..." -ForegroundColor Cyan
 $OutGateway = Join-Path $DistDir "oxidited-windows-x64.exe"
-$OutConsole = Join-Path $DistDir "oxidite-console-windows-x64.exe"
+$OutApp = Join-Path $DistDir "oxidite-windows-x64.exe"
 Copy-Item -Path $GatewayBuilt -Destination $OutGateway -Force
-Copy-Item -Path $ConsoleBuilt -Destination $OutConsole -Force
+Copy-Item -Path $AppBuilt -Destination $OutApp -Force
 
 function Get-Sha256Hex {
     param([string]$FilePath)
@@ -123,7 +99,7 @@ function Get-Sha256Hex {
     }
 }
 
-$DistArtifacts = @($OutGateway, $OutConsole)
+$DistArtifacts = @($OutGateway, $OutApp)
 
 foreach ($artifact in $DistArtifacts) {
     $hash = Get-Sha256Hex -FilePath $artifact
@@ -133,12 +109,12 @@ foreach ($artifact in $DistArtifacts) {
     Write-Host "    $name ($mb MB) — $hash" -ForegroundColor Green
 }
 
-# 4. Optional per-user WiX MSI bundling both binaries + Start Menu & Desktop shortcuts
+# 3. Optional per-user WiX MSI bundling both binaries + Start Menu & Desktop shortcuts
 if ($BuildMsi) {
     if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
         throw "WiX CLI ('wix') not found. Install via: dotnet tool install --global wix"
     }
-    Write-Host "[4/4] Building per-user MSI installer via WiX..." -ForegroundColor Cyan
+    Write-Host "[3/3] Building per-user MSI installer via WiX..." -ForegroundColor Cyan
     # Windows Installer MSI Package/@Version requires 3- or 4-part numeric values (no '-beta.1' suffix).
     # Map e.g. '0.2.0-beta.1' -> '0.2.0.1' and '0.2.0' -> '0.2.0.0' while keeping the full SemVer in the filename.
     $baseVer = ($Version -split '-')[0]
@@ -155,11 +131,11 @@ if ($BuildMsi) {
         "build", $WxsPath,
         "-d", "Version=$MsiNumericVersion",
         "-d", "GatewayBinPath=$GatewayBuilt",
-        "-d", "ConsoleBinPath=$ConsoleBuilt",
+        "-d", "AppBinPath=$AppBuilt",
         "-o", $MsiOut
     )
 
-    $AppIconPath = Join-Path $RepoRoot "crates\oxidite-console\icons\icon.ico"
+    $AppIconPath = Join-Path $RepoRoot "crates\oxidite-app\icons\icon.ico"
     if (Test-Path $AppIconPath) {
         $WixArgs += @("-d", "IconPath=$AppIconPath")
     }
@@ -172,7 +148,7 @@ if ($BuildMsi) {
     Add-Content -Path $ChecksumFile -Value "$msiSha  $msiName" -Encoding UTF8
     Write-Host "    $msiName — $msiSha" -ForegroundColor Green
 } else {
-    Write-Host "[4/4] Skipping MSI build (pass -BuildMsi to include WiX MSI)." -ForegroundColor DarkGray
+    Write-Host "[3/3] Skipping MSI build (pass -BuildMsi to include WiX MSI)." -ForegroundColor DarkGray
 }
 
 if ([string]::IsNullOrWhiteSpace($CertThumbprint) -and [string]::IsNullOrWhiteSpace($PfxPath)) {

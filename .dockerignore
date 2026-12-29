@@ -2,8 +2,6 @@
 target
 fuzz/target
 e2e-out
-web/node_modules
-web/dist
 **/*.db
 **/*.db-wal
 **/*.db-shm

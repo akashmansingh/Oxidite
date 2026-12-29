@@ -80,6 +80,9 @@ impl SecurityConfig {
                 }
                 if let Some(h) = host.map(str::trim).filter(|h| !h.is_empty()) {
                     if let Some(origin_authority) = Self::origin_authority(o) {
+                        if self.is_non_loopback() && !o.starts_with("https://") {
+                            return false;
+                        }
                         return origin_authority.eq_ignore_ascii_case(h);
                     }
                 }
@@ -105,10 +108,13 @@ impl SecurityConfig {
 
     fn host_port_matches(authority: &str, name: &str) -> bool {
         authority.eq_ignore_ascii_case(name)
-            || authority
-                .strip_prefix(name)
-                .and_then(|rest| rest.strip_prefix(':'))
-                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+            || (authority.len() > name.len()
+                && authority[..name.len()].eq_ignore_ascii_case(name)
+                && authority[name.len()..].starts_with(':')
+                && {
+                    let port = &authority[name.len() + 1..];
+                    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                })
     }
 
     fn is_loopback_origin(origin: &str) -> bool {
@@ -328,6 +334,7 @@ fn is_sensitive_system_path(path: &std::path::Path) -> bool {
     }
 
     for env_key in [
+        "OXIDITE_DATA_DIR",
         "OXIDITE_TOKEN_FILE",
         "OXIDITE_DB_PATH",
         "OXIDITE_SETTINGS_PATH",
@@ -336,8 +343,23 @@ fn is_sensitive_system_path(path: &std::path::Path) -> bool {
         if let Ok(raw) = std::env::var(env_key)
             && !raw.trim().is_empty()
         {
-            let target = canonical_clean_path(std::path::Path::new(raw.trim()))
-                .unwrap_or_else(|| std::path::PathBuf::from(raw.trim()));
+            let trimmed = std::path::Path::new(raw.trim());
+            let abs = if trimmed.is_absolute() {
+                trimmed.to_path_buf()
+            } else if let Ok(cwd) = std::env::current_dir() {
+                cwd.join(trimmed)
+            } else {
+                trimmed.to_path_buf()
+            };
+            let target = canonical_clean_path(&abs).unwrap_or_else(|| {
+                if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+                    && let Some(canon_parent) = canonical_clean_path(parent)
+                {
+                    canon_parent.join(name)
+                } else {
+                    abs
+                }
+            });
             let target_norm = normalize_path_str(&target);
             if norm == target_norm
                 || norm.starts_with(&format!("{target_norm}-"))
@@ -352,19 +374,27 @@ fn is_sensitive_system_path(path: &std::path::Path) -> bool {
 }
 
 /// Detects Windows NTFS Alternate Data Stream (ADS) suffixes such as `file::$DATA` or `file:stream`.
+/// Single colons in filenames are valid on POSIX filesystems and are only restricted on Windows.
 #[must_use]
 pub fn has_ntfs_ads(raw: &str) -> bool {
     if raw.contains("::") {
         return true;
     }
-    // Allow a single leading Windows drive letter colon (e.g. `C:\...`), reject any later `:`.
-    let bytes = raw.as_bytes();
-    let skip = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        2
-    } else {
-        0
-    };
-    raw[skip..].contains(':')
+    #[cfg(windows)]
+    {
+        // Allow a single leading Windows drive letter colon (e.g. `C:\...`), reject any later `:`.
+        let bytes = raw.as_bytes();
+        let skip = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            2
+        } else {
+            0
+        };
+        raw[skip..].contains(':')
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Constant-time byte comparison for sensitive bearer secrets.
@@ -389,8 +419,8 @@ pub fn is_master_token(presented: &str, configured: &str) -> bool {
 /// Returns `true` when the request carries reverse-proxy or Tailscale Serve forwarding headers.
 ///
 /// Security invariant: Tailscale Serve connects to `oxidited` over `127.0.0.1`, so local-only
-/// privileged endpoints (`POST /api/v1/admin/shutdown`, `GET /metrics`, `device-hint`,
-/// `open-console`) MUST reject or authenticate proxied requests rather than trusting loopback peer IP.
+/// privileged endpoints (`POST /api/v1/admin/shutdown`, `GET /metrics`, `device-hint`) MUST reject or
+/// authenticate proxied requests rather than trusting loopback peer IP.
 #[must_use]
 pub fn is_proxied_request(headers: &axum::http::HeaderMap) -> bool {
     headers.contains_key("x-forwarded-for")

@@ -28,6 +28,10 @@ pub struct UserSettings {
     pub tab_width_mode: String,
     pub tab_spacing: u16,
     pub new_tab_position: String,
+    pub tab_position: String,
+    pub global_hotkey: String,
+    pub quake_edge: String,
+    pub window_backdrop: bool,
     pub always_show_tabs: bool,
     pub use_active_title: bool,
     pub pane_animations: bool,
@@ -37,6 +41,8 @@ pub struct UserSettings {
     pub snap_to_grid: bool,
     pub ctrl_scroll_zoom: bool,
     pub detect_urls: bool,
+    pub right_click_paste: bool,
+    pub show_project_banner: bool,
 }
 
 impl Default for UserSettings {
@@ -56,6 +62,10 @@ impl Default for UserSettings {
             tab_width_mode: "equal".to_string(),
             tab_spacing: 6,
             new_tab_position: "afterLast".to_string(),
+            tab_position: "top".to_string(),
+            global_hotkey: String::new(),
+            quake_edge: "off".to_string(),
+            window_backdrop: false,
             always_show_tabs: true,
             use_active_title: true,
             pane_animations: true,
@@ -65,27 +75,44 @@ impl Default for UserSettings {
             snap_to_grid: true,
             ctrl_scroll_zoom: true,
             detect_urls: true,
+            right_click_paste: false,
+            show_project_banner: false,
         }
     }
 }
 
+/// Built-in palettes, shipped community schemes, and `user-*` Base16 files that only the
+/// desktop app can see.
+fn is_known_theme(id: &str) -> bool {
+    const BUILT_IN: [&str; 12] = [
+        "onyx",
+        "verdigris",
+        "cuprite",
+        "patina",
+        "dracula",
+        "gruvbox-dark",
+        "nord",
+        "one-dark",
+        "solarized-dark",
+        "solarized-light",
+        "high-contrast-dark",
+        "high-contrast-light",
+    ];
+    let is_user_file = id.len() <= 64
+        && id.strip_prefix("user-").is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+    BUILT_IN.contains(&id)
+        || is_user_file
+        || oxidite_theme::catalog::catalog().iter().any(|s| s.id == id)
+}
+
 impl UserSettings {
     pub fn sanitized(mut self) -> Self {
-        if !matches!(
-            self.theme.as_str(),
-            "onyx"
-                | "verdigris"
-                | "cuprite"
-                | "patina"
-                | "dracula"
-                | "gruvbox-dark"
-                | "nord"
-                | "one-dark"
-                | "solarized-dark"
-                | "solarized-light"
-                | "high-contrast-dark"
-                | "high-contrast-light"
-        ) {
+        if !is_known_theme(&self.theme) {
             self.theme = "onyx".to_string();
         }
         self.font_size = self.font_size.clamp(10, 28);
@@ -112,6 +139,23 @@ impl UserSettings {
             self.new_tab_position = "afterLast".to_string();
         }
         self.tab_spacing = self.tab_spacing.clamp(2, 16);
+        if !["top", "bottom", "left", "right"].contains(&self.tab_position.as_str()) {
+            self.tab_position = "top".to_string();
+        }
+        if ![
+            "",
+            "control+Backquote",
+            "alt+Backquote",
+            "control+alt+Space",
+            "F12",
+        ]
+        .contains(&self.global_hotkey.as_str())
+        {
+            self.global_hotkey = String::new();
+        }
+        if !["off", "top", "bottom", "left", "right"].contains(&self.quake_edge.as_str()) {
+            self.quake_edge = "off".to_string();
+        }
         // Safe Unicode scalar boundary truncation (never panics on multi-byte UTF-8)
         if self.word_delimiters.chars().count() > 128 {
             self.word_delimiters = self.word_delimiters.chars().take(128).collect();
@@ -140,6 +184,9 @@ fn settings_file_path_for_user(user_id: &str) -> PathBuf {
             format!("settings-{safe}.json")
         }
     };
+    if let Some(dir) = std::env::var_os("OXIDITE_DATA_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir).join(filename);
+    }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
         && !home.trim().is_empty()
     {
@@ -273,5 +320,23 @@ mod tests {
         }
         .sanitized();
         assert!((clamped.line_height - 2.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn keeps_community_and_user_themes() {
+        for (theme, kept) in [
+            ("base16-nord", true),
+            ("user-mine", true),
+            ("nord", true),
+            ("user-../x", false),
+            ("nope", false),
+        ] {
+            let s = UserSettings {
+                theme: theme.into(),
+                ..Default::default()
+            }
+            .sanitized();
+            assert_eq!(s.theme == theme, kept, "{theme}");
+        }
     }
 }

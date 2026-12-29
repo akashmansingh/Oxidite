@@ -64,7 +64,7 @@ impl ShareStore {
             revoked: false,
         };
 
-        let mut shares = self.shares.write().unwrap();
+        let mut shares = self.shares.write().unwrap_or_else(|p| p.into_inner());
         shares.retain(|_, s| !s.revoked && s.expires_at > now);
         if shares.len() >= MAX_STORED_SHARES {
             if let Some(oldest_key) = shares
@@ -81,7 +81,7 @@ impl ShareStore {
 
     /// Validates a share token. Returns (SessionId, AttachMode) if valid, active, and unexpired.
     pub fn validate_share(&self, token: &str) -> Option<(SessionId, AttachMode)> {
-        let shares = self.shares.read().unwrap();
+        let shares = self.shares.read().unwrap_or_else(|p| p.into_inner());
         if let Some(share) = shares.get(token) {
             if !share.revoked && share.expires_at > Instant::now() {
                 return Some((share.session_id, share.mode));
@@ -97,7 +97,7 @@ impl ShareStore {
 
     /// Revokes a share token only if `user_id` is `"admin"` or owns the share token.
     pub fn revoke_share_for_user(&self, token: &str, user_id: &str) -> bool {
-        let mut shares = self.shares.write().unwrap();
+        let mut shares = self.shares.write().unwrap_or_else(|p| p.into_inner());
         if let Some(share) = shares.get_mut(token) {
             if user_id != "admin" && share.owner_user_id != user_id {
                 return false;
@@ -111,7 +111,7 @@ impl ShareStore {
 
     /// Lists active share tokens for a given session.
     pub fn session_shares(&self, session_id: SessionId) -> Vec<ShareToken> {
-        let shares = self.shares.read().unwrap();
+        let shares = self.shares.read().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
         shares
             .values()

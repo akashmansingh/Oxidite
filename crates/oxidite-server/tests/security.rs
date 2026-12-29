@@ -42,7 +42,6 @@ async fn test_websocket_origin_rejection() {
     let state = AppState {
         manager: SessionManager::new(),
         token: "admin-token-123".into(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig {
             allowed_origins: vec!["http://trusted.internal".into()],
@@ -101,7 +100,6 @@ async fn test_per_user_ownership_enforcement() {
     let state = AppState {
         manager: SessionManager::new(),
         token: "admin-bypass-token".into(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: user_store,
@@ -213,7 +211,6 @@ async fn test_same_origin_websocket_allowed_and_cross_origin_rejected() {
     let state = AppState {
         manager: SessionManager::new(),
         token,
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: oxidite_server::auth::UserStore::new(),
@@ -285,7 +282,6 @@ async fn test_cors_and_security_headers_and_ssh_key_jail() {
     let state = AppState {
         manager: SessionManager::new(),
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: sec,
         auth: oxidite_server::auth::UserStore::new(),
@@ -333,7 +329,6 @@ async fn test_tailscale_origin_and_forwarded_host_security() {
     let state = AppState {
         manager: SessionManager::new(),
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: sec,
         auth: UserStore::new(),
@@ -448,7 +443,6 @@ async fn test_cors_blocks_spoofed_forwarded_host_and_arbitrary_ts_net() {
     let state = AppState {
         manager: SessionManager::new(),
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: sec,
         auth: UserStore::new(),
@@ -522,7 +516,6 @@ async fn test_pentest_revoke_share_requires_auth_and_clamps_extreme_ttl() {
     let state = AppState {
         manager: SessionManager::new(),
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: UserStore::new(),
@@ -602,7 +595,6 @@ async fn test_api_v1_versioning_structured_errors_pagination_and_authz() {
     let state = AppState {
         manager: SessionManager::new(),
         token: master_token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: UserStore::new(),
@@ -713,7 +705,6 @@ async fn test_viewer_share_token_cannot_escalate_to_writer_or_kill() {
     let state = AppState {
         manager: SessionManager::new(),
         token: admin_tok.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: UserStore::new(),
@@ -862,7 +853,6 @@ async fn test_tailscale_proxy_boundary_hardening_metrics_shutdown_headers_and_qr
     let state = AppState {
         manager: SessionManager::new(),
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: sec,
         auth: UserStore::new(),
@@ -1008,7 +998,6 @@ async fn test_secret_dirs_and_ntfs_ads_blocked_and_ssh_key_canonicalized() {
     let state = AppState {
         manager: SessionManager::new(),
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: sec,
         auth: UserStore::new(),
@@ -1079,7 +1068,6 @@ async fn test_session_attachment_upload_sanitizes_filename_and_enforces_auth() {
     let state = AppState {
         manager: manager.clone(),
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: UserStore::new(),
@@ -1204,7 +1192,6 @@ async fn test_non_local_session_blocks_osc_cwd_and_fs_read_fallback() {
     let state = AppState {
         manager: manager.clone(),
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig {
             allow_non_loopback_pty: false,

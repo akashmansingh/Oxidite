@@ -15,12 +15,15 @@
 #   --dmg               Download & open the macOS .dmg installer (macOS)
 #   --with-systemd      Enable oxidited.service systemd user unit (Linux binary install)
 #   --install-dir <dir> Custom installation directory
-#   --uninstall         Remove the installed oxidited binary
+#   --uninstall         Remove the installed oxidited and oxidite binaries
 
 set -euo pipefail
 
 REPO="akashmansingh/Oxidite"
 BIN_NAME="oxidited"
+APP_NAME="oxidite"
+# Shipped by older releases; removed on upgrade and uninstall.
+LEGACY_CONSOLE_NAME="oxidite-console"
 VERSION="${OXIDITE_VERSION:-latest}"
 INSTALL_DIR="${OXIDITE_INSTALL_DIR:-}"
 UNINSTALL=0
@@ -117,7 +120,7 @@ resolve_install_dir() {
 install_binary() {
     local src="$1"
     local dst_dir="$2"
-    local dst="$dst_dir/$BIN_NAME"
+    local dst="$dst_dir/${3:-$BIN_NAME}"
 
     if [ -d "$dst_dir" ] && [ -w "$dst_dir" ]; then
         install -m 755 "$src" "$dst"
@@ -141,7 +144,7 @@ verify_sha256() {
     local sums_path="${tmp_dir}/SHA256SUMS.txt"
     curl -fsSL "$checksums_url" -o "$sums_path" 2>/dev/null || die "Failed to download SHA256SUMS.txt from release."
     local expected
-    expected="$(grep -F "$asset_name" "$sums_path" | awk '{print $1}' | head -n1 || true)"
+    expected="$(awk -v name="$asset_name" '$2 == name || $2 == "*"name {print $1; exit}' "$sums_path" || true)"
     [ -n "$expected" ] || die "No SHA-256 entry found for ${asset_name} in SHA256SUMS.txt."
     local actual=""
     if command -v sha256sum >/dev/null 2>&1; then
@@ -158,20 +161,27 @@ verify_sha256() {
 }
 
 if [ "$UNINSTALL" -eq 1 ]; then
-    TARGET_DIR="$(resolve_install_dir)"
-    TARGET_BIN="$TARGET_DIR/$BIN_NAME"
-    if [ -f "$TARGET_BIN" ]; then
-        if [ -w "$TARGET_DIR" ]; then
-            rm -f "$TARGET_BIN"
-        elif command -v sudo >/dev/null 2>&1; then
-            sudo rm -f "$TARGET_BIN"
-        else
-            die "Cannot remove $TARGET_BIN without write permissions."
-        fi
-        log "Removed $TARGET_BIN"
-    else
-        log "No installed binary found at $TARGET_BIN"
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user disable --now oxidited.service 2>/dev/null || true
     fi
+    UNIT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/oxidited.service"
+    rm -f "$UNIT_FILE"
+    TARGET_DIR="$(resolve_install_dir)"
+    for name in "$BIN_NAME" "$APP_NAME" "$LEGACY_CONSOLE_NAME"; do
+        TARGET_BIN="$TARGET_DIR/$name"
+        if [ -f "$TARGET_BIN" ]; then
+            if [ -w "$TARGET_DIR" ]; then
+                rm -f "$TARGET_BIN"
+            elif command -v sudo >/dev/null 2>&1; then
+                sudo rm -f "$TARGET_BIN"
+            else
+                die "Cannot remove $TARGET_BIN without write permissions."
+            fi
+            log "Removed $TARGET_BIN"
+        else
+            log "No installed binary found at $TARGET_BIN"
+        fi
+    done
     exit 0
 fi
 
@@ -224,7 +234,7 @@ fi
 if [ "$VERSION" = "latest" ] && [ "$PRERELEASE" -eq 1 ]; then
     LIST_JSON="$(fetch_release_json "https://api.github.com/repos/${REPO}/releases?per_page=10")" \
         || die "Failed to fetch releases list from GitHub."
-    TAG="$(printf '%s' "$LIST_JSON" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
+    TAG="$(printf '%s' "$LIST_JSON" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
     [ -n "$TAG" ] || die "No published releases found at https://github.com/${REPO}/releases."
     API_URL="https://api.github.com/repos/${REPO}/releases/tags/${TAG}"
     log "Fetching pre-release metadata (${TAG})..."
@@ -239,7 +249,7 @@ elif [ "$VERSION" != "latest" ]; then
     RELEASE_JSON="$(fetch_release_json "$API_URL")" || die "Failed to fetch release ${TAG}."
 fi
 
-RELEASE_TAG="$(printf '%s' "$RELEASE_JSON" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
+RELEASE_TAG="$(printf '%s' "$RELEASE_JSON" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
 [ -n "$RELEASE_TAG" ] || die "Could not determine release tag from GitHub API response."
 
 CHECKSUMS_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*SHA256SUMS\.txt"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
@@ -250,7 +260,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 # 3A. Linux .deb package install mode
 if [ "$INSTALL_DEB" -eq 1 ]; then
     [ "$PLATFORM" = "linux" ] || die "--deb is only supported on Linux."
-    ASSET_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*oxidite_[^"]*'"${DEB_ARCH}"'\.deb"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
+    ASSET_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*oxidite_[^"]*'"${DEB_ARCH}"'\.deb"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
     [ -n "$ASSET_URL" ] || die "No .deb asset found in release ${RELEASE_TAG}."
     ASSET_NAME="${ASSET_URL##*/}"
     DEB_PATH="${TMP_DIR}/${ASSET_NAME}"
@@ -267,27 +277,27 @@ if [ "$INSTALL_DEB" -eq 1 ]; then
         # Copy the package where the sandboxed '_apt' user can read it. Installing straight from
         # a mktemp -d directory (mode 0700) logs "couldn't be accessed by user '_apt'" and
         # silently falls back to running as root.
-        APT_DEB="/tmp/${ASSET_NAME}"
+        APT_DEB_DIR="$(mktemp -d "${TMP_DIR}/apt-XXXXXX")"
+        chmod 755 "$TMP_DIR" "$APT_DEB_DIR"
+        APT_DEB="${APT_DEB_DIR}/${ASSET_NAME}"
         cp "$DEB_PATH" "$APT_DEB" && chmod 0644 "$APT_DEB" || APT_DEB="$DEB_PATH"
         if ! sudo apt-get install -y "$APT_DEB"; then
             log "Install with recommended packages failed; retrying without recommends (tmux is optional and only enables persistent SSH sessions)."
             if ! sudo apt-get install -y --no-install-recommends "$APT_DEB"; then
-                [ "$APT_DEB" = "$DEB_PATH" ] || rm -f "$APT_DEB"
                 die "apt could not install ${ASSET_NAME}. Run 'sudo apt-get update && sudo apt-get install -f' and retry."
             fi
         fi
-        [ "$APT_DEB" = "$DEB_PATH" ] || rm -f "$APT_DEB"
     else
         sudo dpkg -i "$DEB_PATH"
     fi
-    log "Installed Oxidite ${RELEASE_TAG} (.deb). Launch 'oxidite-console' or run 'oxidited'."
+    log "Installed Oxidite ${RELEASE_TAG} (.deb). Launch 'oxidite' from your application menu or a terminal (the gateway 'oxidited' starts automatically)."
     exit 0
 fi
 
 # 3B. macOS .dmg installer mode
 if [ "$INSTALL_DMG" -eq 1 ]; then
     [ "$PLATFORM" = "macos" ] || die "--dmg is only supported on macOS."
-    ASSET_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*macos-'"${TARGET_ARCH}"'\.dmg"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
+    ASSET_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*macos-'"${TARGET_ARCH}"'\.dmg"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
     [ -n "$ASSET_URL" ] || die "No macOS .dmg asset found in release ${RELEASE_TAG}."
     ASSET_NAME="${ASSET_URL##*/}"
     DL_DIR="${HOME}/Downloads"
@@ -296,7 +306,7 @@ if [ "$INSTALL_DMG" -eq 1 ]; then
     log "Downloading ${ASSET_NAME} (${RELEASE_TAG}) to ${DMG_PATH}..."
     curl -fSL --progress-bar "$ASSET_URL" -o "$DMG_PATH"
     verify_sha256 "$DMG_PATH" "$ASSET_NAME" "$CHECKSUMS_URL" "$TMP_DIR"
-    log "Opening ${DMG_PATH} — drag 'Oxidite Console.app' into Applications."
+    log "Opening ${DMG_PATH} — drag 'Oxidite.app' into Applications."
     open "$DMG_PATH" || true
     exit 0
 fi
@@ -305,7 +315,7 @@ fi
 need_cmd tar
 need_cmd install
 
-ASSET_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*'"${PLATFORM}"'-'"${TARGET_ARCH}"'\.tar\.gz"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
+ASSET_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*'"${PLATFORM}"'-'"${TARGET_ARCH}"'\.tar\.gz"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
 [ -n "$ASSET_URL" ] || die "No ${PLATFORM}-${TARGET_ARCH}.tar.gz asset found in release ${RELEASE_TAG}."
 ASSET_NAME="${ASSET_URL##*/}"
 ARCHIVE_PATH="${TMP_DIR}/${ASSET_NAME}"
@@ -319,8 +329,24 @@ EXTRACTED_BIN="$(find "$TMP_DIR" -type f -name "$BIN_NAME" | head -n1)"
 [ -n "$EXTRACTED_BIN" ] || die "Archive ${ASSET_NAME} did not contain '${BIN_NAME}'."
 
 TARGET_DIR="$(resolve_install_dir)"
-install_binary "$EXTRACTED_BIN" "$TARGET_DIR"
+install_binary "$EXTRACTED_BIN" "$TARGET_DIR" "$BIN_NAME"
 log "Installed ${BIN_NAME} ${RELEASE_TAG} to ${TARGET_DIR}/${BIN_NAME}"
+
+# The desktop app ships in the same archive. Releases built before it existed only contain
+# oxidited, so it is optional.
+app_bin="$(find "$TMP_DIR" -type f -name "$APP_NAME" | head -n1)"
+if [ -n "$app_bin" ]; then
+    install_binary "$app_bin" "$TARGET_DIR" "$APP_NAME"
+    log "Installed ${APP_NAME} ${RELEASE_TAG} to ${TARGET_DIR}/${APP_NAME}"
+    # The control panel was folded into the app; drop a copy left by an older install.
+    legacy="${TARGET_DIR}/${LEGACY_CONSOLE_NAME}"
+    if [ -f "$legacy" ]; then
+        if [ -w "$TARGET_DIR" ]; then rm -f "$legacy"; else sudo rm -f "$legacy"; fi
+        log "Removed obsolete ${legacy}"
+    fi
+else
+    log "Note: ${ASSET_NAME} does not include the '${APP_NAME}' desktop app (only the gateway was installed)."
+fi
 
 case ":${PATH}:" in
     *":${TARGET_DIR}:"*) ;;
@@ -334,6 +360,7 @@ if [ "$PLATFORM" = "linux" ] && [ "$WITH_SYSTEMD" -eq 1 ]; then
     if command -v systemctl >/dev/null 2>&1; then
         UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
         mkdir -p "$UNIT_DIR"
+        EXEC_LINE="$(printf '%s/%s' "$TARGET_DIR" "$BIN_NAME" | sed 's/%/%%/g')"
         cat > "${UNIT_DIR}/oxidited.service" <<UNIT
 [Unit]
 Description=Oxidite Terminal Session Gateway
@@ -341,7 +368,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${TARGET_DIR}/${BIN_NAME}
+ExecStart="${EXEC_LINE}"
 Restart=on-failure
 RestartSec=3
 Environment=OXIDITE_HOST=127.0.0.1
@@ -360,10 +387,10 @@ UNIT
 fi
 
 if ! command -v tailscale >/dev/null 2>&1; then
-    log "Tip: Install Tailscale and run 'tailscale serve --bg 3030' for secure phone access."
+    log "Tip: Install Tailscale and run 'tailscale serve --bg 3030' for secure remote access."
 fi
 if ! command -v tmux >/dev/null 2>&1; then
     log "Tip: Install 'tmux' on remote SSH targets to preserve sessions across network drops."
 fi
 
-log "Run '${BIN_NAME}' to start the gateway on http://127.0.0.1:3030"
+log "Run '${APP_NAME}' to open the desktop app; it starts the local gateway for you. Run '${BIN_NAME}' to start the gateway on its own (127.0.0.1:3030)."

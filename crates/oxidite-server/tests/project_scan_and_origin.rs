@@ -74,7 +74,6 @@ async fn api_project_scan_enforces_auth_and_workspace_roots() {
     let state = AppState {
         manager,
         token: token.clone(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: sec,
         auth: UserStore::new(),

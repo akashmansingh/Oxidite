@@ -3,12 +3,12 @@
     Guided one-line installer for Oxidite on Windows x64 (for both technical and non-technical users).
 
 .DESCRIPTION
-    1. Checks recommended prerequisites (Tailscale for private phone access) and optionally installs
-       via winget (oxidite-console runs natively in pure Rust with zero WebView2 dependency).
-    2. Downloads SHA-256-verified release binaries (oxidited.exe, oxidite-console.exe)
+    1. Checks recommended prerequisites (Tailscale for private remote access) and optionally installs
+       via winget (the app is pure Rust with no WebView2 dependency).
+    2. Downloads SHA-256-verified release binaries (oxidite.exe, oxidited.exe)
        into %LOCALAPPDATA%\Oxidite\bin and adds them to your user PATH (no Administrator prompt needed),
        OR downloads and runs the per-user Windows MSI installer when -Msi is specified.
-    3. Creates Start Menu and Desktop shortcuts for Oxidite Console and can launch it immediately.
+    3. Creates Start Menu and Desktop shortcuts for Oxidite and can launch the app immediately.
 
 .EXAMPLE
     irm https://raw.githubusercontent.com/akashmansingh/Oxidite/main/scripts/install.ps1 | iex
@@ -23,7 +23,7 @@ param(
     [switch]$Msi,
     [switch]$PreRelease,
     [switch]$Beta,
-    [switch]$SkipConsole,
+    [switch]$SkipConsole, # ignored: kept so existing commands keep working
     [switch]$InstallPrereqs,
     [switch]$SkipPrereqs,
     [switch]$NoShortcuts,
@@ -46,21 +46,6 @@ function Write-Warn([string]$Message) {
     Write-Host "[oxidite-install] $Message" -ForegroundColor Yellow
 }
 
-function Test-WebView2Installed {
-    $keys = @(
-        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
-        "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
-        "HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-    )
-    foreach ($k in $keys) {
-        if (Test-Path $k) {
-            $pv = (Get-ItemProperty -Path $k -ErrorAction SilentlyContinue).pv
-            if ($pv -and $pv -ne "0.0.0.0") { return $true }
-        }
-    }
-    return $false
-}
-
 function Test-TailscaleInstalled {
     if (Get-Command tailscale -ErrorAction SilentlyContinue) { return $true }
     return (Test-Path "C:\Program Files\Tailscale\tailscale.exe")
@@ -69,9 +54,8 @@ function Test-TailscaleInstalled {
 function Ensure-Prerequisites {
     if ($SkipPrereqs) { return }
     $missing = @()
-    # Native Rust GPU console requires no Edge WebView2 Runtime.
     if (-not (Test-TailscaleInstalled)) {
-        $missing += [PSCustomObject]@{ Name = "Tailscale (for secure phone access)"; Id = "Tailscale.Tailscale"; Required = $false }
+        $missing += [PSCustomObject]@{ Name = "Tailscale (for secure remote access)"; Id = "Tailscale.Tailscale"; Required = $false }
     }
     if ($missing.Count -eq 0) {
         Write-Ok "All recommended prerequisites (Tailscale) are installed."
@@ -85,7 +69,7 @@ function Ensure-Prerequisites {
     }
 
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-        Write-Warn "winget is not available. You can install missing prerequisites from Oxidite Console -> Setup Prerequisites later."
+        Write-Warn "winget is not available. You can install missing prerequisites from Oxidite -> Settings later."
         return
     }
 
@@ -102,7 +86,7 @@ function Ensure-Prerequisites {
     }
 
     if (-not $shouldInstall) {
-        Write-Step "Skipping prerequisite installation (re-run with -InstallPrereqs or use Setup Prerequisites inside Oxidite Console)."
+        Write-Step "Skipping prerequisite installation (re-run with -InstallPrereqs or use Settings inside Oxidite)."
         return
     }
 
@@ -124,12 +108,24 @@ function New-AppShortcut([string]$ShortcutPath, [string]$TargetPath, [string]$Wo
     $sc.Save()
 }
 
+$ExplorerMenuKeys = @(
+    "HKCU:\Software\Classes\Directory\shell\Oxidite",
+    "HKCU:\Software\Classes\Directory\Background\shell\Oxidite"
+)
+
 if ($Uninstall) {
-    foreach ($proc in @("oxidite-console", "oxidited")) {
+    foreach ($key in $ExplorerMenuKeys) {
+        if (Test-Path $key) { Remove-Item -Path $key -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    schtasks.exe /Delete /TN "OxiditeGateway" /F 2>$null | Out-Null
+    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Oxidite" -ErrorAction SilentlyContinue
+    foreach ($proc in @("oxidite", "oxidite-console", "oxidited")) {
         Get-Process -Name $proc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }
     foreach ($scPath in @(
+        (Join-Path ([Environment]::GetFolderPath("Desktop")) "Oxidite.lnk"),
         (Join-Path ([Environment]::GetFolderPath("Desktop")) "Oxidite Console.lnk"),
+        (Join-Path ([Environment]::GetFolderPath("Programs")) "Oxidite\Oxidite.lnk"),
         (Join-Path ([Environment]::GetFolderPath("Programs")) "Oxidite\Oxidite Console.lnk")
     )) {
         if (Test-Path $scPath) { Remove-Item -Path $scPath -Force -ErrorAction SilentlyContinue }
@@ -227,6 +223,11 @@ try {
         Write-Step "Verified SHA-256 for $AssetName."
     }
 
+    # Stop running Oxidite binaries cleanly before MSI or portable binary upgrade
+    foreach ($proc in @("oxidite", "oxidite-console", "oxidited")) {
+        Get-Process -Name $proc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+
     if ($Msi) {
         $msiAsset = $assetsByName.Keys | Where-Object { $_ -like "oxidite-*-x64.msi" } | Select-Object -First 1
         if (-not $msiAsset) {
@@ -240,16 +241,11 @@ try {
             throw "MSI installer exited with code $($proc.ExitCode)."
         }
         Write-Ok "Oxidite $releaseTag installed via MSI."
-        $installedConsole = Join-Path $env:LOCALAPPDATA "Oxidite\bin\oxidite-console.exe"
-        if ($Launch -and (Test-Path $installedConsole)) {
-            Start-Process -FilePath $installedConsole
+        $installedApp = Join-Path $env:LOCALAPPDATA "Oxidite\bin\oxidite.exe"
+        if ($Launch -and (Test-Path $installedApp)) {
+            Start-Process -FilePath $installedApp
         }
         return
-    }
-
-    # Stop running Oxidite binaries cleanly if upgrading in place
-    foreach ($proc in @("oxidite-console", "oxidited")) {
-        Get-Process -Name $proc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
@@ -258,37 +254,53 @@ try {
     Download-VerifiedAsset -AssetName "oxidited-windows-x64.exe" -DestPath $gwTmp
     Copy-Item -Path $gwTmp -Destination (Join-Path $InstallDir "oxidited.exe") -Force
 
-    $consoleDest = Join-Path $InstallDir "oxidite-console.exe"
-    $installedConsoleBin = $false
-    if (-not $SkipConsole -and $assetsByName.ContainsKey("oxidite-console-windows-x64.exe")) {
-        $conTmp = Join-Path $tmpDir "oxidite-console.exe"
-        Download-VerifiedAsset -AssetName "oxidite-console-windows-x64.exe" -DestPath $conTmp
-        Copy-Item -Path $conTmp -Destination $consoleDest -Force
-        $installedConsoleBin = $true
+    # The native desktop app. Releases built before it existed only publish oxidited and the console.
+    $appDest = Join-Path $InstallDir "oxidite.exe"
+    $installedApp = $false
+    if ($assetsByName.ContainsKey("oxidite-windows-x64.exe")) {
+        $appTmp = Join-Path $tmpDir "oxidite.exe"
+        Download-VerifiedAsset -AssetName "oxidite-windows-x64.exe" -DestPath $appTmp
+        Copy-Item -Path $appTmp -Destination $appDest -Force
+        $installedApp = $true
+    } else {
+        Write-Warn "Release $releaseTag does not include the Oxidite desktop app (oxidite-windows-x64.exe); installing the gateway only."
+    }
 
-        if ($assetsByName.ContainsKey("WebView2Loader.dll")) {
-            $wvTmp = Join-Path $tmpDir "WebView2Loader.dll"
-            Download-VerifiedAsset -AssetName "WebView2Loader.dll" -DestPath $wvTmp
-            Copy-Item -Path $wvTmp -Destination (Join-Path $InstallDir "WebView2Loader.dll") -Force
+    # The control panel was folded into the app; drop what an older install left behind.
+    if ($installedApp) {
+        foreach ($stale in @(
+            (Join-Path $InstallDir "oxidite-console.exe"),
+            (Join-Path $InstallDir "WebView2Loader.dll"),
+            (Join-Path ([Environment]::GetFolderPath("Desktop")) "Oxidite Console.lnk"),
+            (Join-Path ([Environment]::GetFolderPath("Programs")) "Oxidite\Oxidite Console.lnk")
+        )) {
+            if (Test-Path $stale) { Remove-Item -Path $stale -Force -ErrorAction SilentlyContinue }
         }
     }
 
     # Create Start Menu & Desktop shortcuts for effortless 1-click launch
-    if ($installedConsoleBin -and -not $NoShortcuts) {
+    if ($installedApp -and -not $NoShortcuts) {
         try {
             $startDir = Join-Path ([Environment]::GetFolderPath("Programs")) "Oxidite"
             New-Item -ItemType Directory -Path $startDir -Force | Out-Null
             New-AppShortcut `
-                -ShortcutPath (Join-Path $startDir "Oxidite Console.lnk") `
-                -TargetPath $consoleDest `
+                -ShortcutPath (Join-Path $startDir "Oxidite.lnk") `
+                -TargetPath $appDest `
                 -WorkingDir $InstallDir `
-                -Description "Oxidite Terminal Gateway Control Panel"
+                -Description "Oxidite native terminal"
             New-AppShortcut `
-                -ShortcutPath (Join-Path ([Environment]::GetFolderPath("Desktop")) "Oxidite Console.lnk") `
-                -TargetPath $consoleDest `
+                -ShortcutPath (Join-Path ([Environment]::GetFolderPath("Desktop")) "Oxidite.lnk") `
+                -TargetPath $appDest `
                 -WorkingDir $InstallDir `
-                -Description "Oxidite Terminal Gateway Control Panel"
-            Write-Step "Created Start Menu and Desktop shortcuts for Oxidite Console."
+                -Description "Oxidite native terminal"
+            Write-Step "Created Start Menu and Desktop shortcuts."
+            foreach ($key in $ExplorerMenuKeys) {
+                New-Item -Path "$key\command" -Force | Out-Null
+                Set-ItemProperty -Path $key -Name "(default)" -Value "Open in Oxidite"
+                Set-ItemProperty -Path $key -Name "Icon" -Value $appDest
+                Set-ItemProperty -Path "$key\command" -Name "(default)" -Value "`"$appDest`" --cwd `"%V`""
+            }
+            Write-Step "Added 'Open in Oxidite' to the Explorer folder menu."
         } catch {
             Write-Warn "Could not create shortcuts: $_"
         }
@@ -309,11 +321,11 @@ try {
     }
 
     Write-Ok "Installed Oxidite $releaseTag to $InstallDir"
-    Write-Host "  Open 'Oxidite Console' from your Desktop/Start Menu, or run 'oxidited' in a terminal." -ForegroundColor White
+    Write-Host "  Open 'Oxidite' from your Desktop/Start Menu, or run 'oxidite' in a terminal (it starts the gateway for you)." -ForegroundColor White
 
-    if ($installedConsoleBin -and $Launch) {
-        Write-Step "Launching Oxidite Console..."
-        Start-Process -FilePath $consoleDest -WorkingDirectory $InstallDir
+    if ($installedApp -and $Launch) {
+        Write-Step "Launching Oxidite..."
+        Start-Process -FilePath $appDest -WorkingDirectory $InstallDir
     }
 } finally {
     if (Test-Path $tmpDir) {

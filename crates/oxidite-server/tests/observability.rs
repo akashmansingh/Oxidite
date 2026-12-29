@@ -45,7 +45,6 @@ async fn test_prometheus_metrics_and_readiness_endpoints() {
     let state = AppState {
         manager: SessionManager::new(),
         token: "test-token".into(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: UserStore::new(),

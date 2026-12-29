@@ -16,4 +16,4 @@ We aim to acknowledge reports within 48 hours and ship a verified fix with regre
 
 ## Security Architecture
 
-See [docs/threat-model.md](docs/threat-model.md) for Oxidite's security invariants (loopback-first binding, zero-transmission PBKDF2/AES-256-GCM Local Vault, Argon2id device hashing, single-use `#pair=` QR grants, private Tailscale Serve boundary guards, and blocked secret-directory reads).
+See [docs/threat-model.md](docs/threat-model.md) for Oxidite's security invariants (loopback-first binding, zero-transmission PBKDF2/AES-256-GCM Local Vault, Argon2id device hashing, single-use device enrollment grants, private Tailscale Serve boundary guards, and blocked secret-directory reads).

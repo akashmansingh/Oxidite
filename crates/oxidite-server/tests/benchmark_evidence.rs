@@ -91,24 +91,9 @@ async fn spawn_benchmark_server() -> (std::net::SocketAddr, String, DeviceStore)
     let token = "benchmark-admin-bootstrap-token".to_string();
     store.register_bootstrap_grant(&token, "admin").await;
 
-    let manifest_static = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|root| root.join("web").join("dist"))
-        .unwrap_or_else(|| std::path::PathBuf::from("web/dist"));
-
-    let static_dir = if manifest_static.exists() {
-        manifest_static.to_string_lossy().to_string()
-    } else if std::path::Path::new("web/dist").exists() {
-        "web/dist".into()
-    } else {
-        "../../web/dist".into()
-    };
-
     let state = AppState {
         manager: SessionManager::new(),
         token: token.clone(),
-        static_dir,
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth: UserStore::new(),
@@ -138,102 +123,6 @@ async fn test_benchmark_scenarios_and_redaction_invariants() {
     let (addr, admin_token, store) = spawn_benchmark_server().await;
     let mut sink = BoundedEvidenceSink::new(100, 256 * 1024);
 
-    // Scenario 1: Cold static HTML asset
-    {
-        let trace_id = Uuid::new_v4().to_string();
-        let start = Instant::now();
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        let req = b"GET /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-        stream.write_all(req).await.unwrap();
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).await.unwrap();
-        let duration = start.elapsed().as_secs_f64() * 1000.0;
-        let resp = String::from_utf8_lossy(&buf);
-
-        let status = if resp.starts_with("HTTP/1.1 200") {
-            200
-        } else {
-            404
-        };
-        let cache_control = resp
-            .lines()
-            .find(|l| l.to_lowercase().starts_with("cache-control:"))
-            .map(|l| l.split(':').nth(1).unwrap().trim().to_string())
-            .unwrap_or_default();
-
-        assert_eq!(cache_control, "no-cache");
-        sink.record(BenchmarkRecord {
-            scenario_id: "cold_static_html".into(),
-            trace_id,
-            route_class: "html".into(),
-            status,
-            cache_decision: cache_control,
-            bytes_sent: req.len() as u64,
-            bytes_received: buf.len() as u64,
-            duration_ms: duration,
-            ws_counters: None,
-        });
-    }
-
-    // Scenario 2: Warm fingerprinted static asset
-    {
-        let manifest_static = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|root| root.join("web").join("dist"))
-            .unwrap_or_else(|| std::path::PathBuf::from("web/dist"));
-        let asset_name = if let Ok(entries) = std::fs::read_dir(manifest_static.join("assets")) {
-            entries
-                .filter_map(|e| e.ok())
-                .find(|e| {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    name.ends_with(".css") || name.ends_with(".js")
-                })
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .unwrap_or_else(|| "index-gmRLFR5Z.css".to_string())
-        } else {
-            "index-gmRLFR5Z.css".to_string()
-        };
-
-        let trace_id = Uuid::new_v4().to_string();
-        let start = Instant::now();
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        let req = format!(
-            "GET /assets/{asset_name} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(req.as_bytes()).await.unwrap();
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).await.unwrap();
-        let duration = start.elapsed().as_secs_f64() * 1000.0;
-        let resp = String::from_utf8_lossy(&buf);
-
-        let status = if resp.starts_with("HTTP/1.1 200") {
-            200
-        } else {
-            404
-        };
-        let cache_control = resp
-            .lines()
-            .find(|l| l.to_lowercase().starts_with("cache-control:"))
-            .map(|l| l.split(':').nth(1).unwrap().trim().to_string())
-            .unwrap_or_default();
-
-        if status == 200 {
-            assert!(cache_control.contains("immutable"));
-        }
-        sink.record(BenchmarkRecord {
-            scenario_id: "warm_fingerprinted_asset".into(),
-            trace_id,
-            route_class: "fingerprinted_asset".into(),
-            status,
-            cache_decision: cache_control,
-            bytes_sent: req.len() as u64,
-            bytes_received: buf.len() as u64,
-            duration_ms: duration,
-            ws_counters: None,
-        });
-    }
-
     // Scenario 3: Traversal rejection
     {
         let trace_id = Uuid::new_v4().to_string();
@@ -246,14 +135,16 @@ async fn test_benchmark_scenarios_and_redaction_invariants() {
         let duration = start.elapsed().as_secs_f64() * 1000.0;
         let resp = String::from_utf8_lossy(&buf);
 
-        let status = if resp.starts_with("HTTP/1.1 400") {
-            400
-        } else {
-            200
-        };
-        assert_eq!(
-            status, 400,
-            "Directory traversal must return 400 Bad Request"
+        // The gateway serves no static files, so a traversal path is simply an unknown route.
+        let status: u16 = resp
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(status, 404, "Directory traversal must not match any route");
+        assert!(
+            !resp.contains("root:"),
+            "Directory traversal must never return file contents"
         );
 
         sink.record(BenchmarkRecord {
@@ -492,7 +383,7 @@ async fn test_benchmark_scenarios_and_redaction_invariants() {
     // VERIFICATION: Ensure the generated NDJSON contains all scenarios
     let ndjson = sink.to_ndjson();
     let lines: Vec<&str> = ndjson.lines().collect();
-    assert_eq!(lines.len(), 8, "Must contain exactly 8 benchmark records");
+    assert_eq!(lines.len(), 6, "Must contain exactly 6 benchmark records");
 
     // REDACTION VERIFICATION: Prove no secrets, PINs, or terminal output leak
     assert!(

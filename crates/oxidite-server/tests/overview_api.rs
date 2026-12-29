@@ -111,7 +111,6 @@ async fn overview_reports_exact_counts_and_devices_report_live_connection() {
     let state = AppState {
         manager: SessionManager::new(),
         token: "bootstrap-secret-123".into(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: SecurityConfig::default(),
         auth,

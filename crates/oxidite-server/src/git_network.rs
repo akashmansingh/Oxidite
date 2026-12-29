@@ -196,6 +196,11 @@ pub async fn run_git_network_output(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let child = cmd
         .spawn()
@@ -437,19 +442,19 @@ mod tests {
 
     #[test]
     fn scrubs_https_and_ssh_embedded_credentials() {
-        let raw = "fatal: repository 'https://akash:ghp_SuperSecretToken123@github.com/akash/Oxidite.git/' not found";
+        let raw = "fatal: repository 'https://testuser:tok_redacted_fixture_123@github.com/oxidite-org/oxidite.git/' not found";
         let scrubbed = scrub_credentials(raw);
-        assert!(!scrubbed.contains("ghp_SuperSecretToken123"));
-        assert!(!scrubbed.contains("akash:"));
+        assert!(!scrubbed.contains("tok_redacted_fixture_123"));
+        assert!(!scrubbed.contains("testuser:"));
         assert_eq!(
             scrubbed,
-            "fatal: repository 'https://***@github.com/akash/Oxidite.git/' not found"
+            "fatal: repository 'https://***@github.com/oxidite-org/oxidite.git/' not found"
         );
     }
 
     #[test]
     fn leaves_clean_urls_untouched() {
-        let raw = "From https://github.com/akashmansingh/Oxidite";
+        let raw = "From https://github.com/oxidite-org/oxidite";
         assert_eq!(scrub_credentials(raw), raw);
     }
 

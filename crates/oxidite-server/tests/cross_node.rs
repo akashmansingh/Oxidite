@@ -35,7 +35,6 @@ fn make_state(
     AppState {
         manager: SessionManager::new(),
         token: ADMIN_TOKEN.to_string(),
-        static_dir: "web/dist".into(),
         known_hosts: oxidite_ssh::KnownHostsStore::new(),
         security: oxidite_server::security::SecurityConfig::default(),
         auth: oxidite_server::auth::UserStore::new(),
