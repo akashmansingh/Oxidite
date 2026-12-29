@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Upper bound on panes rebuilt from a file.
-pub const MAX_RESTORED_PANES: usize = 32;
+pub const MAX_RESTORED_PANES: usize = 128;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SavedPane {

@@ -41,7 +41,12 @@ pub fn setting_card(
     card_frame(p).show(ui, |ui| {
         let inner_w = (card_w - 34.0).max(160.0);
         ui.set_width(inner_w);
-        let left_w = (inner_w - ctrl_w - 14.0).max(120.0);
+        let eff_ctrl_w = if ctrl_w > 120.0 {
+            ctrl_w.min((inner_w * 0.48).max(140.0))
+        } else {
+            ctrl_w.min((inner_w * 0.40).max(80.0))
+        };
+        let left_w = (inner_w - eff_ctrl_w - 14.0).max(120.0);
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(left_w, 0.0),
@@ -58,9 +63,12 @@ pub fn setting_card(
                 },
             );
             ui.allocate_ui_with_layout(
-                Vec2::new(ctrl_w, 28.0),
+                Vec2::new(eff_ctrl_w, 28.0),
                 Layout::right_to_left(Align::Center),
-                |ui| changed = add_control(ui),
+                |ui| {
+                    ui.set_max_width(eff_ctrl_w);
+                    changed = add_control(ui);
+                },
             );
         });
     });
@@ -163,8 +171,10 @@ pub fn dropdown<K: AsRef<str>, L: AsRef<str>>(
         .find(|(key, _)| key.as_ref() == value.as_str())
         .or_else(|| choices.first())
         .map_or("", |(_, label)| tr(label.as_ref()));
+    let bounded_w = width.min(ui.available_width().max(120.0));
     egui::ComboBox::from_id_salt(id)
-        .width(width)
+        .width(bounded_w)
+        .truncate()
         .selected_text(selected)
         .show_ui(ui, |ui| {
             for (key, label) in choices {

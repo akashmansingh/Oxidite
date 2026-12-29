@@ -889,7 +889,7 @@ impl GitDockState {
 
         // Branchbar: [branch_icon current_branch ▾]  ...  [Fetch | ▾]
         let (br_rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
         ui.painter().line_segment(
             [
                 Pos2::new(br_rect.left(), br_rect.bottom()),
@@ -1125,7 +1125,7 @@ impl GitDockState {
             !self.changes.files.is_empty() && self.changes.files.iter().all(|f| f.staged);
         let can_stage = self.changes.is_repo && !self.changes.files.is_empty() && !self.busy;
         let (sr_rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
         ui.painter().line_segment(
             [
                 Pos2::new(sr_rect.left(), sr_rect.bottom()),

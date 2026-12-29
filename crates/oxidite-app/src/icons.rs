@@ -211,6 +211,7 @@ pub enum IconName {
     Close,
     ResizeDiag,
     Mic,
+    Settings,
 }
 
 fn pt(rect: Rect, grid: f32, x: f32, y: f32) -> Pos2 {
@@ -419,16 +420,30 @@ pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) 
             painter.circle_filled(p24(17.25, 18.75), rad, color);
         }
         IconName::Expand => {
+            // Pixel-snapped opposing diagonal arrows + crisp arrowheads for any DPI/zoom.
+            let cw = crisp_width(1.65 * scale, ppp);
+            let st = Stroke::new(cw, color);
+            let odd = (cw * ppp).round() as i32 % 2 == 1;
+            let shift = if odd { 0.5 } else { 0.0 };
+            let snap_pt = |x: f32, y: f32| {
+                let pt_raw = p16(x, y);
+                Pos2::new(
+                    ((pt_raw.x * ppp - shift).round() + shift) / ppp,
+                    ((pt_raw.y * ppp - shift).round() + shift) / ppp,
+                )
+            };
+            let tr = snap_pt(13.25, 2.75);
+            let bl = snap_pt(2.75, 13.25);
             painter.add(Shape::line(
-                vec![p16(9.5, 2.5), p16(13.5, 2.5), p16(13.5, 6.5)],
-                stroke,
+                vec![snap_pt(9.0, 2.75), tr, snap_pt(13.25, 7.0)],
+                st,
             ));
+            painter.line_segment([tr, snap_pt(8.75, 7.25)], st);
             painter.add(Shape::line(
-                vec![p16(6.5, 13.5), p16(2.5, 13.5), p16(2.5, 9.5)],
-                stroke,
+                vec![snap_pt(7.0, 13.25), bl, snap_pt(2.75, 9.0)],
+                st,
             ));
-            painter.line_segment([p16(13.5, 2.5), p16(9.0, 7.0)], stroke);
-            painter.line_segment([p16(2.5, 13.5), p16(7.0, 9.0)], stroke);
+            painter.line_segment([bl, snap_pt(7.25, 8.75)], st);
         }
         IconName::Devices => {
             painter.rect_stroke(
@@ -555,6 +570,28 @@ pub fn draw_icon(painter: &Painter, rect: Rect, kind: IconName, color: Color32) 
             ));
             painter.line_segment([p16(12.5, 3.5), p16(9.0, 7.0)], stroke);
             painter.line_segment([p16(3.5, 12.5), p16(7.0, 9.0)], stroke);
+        }
+        IconName::Settings => {
+            // Crisp vector 8-tooth cog + hub ring snapped to device pixels.
+            let cw = crisp_width(1.55 * scale, ppp);
+            let st = Stroke::new(cw, color);
+            let r_outer = rect.width().min(rect.height()) * 0.305;
+            let r_tip = rect.width().min(rect.height()) * 0.435;
+            let r_hub = rect.width().min(rect.height()) * 0.135;
+            let c = Pos2::new(
+                (rect.center().x * ppp).round() / ppp,
+                (rect.center().y * ppp).round() / ppp,
+            );
+            painter.circle_stroke(c, r_outer, st);
+            painter.circle_stroke(c, r_hub, st);
+            let tooth_st = Stroke::new(crisp_width(2.05 * scale, ppp), color);
+            for i in 0..8 {
+                let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = angle.sin_cos();
+                let inner = Pos2::new(c.x + cos * r_outer, c.y + sin * r_outer);
+                let outer = Pos2::new(c.x + cos * r_tip, c.y + sin * r_tip);
+                painter.line_segment([inner, outer], tooth_st);
+            }
         }
     }
 }

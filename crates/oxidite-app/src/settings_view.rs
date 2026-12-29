@@ -858,12 +858,14 @@ impl SettingsViewState {
         rt: &Runtime,
         tx: &std_mpsc::Sender<SettingsBgEvent>,
     ) {
+        let prof_w = profile_dropdown_width(ui, p, &self.shell_profiles);
+        let card_ctrl_w = (prof_w + 26.0).min((ui.available_width() * 0.48).max(230.0));
         setting_card(
             ui,
             p,
             "Default profile",
             "Opens from the + button and the new tab shortcut.",
-            270.0,
+            card_ctrl_w,
             |ui| {
                 profile_dropdown(
                     ui,
@@ -1748,19 +1750,7 @@ fn rect_box_btn<'a>(ui: &egui::Ui, label: &str) -> egui::Button<'a> {
         .min_size(Vec2::new(58.0, 26.0))
 }
 
-fn profile_dropdown(
-    ui: &mut egui::Ui,
-    p: &UiPalette,
-    atlas: &IconAtlas,
-    profiles: &[ShellProfileInfo],
-    value: &mut String,
-) -> bool {
-    let mut changed = false;
-    let chosen = profiles.iter().find(|s| &s.id == value);
-    let badge = |ui: &egui::Ui, center: Pos2, kind: &str| {
-        let rect = Rect::from_center_size(center, Vec2::splat(16.0));
-        icons::draw_agent_badge(ui.painter(), rect, atlas, None, Some(kind), false, p);
-    };
+fn profile_dropdown_width(ui: &egui::Ui, p: &UiPalette, profiles: &[ShellProfileInfo]) -> f32 {
     let mut combo_w = 230.0_f32;
     for profile in profiles {
         let lw = ui
@@ -1774,9 +1764,31 @@ fn profile_dropdown(
             .x;
         combo_w = combo_w.max(lw + 64.0);
     }
-    let combo_w = combo_w.clamp(230.0, 380.0);
+    combo_w.clamp(230.0, 380.0)
+}
+
+fn profile_dropdown(
+    ui: &mut egui::Ui,
+    p: &UiPalette,
+    atlas: &IconAtlas,
+    profiles: &[ShellProfileInfo],
+    value: &mut String,
+) -> bool {
+    let mut changed = false;
+    let chosen = profiles.iter().find(|s| &s.id == value);
+    let badge = |ui: &egui::Ui, center: Pos2, kind: &str| {
+        let rect = Rect::from_center_size(center, Vec2::splat(16.0));
+        icons::draw_agent_badge(ui.painter(), rect, atlas, None, Some(kind), false, p);
+    };
+    let max_combo = if chosen.is_some() {
+        (ui.available_width() - 26.0).max(160.0)
+    } else {
+        ui.available_width().max(160.0)
+    };
+    let combo_w = profile_dropdown_width(ui, p, profiles).min(max_combo);
     egui::ComboBox::from_id_salt("set-default-profile")
         .width(combo_w)
+        .truncate()
         .selected_text(chosen.map_or(tr("System default"), |s| s.label.as_str()))
         .show_ui(ui, |ui| {
             if menu_row_indented(ui, p, value.is_empty(), tr("System default"), 34.0).clicked() {

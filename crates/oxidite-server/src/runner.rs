@@ -521,6 +521,15 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
     {
         security.ssh_key_dir = Some(std::path::PathBuf::from(ssh_dir.trim()));
     }
+    if let Ok(max_sess) = std::env::var("OXIDITE_MAX_SESSIONS_PER_USER")
+        && let Ok(parsed) = max_sess.trim().parse::<usize>()
+        && parsed >= 1
+    {
+        security.max_sessions_per_user = parsed.clamp(1, 4096);
+    } else if !security.is_non_loopback() {
+        // Loopback desktop usage permits unconstrained split panes and tabs cleanly.
+        security.max_sessions_per_user = 256;
+    }
     if security.is_non_loopback() && security.workspace_roots.is_empty() {
         tracing::warn!(
             "Gateway bound to non-loopback address without OXIDITE_WORKSPACE_ROOTS confinement; set OXIDITE_WORKSPACE_ROOTS to restrict host filesystem and Git access"

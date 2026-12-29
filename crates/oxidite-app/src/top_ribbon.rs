@@ -11,7 +11,7 @@ use crate::theme_sync;
 use crate::web_themes::UiPalette;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, ScrollArea, Sense,
-    Stroke, TextureHandle, Vec2,
+    Stroke, Vec2,
 };
 use oxidite_client::{LinkState, ShellProfileInfo};
 
@@ -79,7 +79,6 @@ pub fn show_top_ribbon(
     ctx: &egui::Context,
     p: &UiPalette,
     icon_atlas: &IconAtlas,
-    setting_tex: &TextureHandle,
     model: &mut TopRibbonModel<'_>,
 ) -> Option<TopRibbonAction> {
     let mut action = None;
@@ -151,9 +150,7 @@ pub fn show_top_ribbon(
                     Pos2::new(tab_area_left, tb_r.top()),
                     Pos2::new(tab_area_right, tb_r.bottom()),
                 );
-                if let Some(tab_act) =
-                    show_tabbar_contents(ui, rest_rect, p, icon_atlas, setting_tex, model)
-                {
+                if let Some(tab_act) = show_tabbar_contents(ui, rest_rect, p, icon_atlas, model) {
                     action = Some(tab_act);
                 }
 
@@ -440,7 +437,6 @@ fn show_tabbar_contents(
     rest_rect: Rect,
     p: &UiPalette,
     icon_atlas: &IconAtlas,
-    setting_tex: &TextureHandle,
     model: &mut TopRibbonModel<'_>,
 ) -> Option<TopRibbonAction> {
     let mut action = None;
@@ -559,21 +555,16 @@ fn show_tabbar_contents(
                 },
             );
 
-            // Right .rib cluster (Settings sits rightmost right beside OS caption controls)
+            // Right .rib cluster (Settings fills its full compartment right up to OS caption separator)
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.x = 0.0;
 
-                if icons::texture_icon_button(
+                if rib_compartment_btn(
                     ui,
-                    setting_tex,
-                    icons::TextureIconStyle {
-                        btn_size: Vec2::splat(30.0),
-                        icon_px: 16.0,
-                        pressed: model.settings_open
-                            && model.settings_section == SettingsSection::Appearance,
-                        tint_fg: true,
-                    },
+                    IconName::Settings,
+                    16.0,
+                    38.0,
+                    model.settings_open && model.settings_section == SettingsSection::Appearance,
                     p,
                     tr("Settings (Ctrl+,)"),
                 )
@@ -584,11 +575,11 @@ fn show_tabbar_contents(
 
                 draw_rib_sep(ui, p);
 
-                if icons::icon_button(
+                if rib_compartment_btn(
                     ui,
                     IconName::Expand,
-                    Vec2::splat(28.0),
                     15.0,
+                    36.0,
                     model.focus_mode,
                     p,
                     tr("Focus mode (Ctrl+Shift+Z)"),
@@ -599,6 +590,7 @@ fn show_tabbar_contents(
                 }
 
                 if compact_rib {
+                    ui.add_space(4.0);
                     let more_resp = rib_text_btn(
                         ui,
                         p,
@@ -871,6 +863,47 @@ fn show_tabbar_contents(
     }
 
     action
+}
+
+fn rib_compartment_btn(
+    ui: &mut egui::Ui,
+    icon_name: IconName,
+    icon_px: f32,
+    width: f32,
+    active: bool,
+    p: &UiPalette,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(width, DesignTokens::TOP_RIBBON_H), Sense::click());
+    let fill_r = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.top()),
+        Pos2::new(rect.right(), rect.bottom() - 1.0),
+    );
+    if active {
+        ui.painter().rect_filled(
+            fill_r,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(p.acc.r, p.acc.g, p.acc.b, 36),
+        );
+    } else if resp.hovered() || resp.has_focus() {
+        ui.painter()
+            .rect_filled(fill_r, CornerRadius::ZERO, p.bg3_32());
+    }
+    let fg = if active {
+        p.acc32()
+    } else if resp.hovered() {
+        p.fg32()
+    } else {
+        p.mute32()
+    };
+    icons::draw_icon(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), Vec2::splat(icon_px)),
+        icon_name,
+        fg,
+    );
+    resp.on_hover_text(tooltip)
 }
 
 fn rib_text_btn(

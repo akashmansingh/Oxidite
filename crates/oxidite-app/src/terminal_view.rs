@@ -495,7 +495,8 @@ impl TerminalCanvas {
         });
 
         let (_, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-        if !ui.is_rect_visible(rect) {
+        let minimized = ui.ctx().input(|i| i.viewport().minimized == Some(true));
+        if !ui.is_rect_visible(rect) || minimized {
             return output;
         }
 
@@ -528,14 +529,16 @@ impl TerminalCanvas {
         let (cell_w, cell_h) = self.measure_cell(ui, opts.font_size, opts.line_height);
         self.area = avail;
         let inner = rect.shrink2(Vec2::new(PADDING_X, PADDING_Y));
-        let cols = ((inner.width() / cell_w).floor() as usize).clamp(10, 500) as u16;
-        let rows = ((inner.height() / cell_h).floor() as usize).clamp(3, 200) as u16;
+        if avail.x >= 72.0 && avail.y >= 36.0 {
+            let cols = ((inner.width() / cell_w).floor() as usize).clamp(10, 500) as u16;
+            let rows = ((inner.height() / cell_h).floor() as usize).clamp(3, 200) as u16;
 
-        if cols != self.last_sent_size.cols || rows != self.last_sent_size.rows {
-            self.last_sent_size = TermSize { rows, cols };
-            self.terminal.resize(usize::from(cols), usize::from(rows));
-            self.selection = None;
-            output.resized_to = Some(self.last_sent_size);
+            if cols != self.last_sent_size.cols || rows != self.last_sent_size.rows {
+                self.last_sent_size = TermSize { rows, cols };
+                self.terminal.resize(usize::from(cols), usize::from(rows));
+                self.selection = None;
+                output.resized_to = Some(self.last_sent_size);
+            }
         }
 
         self.trim_block = opts.trim_block_selection;

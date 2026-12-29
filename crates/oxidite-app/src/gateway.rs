@@ -323,6 +323,7 @@ pub async fn ensure_local_gateway() -> Result<GatewayBootstrap, String> {
             known_hosts.to_string_lossy().as_ref(),
         )
         .env("OXIDITE_IDLE_SUSPEND_SECS", "21600")
+        .env("OXIDITE_MAX_SESSIONS_PER_USER", "256")
         .env_remove("OXIDITE_TOKEN")
         .env_remove("OXIDITE_DEVICE_TOKEN")
         .env_remove("OXIDITE_CLUSTER_TOKEN")
