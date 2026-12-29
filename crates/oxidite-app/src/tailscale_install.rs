@@ -250,7 +250,7 @@ mod tests {
             Os::Linux,
             &finder(&["curl", "pkexec", "sudo", "snap", "sh", "tailscale"]),
             false,
-            Some("akash"),
+            Some("oxidite-user"),
         )
         .unwrap();
         assert_eq!(plan.method, "script");
@@ -271,7 +271,12 @@ mod tests {
         assert!(op.optional);
         assert_eq!(
             op.argv,
-            ["/usr/bin/pkexec", "tailscale", "set", "--operator=akash"]
+            [
+                "/usr/bin/pkexec",
+                "tailscale",
+                "set",
+                "--operator=oxidite-user"
+            ]
         );
     }
 

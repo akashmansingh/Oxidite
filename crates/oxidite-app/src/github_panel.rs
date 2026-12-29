@@ -143,7 +143,7 @@ impl GithubPanel {
 
     pub(crate) fn set_sample_overview(&mut self, session: &str, overview: GithubOverview) {
         self.session = Some(session.to_string());
-        self.cwd = Some("/home/akash/Projects/Oxidite".to_string());
+        self.cwd = Some("/home/dev/Projects/Oxidite".to_string());
         self.overview = overview;
     }
 

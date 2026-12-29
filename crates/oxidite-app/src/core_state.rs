@@ -288,11 +288,11 @@ mod tests {
         let (h_sz, h_cwd, h_lbl) = split_dimensions_and_label(
             base,
             false,
-            Some("/home/akash/Projects/Oxidite"),
+            Some("/home/dev/Projects/Oxidite"),
             SplitAxis::Horizontal,
         );
         assert_eq!(h_sz, TermSize { rows: 40, cols: 50 });
-        assert_eq!(h_cwd.as_deref(), Some("/home/akash/Projects/Oxidite"));
+        assert_eq!(h_cwd.as_deref(), Some("/home/dev/Projects/Oxidite"));
         assert_eq!(h_lbl, "Oxidite");
 
         let (v_sz, ssh_cwd, ssh_lbl) =

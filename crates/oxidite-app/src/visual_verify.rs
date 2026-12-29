@@ -292,7 +292,6 @@ fn inside_edge(e: f32, a: Pos2, b: Pos2) -> bool {
 
 struct Assets {
     dot_grid_tex: TextureHandle,
-    setting_tex: TextureHandle,
     logo_tex: TextureHandle,
     icon_atlas: IconAtlas,
 }
@@ -301,12 +300,6 @@ impl Assets {
     fn load(ctx: &egui::Context) -> Self {
         Self {
             dot_grid_tex: design_system::create_dot_grid_texture(ctx),
-            setting_tex: crate::icon_render::load(
-                ctx,
-                "oxidite-setting-icon",
-                32,
-                include_bytes!("../icons/setting-32.rgba"),
-            ),
             logo_tex: crate::icon_render::load(
                 ctx,
                 "oxidite-brand-logo",
@@ -367,7 +360,7 @@ fn sample_project_report() -> ProjectReport {
     ProjectReport {
         wordmark: "OXIDITE".to_string(),
         name: "Oxidite".to_string(),
-        path: "/home/akash/Projects/Oxidite".to_string(),
+        path: "/home/dev/Projects/Oxidite".to_string(),
         git_branch: Some("feat/native-desktop-app".to_string()),
         language: Some("Rust".to_string()),
         languages: vec![
@@ -413,15 +406,15 @@ fn populate_sample_git_dock() -> GitDockState {
             available: true,
             message: String::new(),
             branch: Some("feat/native-desktop-app".to_string()),
-            repo_url: Some("https://github.com/akashmansingh/Oxidite".to_string()),
+            repo_url: Some("https://github.com/oxidite-org/oxidite".to_string()),
             create_pr_url: Some(
-                "https://github.com/akashmansingh/Oxidite/compare/feat/native-desktop-app?expand=1"
+                "https://github.com/oxidite-org/oxidite/compare/feat/native-desktop-app?expand=1"
                     .to_string(),
             ),
             pull_request: Some(oxidite_client::rest::GithubItem {
-                number: 894,
+                number: 142,
                 title: "Add native desktop editor, GitHub issues drawer & agent bar".to_string(),
-                url: "https://github.com/akashmansingh/Oxidite/pull/894".to_string(),
+                url: "https://github.com/oxidite-org/oxidite/pull/142".to_string(),
                 state: "OPEN".to_string(),
                 labels: Vec::new(),
                 author: None,
@@ -432,7 +425,7 @@ fn populate_sample_git_dock() -> GitDockState {
                 oxidite_client::rest::GithubItem {
                     number: 35,
                     title: "scripts/e2e/run.sh can test against an occupied port".to_string(),
-                    url: "https://github.com/akashmansingh/Oxidite/issues/35".to_string(),
+                    url: "https://github.com/oxidite-org/oxidite/issues/35".to_string(),
                     state: "OPEN".to_string(),
                     labels: vec![
                         oxidite_client::rest::GithubLabel {
@@ -447,7 +440,7 @@ fn populate_sample_git_dock() -> GitDockState {
                         },
                     ],
                     author: Some(oxidite_client::rest::GithubAuthor {
-                        login: "akashmansingh".to_string(),
+                        login: "oxidite-dev".to_string(),
                         name: String::new(),
                     }),
                     updated_at: "2026-12-25T11:42:16Z".to_string(),
@@ -457,7 +450,7 @@ fn populate_sample_git_dock() -> GitDockState {
                     number: 34,
                     title: "Valid POSIX filenames containing ':' are rejected by file endpoints"
                         .to_string(),
-                    url: "https://github.com/akashmansingh/Oxidite/issues/34".to_string(),
+                    url: "https://github.com/oxidite-org/oxidite/issues/34".to_string(),
                     state: "OPEN".to_string(),
                     labels: vec![oxidite_client::rest::GithubLabel {
                         name: "security".to_string(),
@@ -465,7 +458,7 @@ fn populate_sample_git_dock() -> GitDockState {
                         description: String::new(),
                     }],
                     author: Some(oxidite_client::rest::GithubAuthor {
-                        login: "akashmansingh".to_string(),
+                        login: "oxidite-dev".to_string(),
                         name: String::new(),
                     }),
                     updated_at: "2026-12-25T11:40:00Z".to_string(),
@@ -478,7 +471,7 @@ fn populate_sample_git_dock() -> GitDockState {
         github,
         changes: GitChangesResponse {
             is_repo: true,
-            folder: Some("/home/akash/Projects/Oxidite".to_string()),
+            folder: Some("/home/dev/Projects/Oxidite".to_string()),
             branch: "feat/native-desktop-app".to_string(),
             ahead: 2,
             behind: 0,
@@ -771,13 +764,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     rib_more_open: &mut rib_more,
                     profile_menu_open: &mut prof_menu,
                 };
-                let _ = top_ribbon::show_top_ribbon(
-                    ctx,
-                    p,
-                    &assets.icon_atlas,
-                    &assets.setting_tex,
-                    &mut model,
-                );
+                let _ = top_ribbon::show_top_ribbon(ctx, p, &assets.icon_atlas, &mut model);
                 let _ = overlays::show_status_bar(
                     ctx,
                     p,
@@ -846,7 +833,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
             let vt_theme = p.to_oxidite_theme();
             let (_blocks, mut canvas) = sample_blocks_and_canvas();
             canvas.feed_bytes(
-                b"\x1b[1;36mClaude Code\x1b[0m  Checking workspace diff and PR #894...\r\n",
+                b"\x1b[1;36mClaude Code\x1b[0m  Checking workspace diff and PR #142...\r\n",
             );
             let mut dock = populate_sample_git_dock();
             dock.github.issues_panel_open = true;
@@ -892,13 +879,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     rib_more_open: &mut rib_more,
                     profile_menu_open: &mut prof_menu,
                 };
-                let _ = top_ribbon::show_top_ribbon(
-                    ctx,
-                    p,
-                    &assets.icon_atlas,
-                    &assets.setting_tex,
-                    &mut model,
-                );
+                let _ = top_ribbon::show_top_ribbon(ctx, p, &assets.icon_atlas, &mut model);
                 let _ = overlays::show_status_bar(
                     ctx,
                     p,
@@ -993,7 +974,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                                 cursor_blink: false,
                                 detect_urls: true,
                                 right_click_paste: true,
-                                search_query: "PR #894",
+                                search_query: "PR #142",
                                 palette: p,
                                 atlas: &assets.icon_atlas,
                             },
@@ -1007,7 +988,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                             "claude",
                             &agent_ctx,
                         );
-                        let mut fq = "PR #894".to_string();
+                        let mut fq = "PR #142".to_string();
                         let mut fi = false;
                         let _ = overlays::show_pane_find_bar(
                             ctx, p, stage_rect, &mut fq, &mut fi, 0, 1,
@@ -1245,13 +1226,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     rib_more_open: &mut rib_more,
                     profile_menu_open: &mut prof_menu,
                 };
-                let _ = top_ribbon::show_top_ribbon(
-                    ctx,
-                    p,
-                    &assets.icon_atlas,
-                    &assets.setting_tex,
-                    &mut model,
-                );
+                let _ = top_ribbon::show_top_ribbon(ctx, p, &assets.icon_atlas, &mut model);
                 let _ = overlays::show_status_bar(
                     ctx,
                     p,
@@ -1318,7 +1293,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                             14.0,
                             Some(&report),
                             false,
-                            Some("/home/akash/Projects/Oxidite"),
+                            Some("/home/dev/Projects/Oxidite"),
                             false,
                             "",
                             false,
@@ -1417,13 +1392,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     rib_more_open: &mut rib_more,
                     profile_menu_open: &mut prof_menu,
                 };
-                let _ = top_ribbon::show_top_ribbon(
-                    ctx,
-                    p,
-                    &assets.icon_atlas,
-                    &assets.setting_tex,
-                    &mut model,
-                );
+                let _ = top_ribbon::show_top_ribbon(ctx, p, &assets.icon_atlas, &mut model);
                 let _ = overlays::show_status_bar(
                     ctx,
                     p,
@@ -1465,7 +1434,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                             14.0,
                             Some(&report),
                             false,
-                            Some("/home/akash/Projects/Oxidite"),
+                            Some("/home/dev/Projects/Oxidite"),
                             false,
                             "",
                             true,
@@ -1560,13 +1529,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     rib_more_open: &mut rib_more,
                     profile_menu_open: &mut prof_menu,
                 };
-                let _ = top_ribbon::show_top_ribbon(
-                    ctx,
-                    p,
-                    &assets.icon_atlas,
-                    &assets.setting_tex,
-                    &mut model,
-                );
+                let _ = top_ribbon::show_top_ribbon(ctx, p, &assets.icon_atlas, &mut model);
                 let _ = overlays::show_status_bar(
                     ctx,
                     p,
@@ -1632,7 +1595,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                 \x1b[32mOK\x1b[0m attached session s1\r\n\
                 \x1b[33mkeepalive:\x1b[0m healthy (rtt 2ms)\r\n\
                 \x1b[34mtmux:\x1b[0m session oxidite-s1 synchronized\r\n\
-                akash@host:~/deploy/gateway$ ",
+                dev@host:~/deploy/gateway$ ",
             );
             let mut blocks_right = CommandBlockList::default();
             blocks_right.start_command(
@@ -1714,13 +1677,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     rib_more_open: &mut rib_more,
                     profile_menu_open: &mut prof_menu,
                 };
-                let _ = top_ribbon::show_top_ribbon(
-                    ctx,
-                    p,
-                    &assets.icon_atlas,
-                    &assets.setting_tex,
-                    &mut model,
-                );
+                let _ = top_ribbon::show_top_ribbon(ctx, p, &assets.icon_atlas, &mut model);
                 let _ = overlays::show_status_bar(
                     ctx,
                     p,
@@ -1800,7 +1757,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                                     14.0,
                                     None,
                                     false,
-                                    Some("/home/akash/Projects/Oxidite"),
+                                    Some("/home/dev/Projects/Oxidite"),
                                     false,
                                     "",
                                     true,
@@ -1834,7 +1791,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                                     14.0,
                                     None,
                                     false,
-                                    Some("/home/akash/deploy/gateway"),
+                                    Some("/home/dev/deploy/gateway"),
                                     true,
                                     "gateway-server",
                                     true,
@@ -1884,13 +1841,7 @@ pub fn render_scene(name: &str, rt: &Runtime) -> Result<RgbaImage, String> {
                     rib_more_open: &mut rib_more,
                     profile_menu_open: &mut prof_menu,
                 };
-                let _ = top_ribbon::show_top_ribbon(
-                    ctx,
-                    p,
-                    &assets.icon_atlas,
-                    &assets.setting_tex,
-                    &mut model,
-                );
+                let _ = top_ribbon::show_top_ribbon(ctx, p, &assets.icon_atlas, &mut model);
                 let _ = overlays::show_status_bar(
                     ctx,
                     p,

@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## v0.5.0
+
+Native pure-Rust desktop release (`eframe` / `egui`) backed by the persistent `oxidited` session server, retiring the legacy browser UI and `oxidite-console`.
+
+- Fixed split-pane resize/clipping on Windows ConPTY & narrow splits, responsive Settings cards/dropdowns with zero overlap, crisp pixel-snapped vector Settings/Focus ribbon icons with full-compartment hover highlight, and clean vertical spacing around Git dock `Stage all`/`Fetch` controls.
+- Raised default loopback `max_sessions_per_user` to 256 (`OXIDITE_MAX_SESSIONS_PER_USER` configurable) and restored-pane cap to 128 so desktop multi-pane splitting is unconstrained while remote/non-loopback binds retain conservative limits.
+- Fixed WebSocket/UI correctness & hardening: chunked >64 KiB pastes (`16 KiB` frames), handshake input drop guard, `ProtocolMismatch` non-looping error exit, server rejection of Viewer `Resize` (`#32`) + interaction-gated resize (`#46`), bounded per-pane UI event backpressure (`#53`), suppressed GPU repaint timers while minimized/tray-hidden (`#54`), immediate structural layout persistence (`#55`), Find bar Enter/Shift+Enter/Escape (`#37`), stable block IDs for context menu & Find-within-block (`#42`, `#43`), POSIX `:` filenames allowed on non-Windows (`#34`), runtime-path-scoped agent detection (`#38`), and live session fallback for editor Save (`#40`).
 
 - Fixed: quitting asks before discarding unsaved editor changes.
 - Fixed: `oxidite-edit` requests wait their turn instead of hanging when the editor is busy, and release the shell with Ctrl+C when a requested file or completion marker lies outside allowed gateway folders.

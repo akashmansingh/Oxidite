@@ -759,12 +759,12 @@ mod tests {
     #[test]
     fn abbreviates_unix_and_windows_home_paths() {
         assert_eq!(
-            abbreviate_home_path("/home/akash/Projects/Oxidite"),
+            abbreviate_home_path("/home/dev/Projects/Oxidite"),
             "~/Projects/Oxidite"
         );
-        assert_eq!(abbreviate_home_path("/home/akash"), "~");
+        assert_eq!(abbreviate_home_path("/home/dev"), "~");
         assert_eq!(
-            abbreviate_home_path(r"C:\Users\akash\Work\Oxidite"),
+            abbreviate_home_path(r"C:\Users\dev\Work\Oxidite"),
             r"~\Work\Oxidite"
         );
     }
