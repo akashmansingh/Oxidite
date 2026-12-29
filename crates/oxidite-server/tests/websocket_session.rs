@@ -247,10 +247,12 @@ async fn test_websocket_ssh_host_key_prompt_and_acceptance() {
     while tokio::time::Instant::now() < deadline {
         if let Ok(Some(Ok(Message::Binary(data)))) =
             tokio::time::timeout(std::time::Duration::from_secs(2), ws_stream.next()).await
-            && let Ok(ServerMsg::Output { bytes, .. }) = unpack_server_msg(&data)
+            && let Ok(ServerMsg::Snapshot { bytes, .. } | ServerMsg::Output { bytes, .. }) =
+                unpack_server_msg(&data)
         {
             collected.extend_from_slice(&bytes);
-            if String::from_utf8_lossy(&collected).contains("hello-ssh") {
+            let text = String::from_utf8_lossy(&collected);
+            if text.contains("ready") && text.contains("hello-ssh") {
                 break;
             }
         }

@@ -56,6 +56,7 @@ fn posix(raw: &str) -> String {
 mod tests {
     use super::quote;
 
+    #[cfg(unix)]
     const HOSTILE: [&str; 6] = [
         "a b.txt",
         "x&echo injected&.txt",
