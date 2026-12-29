@@ -247,6 +247,8 @@ async fn handle_ws(
     let mut current_tx: Option<mpsc::Sender<ActorCmd>> = None;
     let mut pending_ssh_sid: Option<SessionId> = None;
     let mut pending_ssh_req_id: Option<String> = None;
+    let mut pending_create_reserved = false;
+    let mut pending_ssh_adopt_meta: Option<(sqlx::PgPool, String, i64)> = None;
     // Set while this connection is bridged to a session hosted on another node.
     let mut remote: Option<cluster::RemoteLink> = None;
     let mut next_link_id: u64 = 0;
@@ -298,8 +300,17 @@ async fn handle_ws(
     );
     revalidate_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let shutdown_notify = crate::graceful_shutdown_notify().notified();
+    tokio::pin!(shutdown_notify);
+
     loop {
+        if crate::is_graceful_shutdown() {
+            break;
+        }
         let msg = tokio::select! {
+            _ = &mut shutdown_notify => {
+                break;
+            }
             _ = close_rx.recv() => {
                 break;
             }
@@ -373,8 +384,13 @@ async fn handle_ws(
             Some((sid, size, res)) = ssh_done_rx.recv() => {
                 if pending_ssh_sid == Some(sid) {
                     pending_ssh_sid = None;
+                    if pending_create_reserved {
+                        state.auth.dec_pending_create(&user_id);
+                        pending_create_reserved = false;
+                    }
                     ssh_hostkey_reply = None;
                     ssh_auth_reply = None;
+                    let adopt_meta = pending_ssh_adopt_meta.take();
                     // Telnet sessions share this path but have no SSH details.
                     let backend_kind =
                         if pending_ssh_meta.as_ref().is_some_and(|(msid, ..)| *msid == sid) {
@@ -384,57 +400,123 @@ async fn handle_ws(
                         };
                     match res {
                         Ok(backend) => {
-                            state.manager.create_with_backend(sid, size, backend);
-                            if let Some(req_id) = pending_ssh_req_id.take() {
-                                state
-                                    .manager
-                                    .record_create_request(user_id.clone(), req_id, sid);
-                            }
-                            let _ = state
-                                .directory
-                                .claim(sid, state.node_id.clone(), lease_keeper::SESSION_LEASE_TTL)
+                            if let Some((pg, adopt_node, epoch)) = adopt_meta {
+                                pending_ssh_meta.take();
+                                let _ = cluster_adoption::finalize_adoption(
+                                    &pg,
+                                    &sid.to_string(),
+                                    &adopt_node,
+                                    epoch,
+                                )
                                 .await;
-                            state.auth.set_session_owner(sid, &user_id);
-                            if let Some(pg_pool) = state.devices.pg_pool() {
-                                let ssh_meta = pending_ssh_meta
-                                    .take()
-                                    .filter(|(msid, ..)| *msid == sid);
-                                if let Some((_, host, port, user, uses_tmux)) = ssh_meta {
-                                    let tmux_name = format!("oxidite-{sid}");
-                                    let _ = cluster_adoption::register_session(
-                                        pg_pool,
-                                        &sid.to_string(),
-                                        &state.node_id,
-                                        &user_id,
-                                        uses_tmux,
-                                        Some(&host),
-                                        Some(port),
-                                        Some(&user),
-                                        uses_tmux.then_some(tmux_name.as_str()),
-                                        None,
+                                state.manager.create_with_backend(sid, size, backend);
+                                let _ = state
+                                    .directory
+                                    .claim(
+                                        sid,
+                                        state.node_id.clone(),
+                                        lease_keeper::SESSION_LEASE_TTL,
                                     )
                                     .await;
+                                state.auth.set_session_owner(sid, &user_id);
+                                if let Some(prev_link) = remote.take() {
+                                    prev_link.close().await;
+                                }
+                                if let Some(prev_fwd) = session_forward_task.take() {
+                                    prev_fwd.abort();
+                                }
+                                if let Some(handle) = state.manager.get(sid) {
+                                    current_session = Some(sid);
+                                    current_mode = oxidite_proto::AttachMode::Writer;
+                                    current_tx = Some(handle.tx.clone());
+                                    if !attach_local_session(
+                                        sid,
+                                        None,
+                                        oxidite_proto::AttachMode::Writer,
+                                        client_id,
+                                        &user_id,
+                                        &handle.tx,
+                                        &server_tx,
+                                        &mut session_forward_task,
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                }
+                            } else {
+                                state.manager.create_with_backend(sid, size, backend);
+                                if let Some(req_id) = pending_ssh_req_id.take() {
+                                    state
+                                        .manager
+                                        .record_create_request(user_id.clone(), req_id, sid);
+                                }
+                                let _ = state
+                                    .directory
+                                    .claim(
+                                        sid,
+                                        state.node_id.clone(),
+                                        lease_keeper::SESSION_LEASE_TTL,
+                                    )
+                                    .await;
+                                state.auth.set_session_owner(sid, &user_id);
+                                if let Some(pg_pool) = state.devices.pg_pool() {
+                                    let ssh_meta = pending_ssh_meta
+                                        .take()
+                                        .filter(|(msid, ..)| *msid == sid);
+                                    if let Some((_, host, port, user, uses_tmux)) = ssh_meta {
+                                        let tmux_name = format!("oxidite-{sid}");
+                                        let _ = cluster_adoption::register_session(
+                                            pg_pool,
+                                            &sid.to_string(),
+                                            &state.node_id,
+                                            &user_id,
+                                            uses_tmux,
+                                            Some(&host),
+                                            Some(port),
+                                            Some(&user),
+                                            uses_tmux.then_some(tmux_name.as_str()),
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                AuditLogger::record(AuditEvent::SessionCreated {
+                                    session_id: &sid.to_string(),
+                                    backend_kind,
+                                    user: &user_id,
+                                });
+                                current_session = Some(sid);
+                                if !send_ws_control(&server_tx, ServerMsg::Created { session: sid })
+                                    .await
+                                {
+                                    break;
                                 }
                             }
-                            AuditLogger::record(AuditEvent::SessionCreated {
-                                session_id: &sid.to_string(),
-                                backend_kind,
-                                user: &user_id,
-                            });
-                            current_session = Some(sid);
-                            let _ = server_tx.send(ServerMsg::Created { session: sid }).await;
                         }
                         Err(message) => {
                             pending_ssh_req_id = None;
-                            // A rejected SSH host key or credential is a backend failure, not a
-                            // gateway auth failure: `Unauthorized` makes the web client discard the
-                            // user's gateway device token and re-prompt for unlock.
-                            let _ = server_tx
-                                .send(ServerMsg::Error {
+                            pending_ssh_meta.take();
+                            if let Some((pg, adopt_node, epoch)) = adopt_meta {
+                                let _ = cluster_adoption::mark_session_exited_fenced(
+                                    &pg,
+                                    &sid.to_string(),
+                                    &adopt_node,
+                                    epoch,
+                                )
+                                .await;
+                            }
+                            if !send_ws_control(
+                                &server_tx,
+                                ServerMsg::Error {
                                     code: ErrorCode::BackendError,
                                     message,
-                                })
-                                .await;
+                                },
+                            )
+                            .await
+                            {
+                                break;
+                            }
                         }
                     }
                 } else if let Ok(mut superseded) = res {
@@ -553,12 +635,37 @@ async fn handle_ws(
 
         // Bridged to a session on another node: session-scoped messages go to its owner.
         if let Some(link) = remote.as_ref() {
+            if let ClientMsg::Resize(size) = client_msg {
+                if current_mode == oxidite_proto::AttachMode::Viewer
+                    || matches!(shared_access, Some((_, oxidite_proto::AttachMode::Viewer)))
+                {
+                    if !send_ws_control(
+                        &server_tx,
+                        ServerMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "Viewer clients cannot resize the terminal".into(),
+                        },
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                let clamped = oxidite_proto::TermSize {
+                    cols: size.cols.clamp(1, 500),
+                    rows: size.rows.clamp(1, 200),
+                };
+                if !link.send(ClientMsg::Resize(clamped)).await {
+                    let node = link.node().to_string();
+                    report_remote_loss(&server_tx, &node).await;
+                    break;
+                }
+                continue;
+            }
             if matches!(
                 client_msg,
-                ClientMsg::TakeoverWriter
-                    | ClientMsg::Input(_)
-                    | ClientMsg::Resize(_)
-                    | ClientMsg::Ack { .. }
+                ClientMsg::TakeoverWriter | ClientMsg::Input(_) | ClientMsg::Ack { .. }
             ) {
                 if !link.send(client_msg).await {
                     let node = link.node().to_string();
@@ -637,16 +744,19 @@ async fn handle_ws(
                         active_user_sessions += 1;
                     }
                 }
+                active_user_sessions += state.auth.pending_creates_for(&user_id);
                 if !is_cluster && active_user_sessions >= state.security.max_sessions_per_user {
-                    let _ = server_tx
-                        .send(ServerMsg::Error {
+                    let _ = send_ws_control(
+                        &server_tx,
+                        ServerMsg::Error {
                             code: ErrorCode::BackendError,
                             message: format!(
                                 "Maximum session limit ({}) reached",
                                 state.security.max_sessions_per_user
                             ),
-                        })
-                        .await;
+                        },
+                    )
+                    .await;
                     continue;
                 }
 
@@ -821,7 +931,11 @@ async fn handle_ws(
                         }
                     }
                     oxidite_proto::BackendSpec::Telnet { host, port } => {
-                        // Same completion path as SSH, so a slow host does not stall this socket.
+                        pending_ssh_adopt_meta = None;
+                        if !pending_create_reserved {
+                            state.auth.inc_pending_create(&user_id);
+                            pending_create_reserved = true;
+                        }
                         let sid = oxidite_proto::SessionId::new_v4();
                         pending_ssh_sid = Some(sid);
                         pending_ssh_req_id = create_request_id;
@@ -866,8 +980,6 @@ async fn handle_ws(
                                     *key_path = canon_key.to_string_lossy().into_owned();
                                 }
                                 Ok(Err(msg)) => {
-                                    // Not `Unauthorized`: that code makes the web client drop the
-                                    // user's gateway token, but only the SSH key path was rejected.
                                     let _ = server_tx
                                         .send(ServerMsg::Error {
                                             code: ErrorCode::BackendError,
@@ -888,6 +1000,11 @@ async fn handle_ws(
                             }
                         }
 
+                        pending_ssh_adopt_meta = None;
+                        if !pending_create_reserved {
+                            state.auth.inc_pending_create(&user_id);
+                            pending_create_reserved = true;
+                        }
                         let sid = oxidite_proto::SessionId::new_v4();
                         pending_ssh_sid = Some(sid);
                         pending_ssh_req_id = create_request_id;
@@ -1039,6 +1156,8 @@ async fn handle_ws(
                                 user: &user_id,
                             });
                             tracing::info!(%session, node = %owner.node, "routing attach to the owning node");
+                            current_session = Some(session);
+                            current_mode = actual_mode;
                             remote = Some(link);
                         }
                         Err(err) => {
@@ -1074,122 +1193,19 @@ async fn handle_ws(
                     current_mode = actual_mode;
                     current_tx = Some(handle.tx.clone());
 
-                    let (resp_tx, resp_rx) = oneshot::channel();
-                    if handle
-                        .tx
-                        .send(ActorCmd::Attach {
-                            mode: actual_mode,
-                            last_offset,
-                            client_id: Some(client_id),
-                            resp: resp_tx,
-                        })
-                        .await
-                        .is_ok()
+                    if !attach_local_session(
+                        session,
+                        last_offset,
+                        actual_mode,
+                        client_id,
+                        &user_id,
+                        &handle.tx,
+                        &server_tx,
+                        &mut session_forward_task,
+                    )
+                    .await
                     {
-                        if let Ok(mut attach_res) = resp_rx.await {
-                            AuditLogger::record(AuditEvent::SessionAttached {
-                                session_id: &session.to_string(),
-                                mode: match actual_mode {
-                                    oxidite_proto::AttachMode::Writer => "writer",
-                                    oxidite_proto::AttachMode::Viewer => "viewer",
-                                },
-                                user: &user_id,
-                            });
-
-                            let _ = server_tx
-                                .send(ServerMsg::Attached {
-                                    session,
-                                    mode: actual_mode,
-                                    start: attach_res.start.clone(),
-                                    client_id: Some(client_id.to_string()),
-                                })
-                                .await;
-
-                            if let Some(snap) = attach_res.snapshot {
-                                let _ = server_tx
-                                    .send(ServerMsg::Snapshot {
-                                        offset: attach_res.current_offset,
-                                        bytes: snap,
-                                    })
-                                    .await;
-                            } else {
-                                let mut next_offset = last_offset.unwrap_or(0);
-                                for chunk in attach_res.replay_chunks {
-                                    let chunk_len = chunk.len() as u64;
-                                    let _ = server_tx
-                                        .send(ServerMsg::Output {
-                                            offset: next_offset,
-                                            bytes: chunk,
-                                        })
-                                        .await;
-                                    next_offset = next_offset.saturating_add(chunk_len);
-                                }
-                            }
-
-                            if let Some(prev) = session_forward_task.take() {
-                                prev.abort();
-                            }
-                            let stx = server_tx.clone();
-                            let lag_sid = session;
-                            let lag_handle = handle.tx.clone();
-                            let lag_cid = client_id;
-                            session_forward_task = Some(tokio::spawn(async move {
-                                loop {
-                                    match attach_res.rx.recv().await {
-                                        Ok(smsg) => {
-                                            if stx.send(smsg).await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(
-                                            skipped,
-                                        )) => {
-                                            tracing::warn!(
-                                                session = %lag_sid,
-                                                skipped,
-                                                "client broadcast receiver lagged; sending resync snapshot"
-                                            );
-                                            // Re-attach preserving existing writer/viewer privilege
-                                            // instead of stealing active_writer or dropping output.
-                                            let (r_tx, r_rx) = oneshot::channel();
-                                            if lag_handle
-                                                .send(ActorCmd::ResyncAttach {
-                                                    client_id: lag_cid,
-                                                    resp: r_tx,
-                                                })
-                                                .await
-                                                .is_ok()
-                                                && let Ok(resync) = r_rx.await
-                                                && let Some(snap) = resync.snapshot
-                                            {
-                                                attach_res.rx = resync.rx;
-                                                if stx
-                                                    .send(ServerMsg::Snapshot {
-                                                        offset: resync.current_offset,
-                                                        bytes: snap,
-                                                    })
-                                                    .await
-                                                    .is_err()
-                                                {
-                                                    break;
-                                                }
-                                            } else {
-                                                let _ = stx
-                                                    .send(ServerMsg::Error {
-                                                        code: ErrorCode::BufferExceeded,
-                                                        message: "Output stream lagged; reconnect to resync".into(),
-                                                    })
-                                                    .await;
-                                                break;
-                                            }
-                                        }
-                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }));
-                        }
+                        break;
                     }
                 } else if let Some(exit_state) = state.manager.get_exit_state(session) {
                     let message = match &exit_state {
@@ -1249,10 +1265,13 @@ async fn handle_ws(
                     let known_hosts = state.known_hosts.clone();
                     let ptx = ssh_prompt_tx.clone();
                     let dtx = ssh_done_tx.clone();
-                    let pg = pg_pool.clone();
-                    let node_id = state.node_id.clone();
-                    let epoch = target.lease_epoch;
+                    if pending_create_reserved {
+                        state.auth.dec_pending_create(&user_id);
+                        pending_create_reserved = false;
+                    }
                     pending_ssh_sid = Some(session);
+                    pending_ssh_adopt_meta =
+                        Some((pg_pool.clone(), state.node_id.clone(), target.lease_epoch));
                     pending_ssh_meta = Some((
                         session,
                         target.ssh_host,
@@ -1271,23 +1290,6 @@ async fn handle_ws(
                             ptx,
                         )
                         .await;
-                        if res.is_ok() {
-                            let _ = cluster_adoption::finalize_adoption(
-                                &pg,
-                                &session.to_string(),
-                                &node_id,
-                                epoch,
-                            )
-                            .await;
-                        } else {
-                            let _ = cluster_adoption::mark_session_exited_fenced(
-                                &pg,
-                                &session.to_string(),
-                                &node_id,
-                                epoch,
-                            )
-                            .await;
-                        }
                         if let Err(tokio::sync::mpsc::error::SendError((_, _, Ok(mut backend)))) =
                             dtx.send((session, adopt_size, res.map(boxed))).await
                         {
@@ -1366,7 +1368,9 @@ async fn handle_ws(
                 }
             }
             ClientMsg::Ping { nonce } => {
-                let _ = server_tx.send(ServerMsg::Pong { nonce }).await;
+                if !send_ws_control(&server_tx, ServerMsg::Pong { nonce }).await {
+                    break;
+                }
             }
             ClientMsg::Detach => {
                 if let Some(tx) = &current_tx {
@@ -1405,6 +1409,16 @@ async fn handle_ws(
         }
     }
 
+    if pending_create_reserved {
+        state.auth.dec_pending_create(&user_id);
+    }
+    if let Some(sid) = pending_ssh_sid.take()
+        && let Some((pg, adopt_node, epoch)) = pending_ssh_adopt_meta.take()
+    {
+        let _ =
+            cluster_adoption::mark_session_exited_fenced(&pg, &sid.to_string(), &adopt_node, epoch)
+                .await;
+    }
     state.device_connections.unregister(client_id);
     if let Some(link) = remote.take() {
         // Deliver anything the client sent just before disconnecting, then detach from the owner.
@@ -1421,6 +1435,164 @@ async fn handle_ws(
             .await;
     }
     forward_task.abort();
+}
+
+async fn send_ws_control(server_tx: &mpsc::Sender<ServerMsg>, msg: ServerMsg) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), server_tx.send(msg))
+        .await
+        .is_ok_and(|r| r.is_ok())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attach_local_session(
+    session: SessionId,
+    last_offset: Option<u64>,
+    actual_mode: AttachMode,
+    client_id: u64,
+    user_id: &str,
+    actor_tx: &mpsc::Sender<ActorCmd>,
+    server_tx: &mpsc::Sender<ServerMsg>,
+    session_forward_task: &mut Option<tokio::task::JoinHandle<()>>,
+) -> bool {
+    let (resp_tx, resp_rx) = oneshot::channel();
+    if actor_tx
+        .send(ActorCmd::Attach {
+            mode: actual_mode,
+            last_offset,
+            client_id: Some(client_id),
+            resp: resp_tx,
+        })
+        .await
+        .is_err()
+    {
+        return true;
+    }
+    let Ok(mut attach_res) = resp_rx.await else {
+        return true;
+    };
+    AuditLogger::record(AuditEvent::SessionAttached {
+        session_id: &session.to_string(),
+        mode: match actual_mode {
+            AttachMode::Writer => "writer",
+            AttachMode::Viewer => "viewer",
+        },
+        user: user_id,
+    });
+    if !send_ws_control(
+        server_tx,
+        ServerMsg::Attached {
+            session,
+            mode: actual_mode,
+            start: attach_res.start.clone(),
+            client_id: Some(client_id.to_string()),
+        },
+    )
+    .await
+    {
+        return false;
+    }
+    if let Some(snap) = attach_res.snapshot {
+        if !send_ws_control(
+            server_tx,
+            ServerMsg::Snapshot {
+                offset: attach_res.current_offset,
+                bytes: snap,
+            },
+        )
+        .await
+        {
+            return false;
+        }
+    } else {
+        let mut next_offset = last_offset.unwrap_or(0);
+        for chunk in attach_res.replay_chunks {
+            let chunk_len = chunk.len() as u64;
+            if !send_ws_control(
+                server_tx,
+                ServerMsg::Output {
+                    offset: next_offset,
+                    bytes: chunk,
+                },
+            )
+            .await
+            {
+                return false;
+            }
+            next_offset = next_offset.saturating_add(chunk_len);
+        }
+    }
+    if let Some(prev) = session_forward_task.take() {
+        prev.abort();
+    }
+    let stx = server_tx.clone();
+    let lag_sid = session;
+    let lag_handle = actor_tx.clone();
+    let lag_cid = client_id;
+    *session_forward_task = Some(tokio::spawn(async move {
+        loop {
+            match attach_res.rx.recv().await {
+                Ok(smsg) => {
+                    if stx.send(smsg).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        session = %lag_sid,
+                        skipped,
+                        "client broadcast receiver lagged; sending resync snapshot"
+                    );
+                    let (r_tx, r_rx) = oneshot::channel();
+                    if lag_handle
+                        .send(ActorCmd::ResyncAttach {
+                            client_id: lag_cid,
+                            resp: r_tx,
+                        })
+                        .await
+                        .is_ok()
+                        && let Ok(resync) = r_rx.await
+                        && let Some(snap) = resync.snapshot
+                    {
+                        attach_res.rx = resync.rx;
+                        let attached_sent = send_ws_control(
+                            &stx,
+                            ServerMsg::Attached {
+                                session: lag_sid,
+                                mode: resync.mode,
+                                start: oxidite_proto::ReplayStart::Snapshot {
+                                    at: resync.current_offset,
+                                },
+                                client_id: Some(lag_cid.to_string()),
+                            },
+                        )
+                        .await;
+                        if !attached_sent
+                            || !send_ws_control(
+                                &stx,
+                                ServerMsg::Snapshot {
+                                    offset: resync.current_offset,
+                                    bytes: snap,
+                                },
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                    } else {
+                        let _ = stx
+                            .send(ServerMsg::Error {
+                                code: ErrorCode::BufferExceeded,
+                                message: "Output stream lagged; reconnect to resync".into(),
+                            })
+                            .await;
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }));
+    true
 }
 
 fn boxed(backend: impl oxidite_session::Backend + 'static) -> Box<dyn oxidite_session::Backend> {

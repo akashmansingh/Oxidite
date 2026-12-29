@@ -80,6 +80,9 @@ impl SecurityConfig {
                 }
                 if let Some(h) = host.map(str::trim).filter(|h| !h.is_empty()) {
                     if let Some(origin_authority) = Self::origin_authority(o) {
+                        if self.is_non_loopback() && !o.starts_with("https://") {
+                            return false;
+                        }
                         return origin_authority.eq_ignore_ascii_case(h);
                     }
                 }
@@ -105,10 +108,13 @@ impl SecurityConfig {
 
     fn host_port_matches(authority: &str, name: &str) -> bool {
         authority.eq_ignore_ascii_case(name)
-            || authority
-                .strip_prefix(name)
-                .and_then(|rest| rest.strip_prefix(':'))
-                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+            || (authority.len() > name.len()
+                && authority[..name.len()].eq_ignore_ascii_case(name)
+                && authority[name.len()..].starts_with(':')
+                && {
+                    let port = &authority[name.len() + 1..];
+                    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                })
     }
 
     fn is_loopback_origin(origin: &str) -> bool {
@@ -337,8 +343,23 @@ fn is_sensitive_system_path(path: &std::path::Path) -> bool {
         if let Ok(raw) = std::env::var(env_key)
             && !raw.trim().is_empty()
         {
-            let target = canonical_clean_path(std::path::Path::new(raw.trim()))
-                .unwrap_or_else(|| std::path::PathBuf::from(raw.trim()));
+            let trimmed = std::path::Path::new(raw.trim());
+            let abs = if trimmed.is_absolute() {
+                trimmed.to_path_buf()
+            } else if let Ok(cwd) = std::env::current_dir() {
+                cwd.join(trimmed)
+            } else {
+                trimmed.to_path_buf()
+            };
+            let target = canonical_clean_path(&abs).unwrap_or_else(|| {
+                if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+                    && let Some(canon_parent) = canonical_clean_path(parent)
+                {
+                    canon_parent.join(name)
+                } else {
+                    abs
+                }
+            });
             let target_norm = normalize_path_str(&target);
             if norm == target_norm
                 || norm.starts_with(&format!("{target_norm}-"))

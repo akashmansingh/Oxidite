@@ -49,9 +49,22 @@ fn process_probe_cache() -> &'static Arc<oxidite_pty::agent_detect::ProcessProbe
     PROBE.get_or_init(|| Arc::new(oxidite_pty::agent_detect::ProcessProbeCache::default()))
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static SHUTDOWN_TRIGGERED: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn graceful_shutdown_notify() -> &'static Arc<tokio::sync::Notify> {
     static SHUTDOWN: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
     SHUTDOWN.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+}
+
+pub(crate) fn trigger_graceful_shutdown() {
+    SHUTDOWN_TRIGGERED.store(true, Ordering::Release);
+    graceful_shutdown_notify().notify_waiters();
+}
+
+pub(crate) fn is_graceful_shutdown() -> bool {
+    SHUTDOWN_TRIGGERED.load(Ordering::Acquire)
 }
 
 pub(crate) fn origin_policy_for(state: &AppState) -> origin_guard::OriginPolicy {
@@ -396,6 +409,7 @@ async fn admin_shutdown_handler(
     let principal = authz::authenticate_bearer(&state, &headers).await?;
     authz::authorize(&principal, authz::Action::AdminShutdown)?;
     graceful_shutdown_notify().notify_waiters();
+    SHUTDOWN_TRIGGERED.store(true, Ordering::Release);
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -602,6 +616,7 @@ async fn enroll_device_handler(
                 label: res.label,
             }))
         }
+        Err(devices::DeviceAuthError::Storage(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
         Err(_) => Err(StatusCode::UNAUTHORIZED),
     }
 }
@@ -742,6 +757,7 @@ async fn revoke_device_grant_handler(
 pub struct ListDevicesQuery {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+    #[serde(alias = "include_revoked")]
     pub revoked: Option<bool>,
     pub q: Option<String>,
     pub envelope: Option<bool>,

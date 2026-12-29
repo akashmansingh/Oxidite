@@ -92,6 +92,7 @@ async fn gh(repo: &Path, args: &[String]) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new("gh");
     cmd.args(args)
         .current_dir(repo)
+        .env_remove("GH_REPO")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("NO_COLOR", "1")
@@ -238,7 +239,13 @@ pub async fn overview_handler(
     match issue_res {
         Ok(json) => {
             overview.available = true;
-            overview.issues = serde_json::from_str(&json).unwrap_or_default();
+            match serde_json::from_str(&json) {
+                Ok(issues) => overview.issues = issues,
+                Err(_) if overview.message.is_empty() => {
+                    overview.message = "Could not parse GitHub issues output".to_string();
+                }
+                Err(_) => {}
+            }
         }
         Err(message) => overview.message = message,
     }

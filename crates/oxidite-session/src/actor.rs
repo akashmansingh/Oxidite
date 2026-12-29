@@ -210,19 +210,8 @@ impl SessionActor {
         self.stalled_since = None;
     }
 
-    /// Fast non-blocking CWD sync from parsed OSC 7 / 9;9 sequences (only for local backends).
-    fn sync_osc_cwd(&mut self) {
-        if self.backend.is_local()
-            && self.terminal.cwd.is_some()
-            && self.terminal.cwd != self.last_osc_cwd
-        {
-            self.last_osc_cwd = self.terminal.cwd.clone();
-            self.active_cwd = self.terminal.cwd.clone();
-        }
-    }
-
     /// Synchronizes live working directory from either the OS child process (off the async
-    /// runtime via `spawn_blocking`) or OSC sequences.
+    /// runtime via `spawn_blocking`) or validated local OSC sequences.
     async fn sync_cwd_async(&mut self) -> Option<std::path::PathBuf> {
         let os_cwd = if let Some(probe) = self.backend.current_cwd_probe() {
             tokio::task::spawn_blocking(probe).await.ok().flatten()
@@ -233,8 +222,151 @@ impl SessionActor {
             self.last_os_cwd = os_cwd.clone();
             self.active_cwd = os_cwd;
         }
-        self.sync_osc_cwd();
+        if self.backend.is_local()
+            && let Some(cand) = self.terminal.cwd.clone()
+            && Some(&cand) != self.last_osc_cwd.as_ref()
+        {
+            self.last_osc_cwd = Some(cand.clone());
+            let is_dir = tokio::task::spawn_blocking(move || cand.is_dir())
+                .await
+                .unwrap_or(false);
+            if is_dir {
+                self.active_cwd = self.last_osc_cwd.clone();
+            }
+        }
         self.active_cwd.clone()
+    }
+
+    async fn process_backend_event(
+        &mut self,
+        event: BackendEvent,
+        backend_events: &mut mpsc::Receiver<BackendEvent>,
+    ) -> bool {
+        match event {
+            BackendEvent::Output(mut bytes) => {
+                const MAX_COALESCE_BYTES: usize = 32 * 1024;
+                let mut trailing_event: Option<BackendEvent> = None;
+                let mut trailing_output: Option<Vec<u8>> = None;
+
+                // Coalesce immediately-queued burst chunks up to MAX_OUTPUT_FRAME_BYTES
+                // so high-throughput commands produce fewer frames without violating the
+                // 64 KiB wire frame cap or adding latency to interactive echoes.
+                while bytes.len() < MAX_COALESCE_BYTES {
+                    match backend_events.try_recv() {
+                        Ok(BackendEvent::Output(more)) => {
+                            if bytes.len().saturating_add(more.len()) <= MAX_OUTPUT_FRAME_BYTES {
+                                bytes.extend_from_slice(&more);
+                            } else {
+                                trailing_output = Some(more);
+                                break;
+                            }
+                        }
+                        Ok(other) => {
+                            trailing_event = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                let mut batches = vec![bytes];
+                if let Some(extra) = trailing_output {
+                    batches.push(extra);
+                }
+
+                for batch in batches {
+                    let frames: Vec<Vec<u8>> = if batch.len() <= MAX_OUTPUT_FRAME_BYTES {
+                        vec![batch]
+                    } else {
+                        batch
+                            .chunks(MAX_OUTPUT_FRAME_BYTES)
+                            .map(<[u8]>::to_vec)
+                            .collect()
+                    };
+
+                    for frame in frames {
+                        self.last_activity_at = Instant::now();
+                        let start_offset = self.replay.head_offset();
+                        self.replay.append(&frame);
+                        self.parser.advance(&mut self.terminal, &frame);
+
+                        if self.backend.is_local() && frame.windows(4).any(|w| w == b"\x1b[6n") {
+                            let row = self.terminal.grid.cursor.row + 1;
+                            let col = self.terminal.grid.cursor.col + 1;
+                            let cpr = format!("\x1b[{row};{col}R");
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                self.backend.write(cpr.as_bytes()),
+                            )
+                            .await;
+                        }
+
+                        if self.active_writer.is_some() {
+                            self.writer_unacked_bytes =
+                                self.writer_unacked_bytes.saturating_add(frame.len());
+                            if self.writer_unacked_bytes >= self.high_watermark {
+                                self.writer_paused = true;
+                            }
+                            self.update_stall_timer();
+                        }
+
+                        for client in self.clients.values_mut() {
+                            client.unacked_bytes = client.unacked_bytes.saturating_add(frame.len());
+                            if client.mode == AttachMode::Viewer
+                                && client.unacked_bytes > self.high_watermark
+                            {
+                                client.is_stalled = true;
+                            }
+                        }
+
+                        let _ = self.client_tx.send(ServerMsg::Output {
+                            offset: start_offset,
+                            bytes: frame,
+                        });
+                    }
+                }
+
+                if let Some(ev) = trailing_event {
+                    match ev {
+                        BackendEvent::State(state) => {
+                            if !self.state.is_terminal() {
+                                self.state = state.clone();
+                                let _ = self.client_tx.send(ServerMsg::State {
+                                    session: self.id,
+                                    state,
+                                });
+                            }
+                        }
+                        BackendEvent::Exited(code) => {
+                            if !self.state.is_terminal() {
+                                self.state = SessionState::Exited { code };
+                                let _ = self.client_tx.send(ServerMsg::Exit { code });
+                            }
+                            return true;
+                        }
+                        BackendEvent::Output(_) => {}
+                    }
+                }
+                false
+            }
+            BackendEvent::State(state) => {
+                if !self.state.is_terminal() {
+                    self.state = state.clone();
+                    let _ = self.client_tx.send(ServerMsg::State {
+                        session: self.id,
+                        state,
+                    });
+                }
+                false
+            }
+            BackendEvent::Exited(code) => {
+                if !self.state.is_terminal() {
+                    self.state = SessionState::Exited { code };
+                    let _ = self.client_tx.send(ServerMsg::Exit { code });
+                }
+                true
+            }
+        }
     }
 
     fn viewers_count(&self) -> usize {
@@ -512,8 +644,21 @@ impl SessionActor {
                         }
                         ActorCmd::Resize { size } => {
                             self.last_activity_at = Instant::now();
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                self.backend.resize(size),
+                            )
+                            .await;
+                            // Drain pre-resize output under old grid dimensions before resizing Terminal.
+                            while let Ok(ev) = backend_events.try_recv() {
+                                if self.process_backend_event(ev, &mut backend_events).await {
+                                    if let Some(hook) = self.on_exit.take() {
+                                        hook(self.id, self.state);
+                                    }
+                                    return;
+                                }
+                            }
                             self.terminal.resize(size.cols.into(), size.rows.into());
-                            let _ = self.backend.resize(size).await;
                         }
                         ActorCmd::Ack { client_id, offset } => {
                             let head = self.replay.head_offset();
@@ -604,129 +749,8 @@ impl SessionActor {
                         }
                         break;
                     };
-                    match event {
-                        BackendEvent::Output(mut bytes) => {
-                            const MAX_COALESCE_BYTES: usize = 32 * 1024;
-                            let mut trailing_event: Option<BackendEvent> = None;
-                            let mut trailing_output: Option<Vec<u8>> = None;
-
-                            // Coalesce immediately-queued burst chunks up to MAX_OUTPUT_FRAME_BYTES
-                            // so high-throughput commands produce fewer frames without violating the
-                            // 64 KiB wire frame cap or adding latency to interactive echoes.
-                            while bytes.len() < MAX_COALESCE_BYTES {
-                                match backend_events.try_recv() {
-                                    Ok(BackendEvent::Output(more)) => {
-                                        if bytes.len().saturating_add(more.len()) <= MAX_OUTPUT_FRAME_BYTES {
-                                            bytes.extend_from_slice(&more);
-                                        } else {
-                                            trailing_output = Some(more);
-                                            break;
-                                        }
-                                    }
-                                    Ok(other) => {
-                                        trailing_event = Some(other);
-                                        break;
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-
-                            let mut batches = vec![bytes];
-                            if let Some(extra) = trailing_output {
-                                batches.push(extra);
-                            }
-
-                            for batch in batches {
-                                let frames: Vec<Vec<u8>> = if batch.len() <= MAX_OUTPUT_FRAME_BYTES {
-                                    vec![batch]
-                                } else {
-                                    batch
-                                        .chunks(MAX_OUTPUT_FRAME_BYTES)
-                                        .map(<[u8]>::to_vec)
-                                        .collect()
-                                };
-
-                                for frame in frames {
-                                    self.last_activity_at = Instant::now();
-                                    let start_offset = self.replay.head_offset();
-                                    self.replay.append(&frame);
-                                    // Feed persistent VT parser so escape sequences split across reads stay intact.
-                                    self.parser.advance(&mut self.terminal, &frame);
-                                    self.sync_osc_cwd();
-
-                                    // If a local ConPTY/shell queries cursor position report (ESC [ 6 n),
-                                    // reply with the real cursor position under a short timeout.
-                                    if self.backend.is_local()
-                                        && frame.windows(4).any(|w| w == b"\x1b[6n")
-                                    {
-                                        let row = self.terminal.grid.cursor.row + 1;
-                                        let col = self.terminal.grid.cursor.col + 1;
-                                        let cpr = format!("\x1b[{row};{col}R");
-                                        let _ = tokio::time::timeout(
-                                            Duration::from_millis(250),
-                                            self.backend.write(cpr.as_bytes()),
-                                        )
-                                        .await;
-                                    }
-
-                                    if self.active_writer.is_some() {
-                                        self.writer_unacked_bytes =
-                                            self.writer_unacked_bytes.saturating_add(frame.len());
-                                        if self.writer_unacked_bytes >= self.high_watermark {
-                                            self.writer_paused = true;
-                                        }
-                                        self.update_stall_timer();
-                                    }
-
-                                    // Update each client's unacked tracking
-                                    for client in self.clients.values_mut() {
-                                        client.unacked_bytes =
-                                            client.unacked_bytes.saturating_add(frame.len());
-                                        if client.mode == AttachMode::Viewer
-                                            && client.unacked_bytes > self.high_watermark
-                                        {
-                                            // Mark slow viewer as stalled. It does not block the session!
-                                            client.is_stalled = true;
-                                        }
-                                    }
-
-                                    let _ = self.client_tx.send(ServerMsg::Output {
-                                        offset: start_offset,
-                                        bytes: frame,
-                                    });
-                                }
-                            }
-
-                            if let Some(ev) = trailing_event {
-                                match ev {
-                                    BackendEvent::State(state) => {
-                                        self.state = state.clone();
-                                        let _ = self.client_tx.send(ServerMsg::State {
-                                            session: self.id,
-                                            state,
-                                        });
-                                    }
-                                    BackendEvent::Exited(code) => {
-                                        self.state = SessionState::Exited { code };
-                                        let _ = self.client_tx.send(ServerMsg::Exit { code });
-                                        break;
-                                    }
-                                    BackendEvent::Output(_) => {}
-                                }
-                            }
-                        }
-                        BackendEvent::State(state) => {
-                            self.state = state.clone();
-                            let _ = self.client_tx.send(ServerMsg::State {
-                                session: self.id,
-                                state,
-                            });
-                        }
-                        BackendEvent::Exited(code) => {
-                            self.state = SessionState::Exited { code };
-                            let _ = self.client_tx.send(ServerMsg::Exit { code });
-                            break;
-                        }
+                    if self.process_backend_event(event, &mut backend_events).await {
+                        break;
                     }
                 }
             }

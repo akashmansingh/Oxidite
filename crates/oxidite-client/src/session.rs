@@ -288,6 +288,8 @@ struct SessionClientActor {
     create_request_id: Option<String>,
     creating: bool,
     attached: bool,
+    attach_mode: AttachMode,
+    expect_initial_snapshot: bool,
     current_size: TermSize,
     offset: Offset,
     has_offset: bool,
@@ -345,6 +347,8 @@ impl SessionClientActor {
             create_request_id,
             creating: false,
             attached: false,
+            attach_mode,
+            expect_initial_snapshot: false,
             current_size,
             offset,
             has_offset,
@@ -356,11 +360,15 @@ impl SessionClientActor {
         }
     }
 
-    async fn emit(&self, event: SessionEvent) {
-        let _ = self.event_tx.send(event).await;
+    async fn emit(&mut self, event: SessionEvent) -> bool {
+        if self.event_tx.send(event).await.is_err() {
+            self.done = true;
+            return false;
+        }
         if let Some(ref wake) = self.wake {
             wake();
         }
+        true
     }
 
     async fn run(mut self) {
@@ -615,7 +623,10 @@ impl SessionClientActor {
                         }
                         ClientCmd::Resize(size) => {
                             self.current_size = size;
-                            if send_msg(&mut ws, &ClientMsg::Resize(size)).await.is_err() {
+                            if self.attached
+                                && self.attach_mode == AttachMode::Writer
+                                && send_msg(&mut ws, &ClientMsg::Resize(size)).await.is_err()
+                            {
                                 return ConnectionOutcome::Disconnected;
                             }
                         }
@@ -715,17 +726,39 @@ impl SessionClientActor {
                         }
                         ServerMsg::Attached { session, mode, start, client_id } => {
                             self.attached = true;
-                            if matches!(start, ReplayStart::Snapshot { .. }) {
-                                self.emit(SessionEvent::Reset).await;
+                            self.attach_mode = mode;
+                            self.expect_initial_snapshot =
+                                matches!(start, ReplayStart::Snapshot { .. });
+                            if self.expect_initial_snapshot
+                                && !self.emit(SessionEvent::Reset).await
+                            {
+                                return ConnectionOutcome::Done;
                             }
-                            self.emit(SessionEvent::Attached { session, mode, start, client_id }).await;
+                            if !self.emit(SessionEvent::Attached { session, mode, start, client_id }).await {
+                                return ConnectionOutcome::Done;
+                            }
+                            if mode == AttachMode::Writer
+                                && send_msg(&mut ws, &ClientMsg::Resize(self.current_size))
+                                    .await
+                                    .is_err()
+                            {
+                                return ConnectionOutcome::Disconnected;
+                            }
                         }
                         ServerMsg::Snapshot { offset, bytes } => {
+                            if !self.expect_initial_snapshot
+                                && !self.emit(SessionEvent::Reset).await
+                            {
+                                return ConnectionOutcome::Done;
+                            }
+                            self.expect_initial_snapshot = false;
                             self.offset = offset;
                             self.has_offset = true;
                             self.acked_offset = offset;
                             self.pending_ack = true;
-                            self.emit(SessionEvent::Snapshot { offset, bytes }).await;
+                            if !self.emit(SessionEvent::Snapshot { offset, bytes }).await {
+                                return ConnectionOutcome::Done;
+                            }
                             if !ack_timer_active {
                                 ack_sleep.as_mut().reset(Instant::now() + ACK_COALESCE_DELAY);
                                 ack_timer_active = true;
@@ -772,7 +805,12 @@ impl SessionClientActor {
                                 let _ = ws.close(None).await;
                                 return ConnectionOutcome::Unauthorized;
                             }
-                            if code == ErrorCode::ProtocolMismatch {
+                            if matches!(
+                                code,
+                                ErrorCode::ProtocolMismatch
+                                    | ErrorCode::SessionNotFound
+                                    | ErrorCode::SessionExited
+                            ) {
                                 self.done = true;
                                 let _ = ws.close(None).await;
                                 return ConnectionOutcome::Done;
@@ -797,8 +835,9 @@ async fn send_msg(
     msg: &ClientMsg,
 ) -> Result<(), ClientError> {
     let encoded = pack_client_msg(msg).map_err(|e| ClientError::Protocol(e.to_string()))?;
-    ws.send(Message::Binary(encoded))
+    tokio::time::timeout(Duration::from_secs(10), ws.send(Message::Binary(encoded)))
         .await
+        .map_err(|_| ClientError::WebSocket("WebSocket write timed out".into()))?
         .map_err(|e| ClientError::WebSocket(e.to_string()))
 }
 

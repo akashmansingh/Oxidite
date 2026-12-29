@@ -568,7 +568,24 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
         .with_idle_timeout(std::time::Duration::from_secs(idle_suspend_secs))
         .with_on_session_exit({
             let auth = auth.clone();
-            Arc::new(move |sid| auth.remove_session_owner(sid))
+            let pg_pool = devices.pg_pool().cloned();
+            let exit_node_id = node_id.clone();
+            Arc::new(move |sid| {
+                auth.remove_session_owner(sid);
+                if let Some(pool) = pg_pool.clone()
+                    && let Ok(rt) = tokio::runtime::Handle::try_current()
+                {
+                    let node = exit_node_id.clone();
+                    rt.spawn(async move {
+                        let _ = crate::cluster_adoption::mark_session_exited(
+                            &pool,
+                            &sid.to_string(),
+                            &node,
+                        )
+                        .await;
+                    });
+                }
+            })
         });
 
     let cluster = crate::cluster::ClusterConfig::from_env(&node_id)?.map(Arc::new);
@@ -664,8 +681,8 @@ pub async fn start_from_env(bind_override: Option<SocketAddr>) -> Result<Running
         let (merged_tx, merged_rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
             tokio::select! {
-                _ = shutdown_rx => {}
-                _ = admin_shutdown.notified() => {}
+                _ = shutdown_rx => { crate::trigger_graceful_shutdown(); }
+                _ = admin_shutdown.notified() => { crate::trigger_graceful_shutdown(); }
             }
             let _ = merged_tx.send(());
         });

@@ -328,7 +328,9 @@ impl DeviceStore {
             Backend::Postgres(pool) => {
                 // Cheap existence probe so the per-request calls below do not take a lock every time.
                 let ready: bool = sqlx::query_scalar(
-                    "SELECT to_regclass('devices') IS NOT NULL AND to_regclass('enrollment_grants') IS NOT NULL",
+                    "SELECT to_regclass('devices') IS NOT NULL
+                        AND to_regclass('enrollment_grants') IS NOT NULL
+                        AND to_regclass('enrollment_grant_statuses') IS NOT NULL",
                 )
                 .fetch_one(pool)
                 .await
@@ -357,6 +359,15 @@ impl DeviceStore {
                         token_hash TEXT PRIMARY KEY,
                         user_id TEXT NOT NULL,
                         expires_at TIMESTAMPTZ
+                    )",
+                    "CREATE TABLE IF NOT EXISTS enrollment_grant_statuses (
+                        grant_id UUID PRIMARY KEY,
+                        token_hash TEXT NOT NULL,
+                        user_id TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        expires_at TIMESTAMPTZ NOT NULL,
+                        device_id UUID,
+                        device_label TEXT
                     )",
                 ] {
                     sqlx::query(ddl).execute(&mut *tx).await.map_err(db_err)?;
@@ -471,11 +482,31 @@ impl DeviceStore {
                 .execute(pool)
                 .await
                 .map_err(db_err)?;
+                sqlx::query(
+                    "DELETE FROM enrollment_grant_statuses WHERE expires_at <= NOW() - interval '15 minutes'",
+                )
+                .execute(pool)
+                .await
+                .map_err(db_err)?;
+                sqlx::query(
+                    "INSERT INTO enrollment_grant_statuses (grant_id, token_hash, user_id, status, expires_at)
+                     VALUES ($1, $2, $3, 'pending', NOW() + make_interval(secs => $4))",
+                )
+                .bind(grant_id)
+                .bind(&token_hash)
+                .bind(user_id)
+                .bind(ttl.as_secs_f64())
+                .execute(pool)
+                .await
+                .map_err(db_err)?;
             }
         }
 
         {
-            let mut statuses = self.grant_statuses.lock().unwrap();
+            let mut statuses = self
+                .grant_statuses
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let retention_cutoff = now.checked_sub(Duration::from_secs(900)).unwrap_or(now);
             statuses.retain(|_, rec| rec.expires_at > retention_cutoff);
             if statuses.len() >= 1024
@@ -513,9 +544,53 @@ impl DeviceStore {
         caller_user_id: &str,
         is_admin: bool,
     ) -> Result<GrantStatusInfo, DeviceAuthError> {
+        if let Backend::Postgres(pool) = &self.backend {
+            self.ensure_migrated().await?;
+            let row = sqlx::query(
+                "SELECT user_id, status, GREATEST(0, EXTRACT(EPOCH FROM (expires_at - NOW()))::BIGINT) AS rem, device_id, device_label
+                 FROM enrollment_grant_statuses
+                 WHERE grant_id = $1",
+            )
+            .bind(grant_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?
+            .ok_or(DeviceAuthError::NotFound)?;
+
+            let owner: String = row.try_get("user_id").map_err(db_err)?;
+            if !is_admin && owner != caller_user_id {
+                return Err(DeviceAuthError::Unauthorized);
+            }
+            let status_str: String = row.try_get("status").map_err(db_err)?;
+            let rem: i64 = row.try_get("rem").map_err(db_err)?;
+            let state = match status_str.as_str() {
+                "consumed" => GrantLifecycleState::Consumed,
+                "revoked" => GrantLifecycleState::Revoked,
+                "expired" => GrantLifecycleState::Expired,
+                _ if rem <= 0 => GrantLifecycleState::Expired,
+                _ => GrantLifecycleState::Pending,
+            };
+            let device_id: Option<Uuid> = row.try_get("device_id").map_err(db_err)?;
+            let device_label: Option<String> = row.try_get("device_label").map_err(db_err)?;
+            return Ok(GrantStatusInfo {
+                grant_id,
+                status: state.clone(),
+                expires_in_secs: if state == GrantLifecycleState::Pending {
+                    u64::try_from(rem).unwrap_or(0)
+                } else {
+                    0
+                },
+                device_id: device_id.map(|id| id.to_string()),
+                device_label,
+            });
+        }
+
         let now = Instant::now();
-        let (token_hash, mut info) = {
-            let mut statuses = self.grant_statuses.lock().unwrap();
+        let (_token_hash, info) = {
+            let mut statuses = self
+                .grant_statuses
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let Some(rec) = statuses.get_mut(&grant_id) else {
                 return Err(DeviceAuthError::NotFound);
             };
@@ -542,27 +617,6 @@ impl DeviceStore {
             )
         };
 
-        // In multi-node Postgres mode, another gateway node may have consumed the grant.
-        if info.status == GrantLifecycleState::Pending
-            && let Backend::Postgres(pool) = &self.backend
-        {
-            self.ensure_migrated().await?;
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM enrollment_grants WHERE token_hash = $1 AND (expires_at IS NULL OR expires_at > NOW()))",
-            )
-            .bind(&token_hash)
-            .fetch_one(pool)
-            .await
-            .map_err(db_err)?;
-            if !exists {
-                info.status = GrantLifecycleState::Consumed;
-                info.expires_in_secs = 0;
-                if let Some(rec) = self.grant_statuses.lock().unwrap().get_mut(&grant_id) {
-                    rec.state = GrantLifecycleState::Consumed;
-                }
-            }
-        }
-
         Ok(info)
     }
 
@@ -573,8 +627,41 @@ impl DeviceStore {
         caller_user_id: &str,
         is_admin: bool,
     ) -> Result<(), DeviceAuthError> {
+        if let Backend::Postgres(pool) = &self.backend {
+            self.ensure_migrated().await?;
+            let row = sqlx::query(
+                "SELECT token_hash, user_id FROM enrollment_grant_statuses WHERE grant_id = $1",
+            )
+            .bind(grant_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?
+            .ok_or(DeviceAuthError::NotFound)?;
+            let owner: String = row.try_get("user_id").map_err(db_err)?;
+            if !is_admin && owner != caller_user_id {
+                return Err(DeviceAuthError::Unauthorized);
+            }
+            let token_hash: String = row.try_get("token_hash").map_err(db_err)?;
+            sqlx::query("DELETE FROM enrollment_grants WHERE token_hash = $1")
+                .bind(&token_hash)
+                .execute(pool)
+                .await
+                .map_err(db_err)?;
+            sqlx::query(
+                "UPDATE enrollment_grant_statuses SET status = 'revoked' WHERE grant_id = $1 AND status = 'pending'",
+            )
+            .bind(grant_id)
+            .execute(pool)
+            .await
+            .map_err(db_err)?;
+            return Ok(());
+        }
+
         let token_hash = {
-            let mut statuses = self.grant_statuses.lock().unwrap();
+            let mut statuses = self
+                .grant_statuses
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let Some(rec) = statuses.get_mut(&grant_id) else {
                 return Err(DeviceAuthError::NotFound);
             };
@@ -587,18 +674,11 @@ impl DeviceStore {
             rec.token_hash.clone()
         };
 
-        match &self.backend {
-            Backend::Sqlite(_) => {
-                self.grants.lock().unwrap().remove(&token_hash);
-            }
-            Backend::Postgres(pool) => {
-                self.ensure_migrated().await?;
-                sqlx::query("DELETE FROM enrollment_grants WHERE token_hash = $1")
-                    .bind(&token_hash)
-                    .execute(pool)
-                    .await
-                    .map_err(db_err)?;
-            }
+        if let Backend::Sqlite(_) = &self.backend {
+            self.grants
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&token_hash);
         }
         Ok(())
     }
@@ -732,8 +812,23 @@ impl DeviceStore {
         }
 
         // Mark tracked grant consumed so any open Console/Terminal QR modal disables immediately.
+        if let Backend::Postgres(pool) = &self.backend {
+            let _ = sqlx::query(
+                "UPDATE enrollment_grant_statuses
+                 SET status = 'consumed', device_id = $2, device_label = $3
+                 WHERE token_hash = $1",
+            )
+            .bind(&taken_hash)
+            .bind(device_id)
+            .bind(clean_label)
+            .execute(pool)
+            .await;
+        }
         {
-            let mut statuses = self.grant_statuses.lock().unwrap();
+            let mut statuses = self
+                .grant_statuses
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             if let Some(gid) = taken_grant_id {
                 if let Some(rec) = statuses.get_mut(&gid) {
                     rec.state = GrantLifecycleState::Consumed;

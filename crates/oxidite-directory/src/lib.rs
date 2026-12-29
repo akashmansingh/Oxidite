@@ -78,6 +78,11 @@ impl SessionDirectory for InMemoryDirectory {
             }
         }
 
+        if leases.len() > 4096 {
+            let cutoff = now.checked_sub(Duration::from_secs(3600)).unwrap_or(now);
+            leases.retain(|_, l| l.expires_at > cutoff);
+        }
+
         let mut token = self.token_gen.write();
         *token = token
             .checked_add(1)
@@ -302,5 +307,20 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(dir.renew(&lease, Duration::from_secs(60)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn prunes_long_expired_leases_above_capacity() {
+        let dir = InMemoryDirectory::new();
+        for _ in 0..4100 {
+            dir.claim(SessionId::new_v4(), "n".into(), Duration::ZERO)
+                .await
+                .unwrap();
+        }
+        let lease = dir
+            .claim(SessionId::new_v4(), "n".into(), Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(lease.node, "n");
     }
 }

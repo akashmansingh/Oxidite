@@ -543,7 +543,7 @@ impl RestClient {
         include_revoked: bool,
     ) -> Result<Vec<DeviceRecord>, ClientError> {
         let path = if include_revoked {
-            "/api/v1/devices?include_revoked=true"
+            "/api/v1/devices?revoked=true"
         } else {
             "/api/v1/devices"
         };
@@ -1327,8 +1327,34 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+/// Checks chunk boundaries structurally so `\r\n0\r\n` inside a chunk payload never terminates early.
 fn has_chunked_terminator(buf: &[u8]) -> bool {
-    buf.starts_with(b"0\r\n\r\n") || buf.windows(5).any(|w| w == b"\r\n0\r\n")
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let Some(rel_crlf) = buf[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let Ok(size_line) = std::str::from_utf8(&buf[pos..pos + rel_crlf]) else {
+            return false;
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            return false;
+        };
+        pos += rel_crlf + 2;
+        if size == 0 {
+            return buf[pos..].starts_with(b"\r\n")
+                || buf[pos..].windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        let Some(end) = pos.checked_add(size) else {
+            return false;
+        };
+        if end + 2 > buf.len() {
+            return false;
+        }
+        pos = end + 2;
+    }
+    false
 }
 
 pub(crate) fn decode_chunked(input: &[u8]) -> Result<Vec<u8>, ClientError> {
@@ -1378,6 +1404,21 @@ mod tests {
         assert_eq!(decode_chunked(raw).unwrap(), b"hello world");
         assert!(decode_chunked(b"a\r\nshort\r\n0\r\n\r\n").is_err());
         assert!(decode_chunked(b"ffffffffffffffff\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn chunked_terminator_ignores_marker_inside_payload() {
+        let payload = b"abc\r\n0\r\n\r\ndef";
+        let frame_partial = format!("{:x}\r\n", payload.len()).into_bytes();
+        let mut partial = frame_partial.clone();
+        partial.extend_from_slice(&payload[..8]);
+        assert!(!has_chunked_terminator(&partial));
+
+        let mut complete = frame_partial;
+        complete.extend_from_slice(payload);
+        complete.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert!(has_chunked_terminator(&complete));
+        assert_eq!(decode_chunked(&complete).unwrap(), payload);
     }
 
     #[test]

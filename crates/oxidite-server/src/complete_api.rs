@@ -206,8 +206,12 @@ fn parse_line_at_cursor(line: &str, cursor_chars: usize) -> ParsedLine {
     let mut i = 0;
     let bytes = slice.as_bytes();
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+        while i < slice.len() {
+            let ch = slice[i..].chars().next().unwrap_or(' ');
+            if !ch.is_whitespace() {
+                break;
+            }
+            i += ch.len_utf8();
         }
         if i >= bytes.len() {
             break;
@@ -230,7 +234,7 @@ fn parse_line_at_cursor(line: &str, cursor_chars: usize) -> ParsedLine {
         } else {
             while i < slice.len() {
                 let ch = slice[i..].chars().next().unwrap_or(' ');
-                if ch.is_ascii_whitespace() {
+                if ch.is_whitespace() {
                     break;
                 }
                 raw.push(ch);
@@ -240,10 +244,7 @@ fn parse_line_at_cursor(line: &str, cursor_chars: usize) -> ParsedLine {
         tokens.push((start_byte, i, raw, quote_char));
     }
 
-    let trailing_ws = slice
-        .chars()
-        .last()
-        .is_some_and(|c| c.is_ascii_whitespace());
+    let trailing_ws = slice.chars().last().is_some_and(char::is_whitespace);
 
     if slice.is_empty() || (trailing_ws && tokens.last().is_none_or(|t| t.1 < slice.len())) {
         let char_pos = slice.chars().count();

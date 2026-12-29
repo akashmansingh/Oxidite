@@ -36,6 +36,9 @@ fn write_checked(path: &Path, content: &[u8], expected: Option<&[u8]>) -> Result
         return file.write_all(content).map_err(fail);
     };
     let meta = std::fs::metadata(path).map_err(|_| StatusCode::NOT_FOUND)?;
+    if !meta.is_file() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if meta.len() != expected.len() as u64 || std::fs::read(path).map_err(fail)? != expected {
         return Err(StatusCode::CONFLICT);
     }
