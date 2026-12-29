@@ -3,9 +3,15 @@
 # Use it as the shell's editor:  export EDITOR=/path/to/oxidite-edit
 set -eu
 [ $# -ge 1 ] || { echo "usage: oxidite-edit FILE" >&2; exit 2; }
-for arg in "$@"; do file=$arg; done
+file=$1
+if [ ! -w /dev/tty ]; then
+    echo "oxidite-edit: no interactive /dev/tty available" >&2
+    exit 1
+fi
 case $file in /*) ;; *) file=$PWD/$file ;; esac
-[ -e "$file" ] || : >"$file"
+if [ ! -e "$file" ]; then
+    : >"$file"
+fi
 if command -v cygpath >/dev/null 2>&1; then file=$(cygpath -m "$file"); fi
 nonce=$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 16)
 done_file=$file.oxidite-done-$nonce
@@ -13,4 +19,6 @@ trap 'rm -f "$done_file"' EXIT
 trap 'exit 130' INT TERM HUP
 printf '\033]5522;edit;%s;%s\007' "$nonce" "$file" >/dev/tty
 echo "Waiting for Oxidite's editor to close (Ctrl+C to cancel)..." >&2
-while [ ! -e "$done_file" ]; do sleep 0.3; done
+while [ ! -e "$done_file" ]; do
+    sleep 0.3 2>/dev/null || sleep 1
+done

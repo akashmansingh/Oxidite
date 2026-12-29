@@ -13,6 +13,12 @@ use std::sync::mpsc::{self, Receiver};
 /// Whether there is a tray icon to bring a hidden window back.
 pub const SUPPORTED: bool = cfg!(windows);
 
+/// Shows and focuses the main Oxidite desktop window even if hidden to the tray (Windows).
+pub fn restore_main_window() {
+    #[cfg(windows)]
+    platform::restore_process_windows(0);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 // Only the Windows tray menu sends these.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -51,7 +57,9 @@ mod platform {
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_CONTEXTMENU: u32 = 0x007B;
 
-    const HWND_MESSAGE: Hwnd = -3;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
     const NIF_MESSAGE: u32 = 0x0000_0001;
     const NIF_ICON: u32 = 0x0000_0002;
     const NIF_TIP: u32 = 0x0000_0004;
@@ -182,6 +190,54 @@ mod platform {
         fn DestroyMenu(h_menu: Hmenu) -> i32;
         fn SetForegroundWindow(h_wnd: Hwnd) -> i32;
         fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn ShowWindow(h_wnd: Hwnd, n_cmd_show: i32) -> i32;
+        fn IsIconic(h_wnd: Hwnd) -> i32;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(Hwnd, Lparam) -> i32,
+            l_param: Lparam,
+        ) -> i32;
+        fn GetWindowThreadProcessId(h_wnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
+        fn GetCurrentProcessId() -> u32;
+        fn GetWindowTextLengthW(h_wnd: Hwnd) -> i32;
+    }
+
+    pub(super) fn restore_process_windows(exclude_hwnd: Hwnd) {
+        struct Search {
+            pid: u32,
+            exclude: Hwnd,
+        }
+        unsafe extern "system" fn enum_cb(hwnd: Hwnd, l_param: Lparam) -> i32 {
+            let search = unsafe { &*(l_param as *const Search) };
+            if hwnd == search.exclude {
+                return 1;
+            }
+            let mut win_pid: u32 = 0;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, &mut win_pid);
+                if win_pid == search.pid && GetWindowTextLengthW(hwnd) > 0 {
+                    ShowWindow(
+                        hwnd,
+                        if IsIconic(hwnd) != 0 {
+                            SW_RESTORE
+                        } else {
+                            SW_SHOW
+                        },
+                    );
+                    SetForegroundWindow(hwnd);
+                }
+            }
+            1
+        }
+        let search = Search {
+            pid: unsafe { GetCurrentProcessId() },
+            exclude: exclude_hwnd,
+        };
+        unsafe {
+            EnumWindows(
+                enum_cb,
+                (&search as *const Search).cast::<c_void>() as Lparam,
+            );
+        }
     }
 
     #[link(name = "shell32")]
@@ -194,11 +250,15 @@ mod platform {
     struct TrayCtx {
         tx: Sender<TrayAction>,
         egui_ctx: egui::Context,
+        tray_hwnd: Hwnd,
     }
 
     impl TrayCtx {
         fn emit(&self, act: TrayAction) {
             let _ = self.tx.send(act);
+            if matches!(act, TrayAction::RestoreWindow | TrayAction::Exit) {
+                restore_process_windows(self.tray_hwnd);
+            }
             self.egui_ctx.request_repaint();
         }
     }
@@ -354,12 +414,12 @@ mod platform {
                         0,
                         class_name.as_ptr(),
                         class_name.as_ptr(),
+                        WS_POPUP,
                         0,
                         0,
                         0,
                         0,
                         0,
-                        HWND_MESSAGE,
                         0,
                         hinst,
                         null(),
@@ -368,7 +428,11 @@ mod platform {
                         return;
                     }
                     hwnd_clone.store(hwnd, Ordering::Release);
-                    let ctx_box = Box::new(TrayCtx { tx, egui_ctx });
+                    let ctx_box = Box::new(TrayCtx {
+                        tx,
+                        egui_ctx,
+                        tray_hwnd: hwnd,
+                    });
                     let ctx_ptr = Box::into_raw(ctx_box);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
 

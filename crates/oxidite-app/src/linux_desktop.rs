@@ -46,7 +46,7 @@ mod imp {
              Icon={ICON_NAME}\n\
              Terminal=false\n\
              X-TerminalArgExec=-e\n\
-             X-TerminalArgDir=--cwd=\n\
+             X-TerminalArgDir=--cwd\n\
              Categories=Development;System;TerminalEmulator;\n\
              StartupNotify=true\n\
              StartupWMClass={APP_ID}\n"
@@ -69,12 +69,21 @@ mod imp {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("tmp-oxidite");
+        let tmp = path.with_file_name(format!(
+            ".{}.{}.tmp",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("oxidite"),
+            std::process::id()
+        ));
         {
             let mut f = fs::File::create(&tmp)?;
             f.write_all(bytes)?;
         }
-        fs::rename(&tmp, path)?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(true)
     }
 

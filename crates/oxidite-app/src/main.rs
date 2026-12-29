@@ -65,7 +65,10 @@ fn load_app_icon() -> egui::IconData {
 
 /// The folder passed by a file manager's "Open in Oxidite" entry.
 fn folder_argument(raw: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
-    let text = raw.to_str()?;
+    let text = raw.to_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
     // Explorer passes a drive root as `"C:\"`, which Windows parses into `C:"`.
     let text = text
         .strip_suffix('"')

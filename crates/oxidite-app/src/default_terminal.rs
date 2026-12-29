@@ -36,18 +36,28 @@ mod imp {
 
     const GNOME: &str = "org.gnome.desktop.default-applications.terminal";
 
+    fn config_dir() -> Option<PathBuf> {
+        match std::env::var_os("XDG_CONFIG_HOME") {
+            Some(v) if Path::new(&v).is_absolute() => Some(PathBuf::from(v)),
+            _ => Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")),
+        }
+    }
+
     fn list_path() -> Option<PathBuf> {
-        let config = match std::env::var_os("XDG_CONFIG_HOME") {
-            Some(v) if Path::new(&v).is_absolute() => PathBuf::from(v),
-            _ => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
-        };
-        Some(config.join("xdg-terminals.list"))
+        Some(config_dir()?.join("xdg-terminals.list"))
+    }
+
+    fn gnome_backup_path() -> Option<PathBuf> {
+        Some(config_dir()?.join("oxidite-prev-gnome-terminal.txt"))
     }
 
     pub fn is_default() -> bool {
-        list_path()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .is_some_and(|list| first_choice(&list) == Some(ENTRY))
+        if let Some(list) = list_path().and_then(|path| std::fs::read_to_string(path).ok()) {
+            if let Some(choice) = first_choice(&list) {
+                return choice == ENTRY;
+            }
+        }
+        gsettings(&["get", GNOME, "exec"]).is_some_and(|v| v.contains("oxidite"))
     }
 
     fn gsettings(args: &[&str]) -> Option<String> {
@@ -62,23 +72,68 @@ mod imp {
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    fn parse_gsettings_str(raw: &str) -> Option<String> {
+        let t = raw.trim();
+        let inner = t.strip_prefix('\'')?.strip_suffix('\'')?;
+        Some(inner.replace("\\'", "'"))
+    }
+
     pub fn set_default(on: bool) -> Result<(), String> {
         let path = list_path().ok_or("no home folder")?;
-        let old = std::fs::read_to_string(&path).unwrap_or_default();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&path, with_entry(&old, on)).map_err(|e| e.to_string())?;
-        // Older GNOME reads its own key instead. Absent elsewhere, which is fine.
+        let old = match std::fs::read_to_string(&path) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
+        };
         if on {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&path, with_entry(old.as_deref().unwrap_or(""), true))
+                .map_err(|e| e.to_string())?;
+        } else if let Some(prev) = old {
+            std::fs::write(&path, with_entry(&prev, false)).map_err(|e| e.to_string())?;
+        }
+        // Older GNOME reads its own key instead. Preserve prior choice across on -> off toggle.
+        if on {
+            if let Some(backup) = gnome_backup_path()
+                && let Some(prev_exec) =
+                    gsettings(&["get", GNOME, "exec"]).and_then(|v| parse_gsettings_str(&v))
+                && !prev_exec.to_ascii_lowercase().contains("oxidite")
+            {
+                let prev_arg = gsettings(&["get", GNOME, "exec-arg"])
+                    .and_then(|v| parse_gsettings_str(&v))
+                    .unwrap_or_default();
+                let _ = std::fs::write(backup, format!("{prev_exec}\n{prev_arg}\n"));
+            }
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             if let Some(exe) = exe.to_str() {
                 gsettings(&["set", GNOME, "exec", exe]);
                 gsettings(&["set", GNOME, "exec-arg", "-e"]);
             }
         } else if gsettings(&["get", GNOME, "exec"]).is_some_and(|v| v.contains("oxidite")) {
-            gsettings(&["reset", GNOME, "exec"]);
-            gsettings(&["reset", GNOME, "exec-arg"]);
+            let restored = gnome_backup_path()
+                .and_then(|b| std::fs::read_to_string(b).ok())
+                .and_then(|txt| {
+                    let mut lines = txt.lines();
+                    let ex = lines.next()?.trim().to_string();
+                    let arg = lines.next().unwrap_or("").trim().to_string();
+                    (!ex.is_empty()).then_some((ex, arg))
+                });
+            if let Some((prev_exec, prev_arg)) = restored {
+                gsettings(&["set", GNOME, "exec", &prev_exec]);
+                if prev_arg.is_empty() {
+                    gsettings(&["reset", GNOME, "exec-arg"]);
+                } else {
+                    gsettings(&["set", GNOME, "exec-arg", &prev_arg]);
+                }
+                if let Some(backup) = gnome_backup_path() {
+                    let _ = std::fs::remove_file(backup);
+                }
+            } else {
+                gsettings(&["reset", GNOME, "exec"]);
+                gsettings(&["reset", GNOME, "exec-arg"]);
+            }
         }
         Ok(())
     }

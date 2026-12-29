@@ -117,6 +117,8 @@ if ($Uninstall) {
     foreach ($key in $ExplorerMenuKeys) {
         if (Test-Path $key) { Remove-Item -Path $key -Recurse -Force -ErrorAction SilentlyContinue }
     }
+    schtasks.exe /Delete /TN "OxiditeGateway" /F 2>$null | Out-Null
+    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Oxidite" -ErrorAction SilentlyContinue
     foreach ($proc in @("oxidite", "oxidite-console", "oxidited")) {
         Get-Process -Name $proc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }
@@ -221,6 +223,11 @@ try {
         Write-Step "Verified SHA-256 for $AssetName."
     }
 
+    # Stop running Oxidite binaries cleanly before MSI or portable binary upgrade
+    foreach ($proc in @("oxidite", "oxidite-console", "oxidited")) {
+        Get-Process -Name $proc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+
     if ($Msi) {
         $msiAsset = $assetsByName.Keys | Where-Object { $_ -like "oxidite-*-x64.msi" } | Select-Object -First 1
         if (-not $msiAsset) {
@@ -239,11 +246,6 @@ try {
             Start-Process -FilePath $installedApp
         }
         return
-    }
-
-    # Stop running Oxidite binaries cleanly if upgrading in place
-    foreach ($proc in @("oxidite", "oxidite-console", "oxidited")) {
-        Get-Process -Name $proc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null

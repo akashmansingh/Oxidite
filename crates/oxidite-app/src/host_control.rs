@@ -8,7 +8,6 @@ use crate::gateway::{
 use crate::tailscale_install::{InstallPlan, Os, plan_tailscale_install};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-#[cfg(not(windows))]
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -299,6 +298,7 @@ pub fn start_gateway_blocking() -> FixActionResult {
 
     let mut cmd = Command::new(&bin);
     cmd.env("OXIDITE_HOST", &host)
+        .env("OXIDITE_DATA_DIR", data_dir.as_os_str())
         .env("OXIDITE_PORT", port.to_string())
         .env("OXIDITE_DB_PATH", db_path.to_string_lossy().as_ref())
         .env("OXIDITE_TOKEN_FILE", token_file.to_string_lossy().as_ref())
@@ -307,9 +307,14 @@ pub fn start_gateway_blocking() -> FixActionResult {
             known_hosts.to_string_lossy().as_ref(),
         )
         .env("OXIDITE_IDLE_SUSPEND_SECS", "21600")
+        .env("OXIDITE_MAX_SESSIONS_PER_USER", "256")
         .env_remove("OXIDITE_TOKEN")
         .env_remove("OXIDITE_DEVICE_TOKEN")
         .env_remove("OXIDITE_CLUSTER_TOKEN")
+        .env_remove("OXIDITE_DATABASE_URL")
+        .env_remove("OXIDITE_DIRECTORY_URL")
+        .env_remove("POSTGRES_PASSWORD")
+        .env_remove("TEST_SSHD_PASSWORD")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -320,13 +325,20 @@ pub fn start_gateway_blocking() -> FixActionResult {
     cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
 
     match cmd.spawn() {
-        Ok(_) => {
+        Ok(mut child) => {
             for _ in 0..25 {
                 if probe_gateway_http("/health") == Ok(200) {
                     return FixActionResult {
                         ok: true,
                         message: format!("Started oxidited at http://{host}:{port}."),
                         output: bin.display().to_string(),
+                    };
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    return FixActionResult {
+                        ok: false,
+                        message: format!("oxidited exited early ({status})."),
+                        output: format!("Binary: {}", bin.display()),
                     };
                 }
                 std::thread::sleep(Duration::from_millis(200));
@@ -402,15 +414,33 @@ pub fn stop_gateway_blocking(
 
     #[cfg(not(windows))]
     {
-        match run_capture("pkill", &["-TERM", "oxidited"]) {
-            Ok((ok, out, err)) => {
-                if ok {
-                    let _ = wait_for_gateway_down(8, 200);
+        match run_capture("pkill", &["-TERM", "-x", "oxidited"]) {
+            Ok((true, _, _)) => {
+                if wait_for_gateway_down(15, 200) {
+                    return FixActionResult {
+                        ok: true,
+                        message: "Stopped oxidited gateway process.".to_string(),
+                        output: String::new(),
+                    };
                 }
+                let _ = run_capture("pkill", &["-KILL", "-x", "oxidited"]);
+                let down = wait_for_gateway_down(5, 200);
                 FixActionResult {
-                    ok,
-                    message: if ok {
+                    ok: down,
+                    message: if down {
                         "Stopped oxidited gateway process.".to_string()
+                    } else {
+                        "Timed out stopping oxidited gateway process.".to_string()
+                    },
+                    output: String::new(),
+                }
+            }
+            Ok((false, out, err)) => {
+                let down = wait_for_gateway_down(1, 50);
+                FixActionResult {
+                    ok: down,
+                    message: if down {
+                        "oxidited is not currently running.".to_string()
                     } else {
                         "No running oxidited process stopped.".to_string()
                     },
@@ -429,10 +459,31 @@ pub fn stop_gateway_blocking(
 fn find_program(name: &str) -> Option<String> {
     #[cfg(windows)]
     {
-        run_capture(name, &["--version"])
-            .ok()
-            .filter(|(ok, _, _)| *ok)
-            .map(|_| name.to_string())
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                for ext in ["exe", "cmd", "bat"] {
+                    let cand = if name.contains('.') {
+                        dir.join(name)
+                    } else {
+                        dir.join(format!("{name}.{ext}"))
+                    };
+                    if cand.is_file() {
+                        return Some(cand.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        if name.eq_ignore_ascii_case("tailscale") {
+            for env_var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+                if let Some(root) = std::env::var_os(env_var) {
+                    let cand = PathBuf::from(root).join("Tailscale").join("tailscale.exe");
+                    if cand.is_file() {
+                        return Some(cand.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        None
     }
     #[cfg(not(windows))]
     {
@@ -741,8 +792,11 @@ pub fn enable_phone_access_blocking(
     if !initial.gateway_running {
         logs.push(start_gateway_blocking().message);
     } else if serve_was_missing && remote_url.is_some() {
-        let _ = stop_gateway_blocking(rt, base_url, token);
-        logs.push(start_gateway_blocking().message);
+        let stop_res = stop_gateway_blocking(rt, base_url, token);
+        logs.push(stop_res.message.clone());
+        if stop_res.ok {
+            logs.push(start_gateway_blocking().message);
+        }
     }
 
     #[cfg(windows)]
@@ -1247,10 +1301,9 @@ pub fn set_startup_task_enabled_blocking(enabled: bool) -> StartupTaskState {
             && stderr.to_ascii_lowercase().contains("access is denied")
         {
             let ps_arg = format!(
-                "Start-Process schtasks.exe -ArgumentList '/Change','/TN','{SCHEDULED_TASK_NAME}','{flag}' -Verb RunAs -Wait -WindowStyle Hidden"
+                "$p = Start-Process schtasks.exe -ArgumentList '/Change','/TN','{SCHEDULED_TASK_NAME}','{flag}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode"
             );
-            let _ = run_capture("powershell.exe", &["-NoProfile", "-Command", &ps_arg]);
-            toggle_res = Ok((true, String::new(), String::new()));
+            toggle_res = run_capture("powershell.exe", &["-NoProfile", "-Command", &ps_arg]);
         }
         let mut refreshed = query_startup_task_blocking();
         if let Ok((false, _, stderr)) = toggle_res {
@@ -1337,19 +1390,41 @@ pub fn register_startup_task_blocking() -> StartupTaskState {
         let token_file = gateway_token_file_path();
         let known_hosts_file = data_dir.join("known_hosts");
         let allowed_origins = detect_tailscale_serve_url().unwrap_or_default();
-        let mut launcher = format!(
-            "@echo off\r\nset \"OXIDITE_HOST={host}\"\r\nset \"OXIDITE_PORT={port}\"\r\nset \"OXIDITE_DB_PATH={}\"\r\nset \"OXIDITE_TOKEN_FILE={}\"\r\nset \"OXIDITE_KNOWN_HOSTS={}\"\r\nset \"OXIDITE_LOG_DIR={}\"\r\nset \"OXIDITE_IDLE_SUSPEND_SECS=21600\"\r\n",
-            db_path.display(),
-            token_file.display(),
-            known_hosts_file.display(),
-            log_dir.display(),
-        );
-        if !allowed_origins.is_empty() {
-            launcher.push_str(&format!(
-                "set \"OXIDITE_ALLOWED_ORIGINS={allowed_origins}\"\r\n"
-            ));
-        }
-        launcher.push_str(&format!("\"{}\"\r\n", bin.display()));
+        let safe_cmd_val = |v: &str| -> std::result::Result<String, String> {
+            if v.chars()
+                .any(|c| matches!(c, '\r' | '\n' | '"' | '%' | '&' | '|'))
+            {
+                Err("Startup launcher configuration contains unsafe batch characters".into())
+            } else {
+                Ok(v.to_string())
+            }
+        };
+        let launcher_result: std::result::Result<String, String> = (|| {
+            let h = safe_cmd_val(&host)?;
+            let d_dir = safe_cmd_val(&data_dir.display().to_string())?;
+            let db = safe_cmd_val(&db_path.display().to_string())?;
+            let tf = safe_cmd_val(&token_file.display().to_string())?;
+            let kh = safe_cmd_val(&known_hosts_file.display().to_string())?;
+            let ld = safe_cmd_val(&log_dir.display().to_string())?;
+            let b = safe_cmd_val(&bin.display().to_string())?;
+            let mut s = format!(
+                "@echo off\r\nset \"OXIDITE_HOST={h}\"\r\nset \"OXIDITE_PORT={port}\"\r\nset \"OXIDITE_DATA_DIR={d_dir}\"\r\nset \"OXIDITE_DB_PATH={db}\"\r\nset \"OXIDITE_TOKEN_FILE={tf}\"\r\nset \"OXIDITE_KNOWN_HOSTS={kh}\"\r\nset \"OXIDITE_LOG_DIR={ld}\"\r\nset \"OXIDITE_IDLE_SUSPEND_SECS=21600\"\r\n"
+            );
+            if !allowed_origins.is_empty() {
+                let ao = safe_cmd_val(&allowed_origins)?;
+                s.push_str(&format!("set \"OXIDITE_ALLOWED_ORIGINS={ao}\"\r\n"));
+            }
+            s.push_str(&format!("\"{b}\"\r\n"));
+            Ok(s)
+        })();
+        let launcher = match launcher_result {
+            Ok(s) => s,
+            Err(err) => {
+                let mut st = query_startup_task_blocking();
+                st.error = Some(err);
+                return st;
+            }
+        };
         if let Err(e) = std::fs::write(&launcher_path, launcher) {
             let mut st = query_startup_task_blocking();
             st.error = Some(format!("Failed to write startup launcher: {e}"));
@@ -1524,9 +1599,22 @@ pub fn open_media(remote_path: &str, bytes: &[u8]) -> std::io::Result<()> {
     if !crate::file_editor::is_media(remote_path) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
+    let tmp = std::env::temp_dir();
+    if let Ok(entries) = std::fs::read_dir(&tmp) {
+        let cutoff = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("oxidite-media-")
+                && let Ok(meta) = entry.metadata()
+                && meta.modified().is_ok_and(|m| m < cutoff)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
     // The remote name is not reused: only its allowlisted extension.
     let extension = remote_path.rsplit('.').next().unwrap_or_default();
-    let path = std::env::temp_dir().join(format!(
+    let path = tmp.join(format!(
         "oxidite-media-{}.{}",
         uuid::Uuid::new_v4(),
         extension.to_ascii_lowercase()
@@ -1539,6 +1627,11 @@ pub fn open_media(remote_path: &str, bytes: &[u8]) -> std::io::Result<()> {
     } else {
         "xdg-open"
     };
-    let mut child = std::process::Command::new(program).arg(&path).spawn()?;
-    child.wait().map(|_| ())
+    let _child = hidden_command(program)
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
 }

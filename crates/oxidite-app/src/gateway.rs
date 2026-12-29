@@ -201,6 +201,16 @@ pub(crate) fn restrict_token_permissions(path: &Path) {
     }
 }
 
+pub fn is_loopback_base_url(base_url: &str) -> bool {
+    Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .is_some_and(|h| {
+            let bare = h.trim_start_matches('[').trim_end_matches(']');
+            bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
+        })
+}
+
 pub fn load_or_create_gateway_token() -> Result<String, String> {
     let path = gateway_token_file_path();
     if let Some(existing) = read_persisted_gateway_token(&path) {
@@ -243,12 +253,26 @@ pub fn load_or_create_gateway_token() -> Result<String, String> {
             .map_err(|e| format!("failed to write token file: {e}"))?;
     }
     restrict_token_permissions(&tmp_path);
-    std::fs::rename(&tmp_path, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!("failed to persist token file: {e}")
-    })?;
-    restrict_token_permissions(&path);
-    Ok(token)
+    match std::fs::hard_link(&tmp_path, &path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            restrict_token_permissions(&path);
+            Ok(token)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp_path);
+            read_persisted_gateway_token(&path)
+                .ok_or_else(|| "gateway token file exists but cannot be read".to_string())
+        }
+        Err(_) => {
+            std::fs::rename(&tmp_path, &path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("failed to persist token file: {e}")
+            })?;
+            restrict_token_permissions(&path);
+            Ok(token)
+        }
+    }
 }
 
 #[must_use]
@@ -289,7 +313,18 @@ pub fn find_oxidited_binary() -> Option<PathBuf> {
             return Some(installed);
         }
     }
-    Some(PathBuf::from(bin_name))
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 /// Ensures local `oxidited` is reachable and returns `(base_url, token, started_by_app)`.
@@ -333,12 +368,16 @@ pub async fn ensure_local_gateway() -> Result<GatewayBootstrap, String> {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
 
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to start {}: {e}", bin.display()))?;
 
     for _ in 0..30 {
         if rest.health().await.is_ok() {
             return Ok(GatewayBootstrap { base_url, token });
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("oxidited exited early with {status}"));
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }

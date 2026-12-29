@@ -41,14 +41,14 @@ fn command(title: &str, body: &str) -> Command {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    let mut cmd = Command::new("notify-send");
+    let mut cmd = crate::host_control::hidden_command("notify-send");
     cmd.args(["--app-name=Oxidite", "--", title, &body]);
     cmd
 }
 
 #[cfg(target_os = "macos")]
 fn command(title: &str, body: &str) -> Command {
-    let mut cmd = Command::new("osascript");
+    let mut cmd = crate::host_control::hidden_command("osascript");
     cmd.args([
         "-e",
         "on run argv",
@@ -64,13 +64,10 @@ fn command(title: &str, body: &str) -> Command {
 
 #[cfg(windows)]
 fn command(title: &str, body: &str) -> Command {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = Command::new("powershell.exe");
+    let mut cmd = crate::host_control::hidden_command("powershell.exe");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT])
         .env("OXIDITE_NOTIFY_TITLE", title)
-        .env("OXIDITE_NOTIFY_BODY", body)
-        .creation_flags(CREATE_NO_WINDOW);
+        .env("OXIDITE_NOTIFY_BODY", body);
     cmd
 }
 

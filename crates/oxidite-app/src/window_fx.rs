@@ -8,17 +8,20 @@ pub const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
 pub const SURFACE_ALPHA: u8 = 215;
 
 /// Must run on the main thread, on a window created transparent.
-pub fn apply(window: &eframe::CreationContext<'_>) -> bool {
+pub fn apply(window: &eframe::CreationContext<'_>, is_dark: bool) -> bool {
     #[cfg(target_os = "macos")]
-    let result = window_vibrancy::apply_vibrancy(
-        window,
-        window_vibrancy::NSVisualEffectMaterial::HudWindow,
-        None,
-        None,
-    );
+    let result = {
+        let _ = is_dark;
+        window_vibrancy::apply_vibrancy(
+            window,
+            window_vibrancy::NSVisualEffectMaterial::HudWindow,
+            None,
+            None,
+        )
+    };
     #[cfg(not(target_os = "macos"))]
     // Mica needs Windows 11; Acrylic also works on Windows 10.
-    let result = window_vibrancy::apply_mica(window, Some(true))
+    let result = window_vibrancy::apply_mica(window, Some(is_dark))
         .or_else(|_| window_vibrancy::apply_acrylic(window, Some((18, 18, 18, 125))));
     result.is_ok()
 }

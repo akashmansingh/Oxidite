@@ -50,11 +50,30 @@ pub fn hand_over(request: &Request) -> bool {
 }
 
 fn hand_over_in(dir: &Path, request: &Request) -> bool {
-    let send = || -> Option<()> {
-        let saved = std::fs::read_to_string(dir.join(FILE)).ok()?;
-        let (port, key) = saved.trim().split_once(' ')?;
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port.parse().ok()?));
-        let mut stream = TcpStream::connect_timeout(&address, PATIENCE).ok()?;
+    let file_path = dir.join(FILE);
+    let saved = match std::fs::read_to_string(&file_path) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let Some((port_str, key)) = saved.trim().split_once(' ') else {
+        return false;
+    };
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = match TcpStream::connect_timeout(&address, PATIENCE) {
+        Ok(s) => s,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::ConnectionRefused
+                && std::fs::read_to_string(&file_path).is_ok_and(|cur| cur == saved)
+            {
+                let _ = std::fs::remove_file(&file_path);
+            }
+            return false;
+        }
+    };
+    let mut send = || -> Option<()> {
         stream.set_read_timeout(Some(PATIENCE)).ok()?;
         stream.set_write_timeout(Some(PATIENCE)).ok()?;
         let mut line = serde_json::to_string(&Envelope {
@@ -75,6 +94,8 @@ pub struct Listener {
     pub requests: Receiver<Request>,
     file: PathBuf,
     line: String,
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Listener {
@@ -85,14 +106,21 @@ impl Listener {
     }
 
     fn start_in(dir: &Path, woken: impl Fn() + Send + 'static) -> Option<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+        let port = socket.local_addr().ok()?.port();
         let key = gateway::generate_gateway_token().ok()?;
-        let line = format!("{} {key}", socket.local_addr().ok()?.port());
+        let line = format!("{port} {key}");
         let (queue, requests) = sync_channel(8);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::clone(&stop);
         std::thread::Builder::new()
             .name("instance-listener".to_string())
             .spawn(move || {
                 for stream in socket.incoming() {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
                     let Ok(mut stream) = stream else { continue };
                     let Some(request) = read_request(&mut stream, &key) else {
                         continue;
@@ -109,6 +137,8 @@ impl Listener {
             requests,
             file: dir.join(FILE),
             line,
+            port,
+            stop,
         };
         listener.claim();
         Some(listener)
@@ -116,19 +146,38 @@ impl Listener {
 
     /// Makes this window the one new launches go to.
     pub fn claim(&self) {
-        let fresh = self.file.with_extension("new");
-        // Restricted while still empty, so the key is never readable by others.
-        if std::fs::write(&fresh, "").is_ok() {
+        use std::io::Write;
+        let fresh = self
+            .file
+            .with_extension(format!("new.{}", uuid::Uuid::new_v4()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut file) = opts.open(&fresh) {
             gateway::restrict_token_permissions(&fresh);
-            if std::fs::write(&fresh, &self.line).is_ok() {
-                let _ = std::fs::rename(&fresh, &self.file);
+            if file.write_all(self.line.as_bytes()).is_ok() {
+                drop(file);
+                if std::fs::rename(&fresh, &self.file).is_err() {
+                    let _ = std::fs::remove_file(&fresh);
+                }
+                return;
             }
+            let _ = std::fs::remove_file(&fresh);
         }
     }
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = TcpStream::connect_timeout(
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)),
+            Duration::from_millis(50),
+        );
         if std::fs::read_to_string(&self.file).is_ok_and(|saved| saved == self.line) {
             let _ = std::fs::remove_file(&self.file);
         }

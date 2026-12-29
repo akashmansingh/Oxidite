@@ -59,6 +59,8 @@ impl WindowSummon {
             if focused && !minimized {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             } else {
+                crate::tray::restore_main_window();
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
                 self.docked = Default::default();

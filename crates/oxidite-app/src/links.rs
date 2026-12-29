@@ -117,6 +117,9 @@ pub fn resolve_path(raw: &str, cwd: Option<&std::path::Path>) -> Option<PathBuf>
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
         return Some(PathBuf::from(home).join(rest));
     }
+    if cfg!(windows) && raw.starts_with('/') {
+        return Some(PathBuf::from(raw));
+    }
     let path = PathBuf::from(raw);
     if path.is_absolute() {
         Some(path)

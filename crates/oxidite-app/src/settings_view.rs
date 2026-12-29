@@ -72,7 +72,10 @@ pub enum SettingsBgEvent {
         phone: PhoneAccessStatus,
         prereqs: PrerequisitesReport,
     },
-    GatewayToggled(FixActionResult),
+    GatewayToggled {
+        started: bool,
+        result: FixActionResult,
+    },
     StartupToggled(StartupTaskState),
     DiagnosticsReady(DiagnosticsReport),
     FixFinished(FixActionResult),
@@ -310,13 +313,13 @@ impl SettingsViewState {
                 self.phone_status = phone;
                 self.prereqs = prereqs;
             }
-            SettingsBgEvent::GatewayToggled(res) => {
+            SettingsBgEvent::GatewayToggled { started, result } => {
                 self.gateway_busy = false;
-                self.status_banner = Some((res.ok, res.message));
-                if !res.output.is_empty() {
-                    self.action_output = Some(res.output);
+                self.status_banner = Some((result.ok, result.message));
+                if !result.output.is_empty() {
+                    self.action_output = Some(result.output);
                 }
-                if res.ok {
+                if started && result.ok {
                     gateway_restarted = true;
                 }
                 self.refresh_all(rt, rest, tx, ctx);
@@ -1152,7 +1155,10 @@ impl SettingsViewState {
                                 })
                                 .await
                                 .expect("gateway toggle panicked");
-                                let _ = tx_c.send(SettingsBgEvent::GatewayToggled(res));
+                                let _ = tx_c.send(SettingsBgEvent::GatewayToggled {
+                                    started: start,
+                                    result: res,
+                                });
                                 ctx_c.request_repaint();
                             });
                         }
