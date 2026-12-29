@@ -2,19 +2,56 @@
 
 A native terminal app for Windows, macOS, and Linux whose sessions keep running when you close the window. Shells are owned by a small local server (`oxidited`); the `oxidite` app attaches to them, locally or over SSH. Everything is written in Rust.
 
-![Oxidite split panes](docs/assets/terminal.png)
+![Oxidite with four split panes: a Git log, Vim, a code search, and a diff](docs/assets/terminal.png)
 
 > [!NOTE]
-> Latest published release: **v0.4.0**, which predates the native app. The `oxidite` app ships from the next release; until then, [build from source](#install). There is currently no browser or phone client.
+> Current release: **v0.5.0**, the first with the native desktop app. Installers are available for Windows, macOS, and Linux. There is currently no browser or phone client.
 
 ## What You Get
 
 - **Sessions that don't die:** Close the app or lose your connection and running commands keep going. Reopen and pick up where you left off.
-- **Workspace tools:** Split panes, a file browser, Markdown preview, and Git review, staging, and commits in one window.
-- **Blocks and composer:** Commands and output are grouped into blocks with Tab completion. Each pane can switch to a raw terminal.
+- **Workspace tools:** Split panes, a file browser, Markdown preview, a file editor, and Git review, staging, and commits in one window.
 - **Works with AI coding tools:** Detects tools like Claude Code, Codex, Cursor, Devin, and Antigravity and shows their state.
 - **Shell profiles:** PowerShell, Command Prompt, Git Bash, WSL distros, Bash, Zsh, Fish, and `sh`.
 - **SSH and multi-node:** Connect to remote computers over SSH (with optional `tmux`), or share sessions across several servers.
+- **Yours to adjust:** Color schemes, editable key bindings, a global hotkey with a drop-down window, and English, Spanish, French, or German.
+
+---
+
+### 01 — Terminal Workspace
+
+Your shells run in the background (`oxidited`), not inside the window. The screenshot above shows one tab split into four panes.
+
+- **Split as far as you like:** Every pane has its own session, folder, branch, and composer. Maximize or close any of them from its header.
+- **Full-screen programs:** `vim`, `htop`, and AI assistants take over their pane until they exit.
+- **Workspaces at a glance:** The sidebar groups running sessions by folder.
+
+---
+
+### 02 — Blocks and Composer
+
+![Command blocks with the Tab completion popup above the composer](docs/assets/blocks.png)
+
+Each command and its output stay together as a block.
+
+- **Type in the composer:** Inline suggestions and Tab completion appear as you type, with multi-line input on <kbd>Shift</kbd>+<kbd>Enter</kbd>.
+- **See where you are:** The chips above the composer show the folder, Git branch, and changed line counts.
+- **Prefer a plain terminal?** <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> switches a single pane to raw mode.
+
+---
+
+### 03 — Git Review and Files
+
+![File tree, terminal, side-by-side diff, and the Changes panel open together](docs/assets/review.png)
+
+Review what changed without leaving the terminal.
+
+- **Side-by-side diffs:** Pick a changed file to compare it next to your shell.
+- **Stage and commit:** Stage files, write the message, commit, fetch, and browse history from the Changes panel.
+- **Browse the project:** Open files from the tree to preview or edit them.
+- **GitHub:** With `gh` signed in on the server's computer, see pull requests and issues for the repository.
+
+---
 
 ## Keyboard Shortcuts
 
