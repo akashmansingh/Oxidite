@@ -35,6 +35,7 @@ mod project_banner;
 mod rich_copy;
 mod settings_ui;
 mod settings_view;
+mod shell_quote;
 mod smart_tabs;
 mod split_tree;
 mod ssh_modal;

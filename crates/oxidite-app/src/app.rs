@@ -27,6 +27,7 @@ use crate::palette::{PaletteCommand, PaletteEntry, PaletteState};
 use crate::project_banner::BannerAction;
 use crate::rich_copy::{Copied, RichClipboard};
 use crate::settings_view::{self, SettingsBgEvent, SettingsSection, SettingsViewState};
+use crate::shell_quote;
 use crate::smart_tabs::{JobWatch, TabCommand};
 use crate::split_tree::{DividerRect, PaneId, SplitAxis, SplitNode};
 use crate::ssh_modal::{NewSessionModalState, NewSessionRequest};
@@ -1667,20 +1668,34 @@ impl OxiditeApp {
 
     /// Runs an external tool on `path` in a new tab on the gateway.
     fn open_with(&mut self, tool: Tool, path: &str) {
-        // The command is typed into a shell: a newline in a name would start a second one.
-        if path.chars().any(char::is_control) {
-            self.set_toast("This file name cannot be passed to a shell safely");
-            return;
-        }
         let cwd = std::path::Path::new(path)
             .parent()
             .map(|d| d.display().to_string());
         let size = self.initial_pane_size();
-        let command = tool.command(&quote_shell_path(path));
+        let profile = self.default_profile();
+        let kind = match &profile {
+            Some(id) => infer_shell_kind_from_id(id, &self.shell_profiles),
+            None => self
+                .shell_profiles
+                .iter()
+                .find(|p| p.is_default)
+                .map(|p| p.kind.clone()),
+        };
+        // OpenCode takes no path, so nothing from the file name is typed for it.
+        let quoted = if tool == Tool::OpenCode {
+            Some(String::new())
+        } else {
+            shell_quote::quote(kind.as_deref(), path, tool == Tool::VsCode)
+        };
+        let Some(quoted) = quoted else {
+            self.set_toast(UNQUOTABLE);
+            return;
+        };
+        let command = tool.command(&quoted);
         self.spawn_new_tab_target_with_cmd(
             SessionTarget::Create {
                 backend: BackendSpec::LocalPty {
-                    shell: self.default_profile(),
+                    shell: profile,
                     cwd,
                 },
                 size,
@@ -2406,7 +2421,11 @@ impl OxiditeApp {
                     self.upload_files_to_active(paths);
                 }
                 AppMsg::AttachmentUploaded(pid, Ok(att)) => {
-                    let quoted = quote_shell_path(&att.path);
+                    let kind = self.panes.get(&pid).and_then(|p| p.shell_kind.clone());
+                    let Some(quoted) = shell_quote::quote(kind.as_deref(), &att.path, false) else {
+                        self.set_toast(UNQUOTABLE);
+                        continue;
+                    };
                     if let Some(pane) = self.panes.get_mut(&pid) {
                         if !pane.is_raw() {
                             if !pane.composer.buffer.is_empty()
@@ -3405,15 +3424,7 @@ fn track_raw_line_bytes(buf: &mut String, bytes: &[u8]) {
     }
 }
 
-fn quote_shell_path(raw: &str) -> String {
-    if cfg!(windows) {
-        let escaped = raw.replace('\'', "''");
-        format!("'{escaped}'")
-    } else {
-        let escaped = raw.replace('\'', "'\\''");
-        format!("'{escaped}'")
-    }
-}
+const UNQUOTABLE: &str = "This file name cannot be passed to this shell safely";
 
 fn pick_files_native() -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
@@ -4103,25 +4114,30 @@ impl eframe::App for OxiditeApp {
                         let _ = host_control::open_url_in_default_browser(&url);
                     }
                     DiffPaneAction::InsertFilePath(path_str) => {
-                        let quoted = quote_shell_path(&path_str);
-                        let inserted_in_composer = if let Some(pane) = self.active_pane_mut()
-                            && !pane.is_raw()
+                        let kind = self.active_pane_mut().and_then(|p| p.shell_kind.clone());
+                        if let Some(quoted) = shell_quote::quote(kind.as_deref(), &path_str, false)
                         {
-                            if !pane.composer.buffer.is_empty()
-                                && !pane.composer.buffer.ends_with(' ')
+                            let inserted_in_composer = if let Some(pane) = self.active_pane_mut()
+                                && !pane.is_raw()
                             {
-                                pane.composer.buffer.push(' ');
+                                if !pane.composer.buffer.is_empty()
+                                    && !pane.composer.buffer.ends_with(' ')
+                                {
+                                    pane.composer.buffer.push(' ');
+                                }
+                                pane.composer.buffer.push_str(&quoted);
+                                pane.composer.request_focus = true;
+                                true
+                            } else {
+                                false
+                            };
+                            if !inserted_in_composer {
+                                self.send_to_active(format!("{quoted} ").into_bytes());
                             }
-                            pane.composer.buffer.push_str(&quoted);
-                            pane.composer.request_focus = true;
-                            true
+                            self.set_toast("Inserted path into terminal");
                         } else {
-                            false
-                        };
-                        if !inserted_in_composer {
-                            self.send_to_active(format!("{quoted} ").into_bytes());
+                            self.set_toast(UNQUOTABLE);
                         }
-                        self.set_toast("Inserted path into terminal");
                     }
                 }
             }
