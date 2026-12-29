@@ -52,10 +52,10 @@ mod imp {
     }
 
     pub fn is_default() -> bool {
-        if let Some(list) = list_path().and_then(|path| std::fs::read_to_string(path).ok()) {
-            if let Some(choice) = first_choice(&list) {
-                return choice == ENTRY;
-            }
+        if let Some(list) = list_path().and_then(|path| std::fs::read_to_string(path).ok())
+            && let Some(choice) = first_choice(&list)
+        {
+            return choice == ENTRY;
         }
         gsettings(&["get", GNOME, "exec"]).is_some_and(|v| v.contains("oxidite"))
     }
