@@ -641,6 +641,7 @@ fn draw_chain_status(
         );
     };
 
+    let minimized = ui.ctx().input(|i| i.viewport().minimized == Some(true));
     let t = ui.input(|i| i.time) as f32;
     let draw_link = |ui: &mut egui::Ui, st: &str, col_ok: Color32| {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(34.0, 12.0), Sense::hover());
@@ -662,7 +663,9 @@ fn draw_chain_status(
                 Stroke::new(2.5_f32, col),
             );
         } else {
-            ui.ctx().request_repaint_after(Duration::from_millis(90));
+            if !minimized {
+                ui.ctx().request_repaint_after(Duration::from_millis(90));
+            }
             let phase = ((t * 16.0) % 12.0) - 12.0;
             let mut x = rect.left() + phase;
             let clipped = ui.painter().with_clip_rect(rect);
@@ -747,29 +750,44 @@ pub fn show_pane_find_bar(
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let controls_w = if query.is_empty() { 76.0 } else { 114.0 };
                         let edit_w = (ui.available_width() - controls_w).max(84.0);
+                        let find_id = egui::Id::new("oxidite-pane-find-input");
+                        let was_focused = ui.ctx().memory(|m| m.focused() == Some(find_id));
+                        let mut key_prev = false;
+                        let mut key_next = false;
+                        let mut key_close = false;
+                        if was_focused {
+                            ui.input_mut(|i| {
+                                if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
+                                    key_close = true;
+                                } else if i.consume_key(egui::Modifiers::SHIFT, Key::Enter) {
+                                    key_prev = true;
+                                } else if i.consume_key(egui::Modifiers::NONE, Key::Enter) {
+                                    key_next = true;
+                                }
+                            });
+                        }
                         let edit = ui.add(
                             TextEdit::singleline(query)
+                                .id(find_id)
                                 .desired_width(edit_w)
                                 .frame(false)
                                 .font(egui::FontId::proportional(13.0))
                                 .hint_text("Find..."),
                         );
-                        if *focus_input {
+                        if *focus_input || key_prev || key_next {
                             edit.request_focus();
                             *focus_input = false;
                         }
                         out.has_focus = edit.has_focus();
                         out.query_changed = edit.changed();
-                        if edit.has_focus() {
-                            if ui.input(|i| i.key_pressed(Key::Escape)) {
-                                out.close = true;
-                            } else if ui.input(|i| i.key_pressed(Key::Enter)) {
-                                if ui.input(|i| i.modifiers.shift) {
-                                    out.prev_match = true;
-                                } else {
-                                    out.next_match = true;
-                                }
-                            }
+                        if key_close {
+                            out.close = true;
+                        }
+                        if key_prev {
+                            out.prev_match = true;
+                        }
+                        if key_next {
+                            out.next_match = true;
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

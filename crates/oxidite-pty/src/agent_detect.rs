@@ -170,54 +170,65 @@ fn match_token(base_lower: &str) -> Option<AgentKind> {
     }
 }
 
+fn has_script_segment(norm_lower: &str, name: &str) -> bool {
+    let base = norm_lower.rsplit('/').next().unwrap_or(norm_lower);
+    let stem = base
+        .strip_suffix(".js")
+        .or_else(|| base.strip_suffix(".mjs"))
+        .or_else(|| base.strip_suffix(".cjs"))
+        .or_else(|| base.strip_suffix(".ts"))
+        .or_else(|| base.strip_suffix(".py"))
+        .unwrap_or(base);
+    if stem == name {
+        return true;
+    }
+    norm_lower.split('/').any(|seg| seg == name)
+}
+
 fn match_script_path(argv1: &str) -> Option<AgentKind> {
     let lower = argv1.trim().trim_matches('"').to_ascii_lowercase();
     let norm = lower.replace('\\', "/");
 
-    if norm.contains("@openai/codex")
-        || norm.ends_with("/codex")
-        || norm.ends_with("/codex.js")
-        || norm.ends_with("/codex.mjs")
-    {
+    if norm.contains("@openai/codex") || has_script_segment(&norm, "codex") {
         return Some(AgentKind::Codex);
     }
     if norm.contains("@anthropic-ai/claude-code")
-        || norm.contains("/claude-code/")
-        || norm.ends_with("/claude.js")
-        || norm.ends_with("/claude.mjs")
-        || norm.ends_with("/claude")
+        || has_script_segment(&norm, "claude-code")
+        || has_script_segment(&norm, "claude")
     {
         return Some(AgentKind::ClaudeCode);
     }
-    if norm.contains("/devin/") || norm.ends_with("/devin") || norm.ends_with("/devin.js") {
+    if has_script_segment(&norm, "devin") {
         return Some(AgentKind::Devin);
     }
     if norm.contains("cursor-agent") {
         return Some(AgentKind::Cursor);
     }
-    if norm.contains("/antigravity/") || norm.ends_with("/antigravity") || norm.ends_with("/agy") {
+    if has_script_segment(&norm, "antigravity") || has_script_segment(&norm, "agy") {
         return Some(AgentKind::Antigravity);
     }
-    if norm.contains("opencode")
-        || norm.ends_with("/opencode")
-        || norm.ends_with("/opencode.js")
-        || norm.ends_with("/opencode.mjs")
+    if norm.contains("@opencode/")
+        || has_script_segment(&norm, "opencode")
+        || has_script_segment(&norm, "opencode-ai")
     {
         return Some(AgentKind::OpenCode);
     }
-    if norm.contains("hermes") || norm.ends_with("/hermes") || norm.ends_with("/hermes.py") {
+    if has_script_segment(&norm, "hermes") || has_script_segment(&norm, "hermes-agent") {
         return Some(AgentKind::Hermes);
     }
-    if norm.contains("aider") || norm.ends_with("/aider") {
+    if has_script_segment(&norm, "aider")
+        || has_script_segment(&norm, "aider_chat")
+        || has_script_segment(&norm, "aider-chat")
+    {
         return Some(AgentKind::Aider);
     }
-    if norm.contains("cline") || norm.ends_with("/cline") || norm.ends_with("/cline.js") {
+    if norm.contains("@cline/") || has_script_segment(&norm, "cline") {
         return Some(AgentKind::Cline);
     }
-    if norm.contains("gemini-cli") || norm.ends_with("/gemini") || norm.ends_with("/gemini.js") {
+    if norm.contains("gemini-cli") || has_script_segment(&norm, "gemini") {
         return Some(AgentKind::Gemini);
     }
-    if norm.contains("qwen-code") || norm.ends_with("/qwen") {
+    if norm.contains("qwen-code") || has_script_segment(&norm, "qwen") {
         return Some(AgentKind::Qwen);
     }
     None
@@ -1031,7 +1042,7 @@ mod tests {
             detect_agent_from_argv_and_title(
                 Some(r"C:\Program Files\nodejs\node.exe"),
                 Some(
-                    r"C:\Users\akash\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js"
+                    r"C:\Users\dev\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js"
                 ),
                 None,
             ),
@@ -1040,7 +1051,7 @@ mod tests {
         assert_eq!(
             detect_agent_from_argv_and_title(
                 Some("node.exe"),
-                Some(r"C:\Users\akash\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js"),
+                Some(r"C:\Users\dev\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js"),
                 None,
             ),
             Some(AgentKind::Codex)
@@ -1229,5 +1240,25 @@ mod tests {
         assert_eq!(nodes[2].pid, 206);
         assert_eq!(nodes[2].ppid, 205);
         assert_eq!(nodes[2].exe_name, "claude");
+    }
+
+    #[test]
+    fn ordinary_scripts_are_not_misdetected_as_coding_agents() {
+        assert_eq!(
+            detect_agent_from_argv_and_title(Some("python3"), Some("decline.py"), None),
+            None
+        );
+        assert_eq!(
+            detect_agent_from_argv_and_title(Some("node"), Some("/work/my-raider-tool.js"), None),
+            None
+        );
+        assert_eq!(
+            detect_agent_from_argv_and_title(Some("node"), Some("/work/@cline/cli/cline.js"), None),
+            Some(AgentKind::Cline)
+        );
+        assert_eq!(
+            detect_agent_from_argv_and_title(Some("python3"), Some("/opt/aider/aider.py"), None),
+            Some(AgentKind::Aider)
+        );
     }
 }

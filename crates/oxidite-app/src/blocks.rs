@@ -54,6 +54,7 @@ pub struct BlockMeta {
 
 #[derive(Debug, Clone)]
 pub struct CommandBlock {
+    pub id: u64,
     pub cmd: Option<String>,
     pub started_at: Instant,
     pub start_abs_row: usize,
@@ -78,7 +79,7 @@ pub enum BlockContextAction {
     CopyGitBranch(String),
     Paste,
     ShareSession,
-    FindInBlock,
+    FindInBlock(u64),
     ClearBlocks,
     SplitRight,
     SplitLeft,
@@ -96,12 +97,13 @@ pub struct BlockShowOutcome {
 
 #[derive(Debug, Clone, Copy)]
 struct BlockContextMenu {
-    block_idx: usize,
+    block_id: u64,
     pos: Pos2,
 }
 
 pub struct CommandBlockList {
     pub entries: VecDeque<CommandBlock>,
+    next_block_id: u64,
     pub pre_command_start_row: usize,
     pub scroll_to_top_req: bool,
     pub scroll_to_bottom_req: bool,
@@ -110,9 +112,10 @@ pub struct CommandBlockList {
     pub only_bookmarked: bool,
     /// Height of the blocks last frame, so a short history can sit against the composer.
     content_height: f32,
-    block_spans: Vec<(usize, f32, f32)>,
+    block_spans: Vec<(u64, f32, f32)>,
     context_menu: Option<BlockContextMenu>,
     search: String,
+    search_block_id: Option<u64>,
     search_index: usize,
     search_scroll: bool,
 }
@@ -121,6 +124,7 @@ impl Default for CommandBlockList {
     fn default() -> Self {
         Self {
             entries: VecDeque::new(),
+            next_block_id: 1,
             pre_command_start_row: 0,
             scroll_to_top_req: false,
             scroll_to_bottom_req: false,
@@ -131,6 +135,7 @@ impl Default for CommandBlockList {
             block_spans: Vec::new(),
             context_menu: None,
             search: String::new(),
+            search_block_id: None,
             search_index: 0,
             search_scroll: false,
         }
@@ -358,6 +363,7 @@ impl CommandBlockList {
         self.stick_to_bottom = true;
         self.only_bookmarked = false;
         self.context_menu = None;
+        self.search_block_id = None;
         self.block_spans.clear();
     }
 
@@ -379,9 +385,16 @@ impl CommandBlockList {
     }
 
     pub fn open_context_menu_at(&mut self, block_idx: usize, pos: Pos2) {
-        if block_idx < self.entries.len() {
-            self.context_menu = Some(BlockContextMenu { block_idx, pos });
+        if let Some(blk) = self.entries.get(block_idx) {
+            self.context_menu = Some(BlockContextMenu {
+                block_id: blk.id,
+                pos,
+            });
         }
+    }
+
+    pub fn scope_find_to_block(&mut self, block_id: Option<u64>) {
+        self.search_block_id = block_id;
     }
 
     /// Highlights output lines containing `query`, scrolls to match `index`, returns the count.
@@ -392,8 +405,10 @@ impl CommandBlockList {
         if self.search_scroll {
             self.stick_to_bottom = false;
         }
+        let scope = self.search_block_id;
         self.entries
             .iter()
+            .filter(|blk| scope.is_none_or(|id| blk.id == id))
             .flat_map(|blk| &blk.lines)
             .filter(|line| self.is_match(line))
             .count()
@@ -401,6 +416,7 @@ impl CommandBlockList {
 
     pub fn clear_find(&mut self) {
         self.search.clear();
+        self.search_block_id = None;
         self.search_scroll = false;
     }
 
@@ -432,7 +448,10 @@ impl CommandBlockList {
         }
 
         let start_abs = canvas.terminal.grid.scrollback_len() + canvas.terminal.grid.cursor.row;
+        let id = self.next_block_id;
+        self.next_block_id += 1;
         self.entries.push_back(CommandBlock {
+            id,
             cmd: Some(cmd),
             started_at: Instant::now(),
             start_abs_row: start_abs,
@@ -466,7 +485,10 @@ impl CommandBlockList {
                 return;
             }
             let start = self.pre_command_start_row;
+            let id = self.next_block_id;
+            self.next_block_id += 1;
             self.entries.push_back(CommandBlock {
+                id,
                 cmd: None,
                 started_at: Instant::now(),
                 start_abs_row: start,
@@ -565,10 +587,12 @@ impl CommandBlockList {
         let mut right_clicked_block: Option<BlockContextMenu> = None;
         let pointer_sec_click = ui.input(|i| i.pointer.secondary_clicked());
         let pointer_pos = ui.input(|i| i.pointer.interact_pos());
-        let active_menu_blk = self.context_menu.map(|m| m.block_idx);
+        let active_menu_blk = self.context_menu.map(|m| m.block_id);
 
+        let avail_w = (rect.width() - 32.0).max(40.0);
         let scroll_resp = scroll_area.show(ui, |ui| {
             ui.set_width(rect.width());
+            ui.set_max_width(rect.width());
             let scroll_origin_y = ui.min_rect().top();
             if !banner_dismissed {
                 out.banner = project_banner::show_project_banner(
@@ -652,12 +676,12 @@ impl CommandBlockList {
                 ui.add_space(pad);
                 let history_top = ui.cursor().top();
                 let mut matched = 0;
-                for (blk_idx, blk) in self.entries.iter().enumerate() {
+                for blk in &self.entries {
                     if self.only_bookmarked && !blk.bookmarked {
                         continue;
                     }
                     let blk_start_y = ui.cursor().top() - scroll_origin_y;
-                    let selected_for_menu = active_menu_blk == Some(blk_idx);
+                    let selected_for_menu = active_menu_blk == Some(blk.id);
                     let blk_resp = Frame::new()
                         .fill(if selected_for_menu {
                             Color32::from_rgba_unmultiplied(p.bg3.r, p.bg3.g, p.bg3.b, 95)
@@ -677,7 +701,8 @@ impl CommandBlockList {
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(16, 6))
                         .show(ui, |ui| {
-                            ui.set_width((rect.width() - 32.0).max(160.0));
+                            ui.set_width(avail_w);
+                            ui.set_max_width(avail_w);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 3.0;
 
@@ -763,6 +788,7 @@ impl CommandBlockList {
                                             continue;
                                         }
                                         let mut job = LayoutJob::default();
+                                        job.wrap.max_width = (avail_w - 4.0).max(40.0);
                                         for s in &line.spans {
                                             let mut fg = s
                                                 .fg
@@ -809,7 +835,9 @@ impl CommandBlockList {
                                                 },
                                             );
                                         }
-                                        let hit = self.is_match(line);
+                                        let in_scope =
+                                            self.search_block_id.is_none_or(|id| id == blk.id);
+                                        let hit = in_scope && self.is_match(line);
                                         if hit {
                                             for section in &mut job.sections {
                                                 section.format.background =
@@ -832,7 +860,7 @@ impl CommandBlockList {
                         })
                         .response;
                     let blk_end_y = ui.cursor().top() - scroll_origin_y;
-                    self.block_spans.push((blk_idx, blk_start_y, blk_end_y));
+                    self.block_spans.push((blk.id, blk_start_y, blk_end_y));
                     if blk.bookmarked {
                         let mark_r = Rect::from_min_max(
                             Pos2::new(blk_resp.rect.left() + 2.0, blk_resp.rect.top() + 5.0),
@@ -847,7 +875,7 @@ impl CommandBlockList {
                         && blk_resp.rect.contains(pos)
                     {
                         right_clicked_block = Some(BlockContextMenu {
-                            block_idx: blk_idx,
+                            block_id: blk.id,
                             pos,
                         });
                     }
@@ -929,7 +957,7 @@ impl CommandBlockList {
         if let Some(menu) = self.context_menu
             && right_clicked_block.is_none()
         {
-            if menu.block_idx >= self.entries.len() {
+            if !self.entries.iter().any(|b| b.id == menu.block_id) {
                 self.context_menu = None;
             } else {
                 let (act, close) = self.draw_block_context_menu(
@@ -964,15 +992,16 @@ impl CommandBlockList {
         is_zoomed: bool,
         can_share: bool,
     ) -> (Option<BlockContextAction>, bool) {
-        let Some(blk) = self.entries.get(menu.block_idx).cloned() else {
+        let Some(blk_idx) = self.entries.iter().position(|b| b.id == menu.block_id) else {
             return (None, true);
         };
+        let blk = self.entries[blk_idx].clone();
         let all_text = block_all_text(&blk);
         let output_text = block_output_text(&blk);
         let span_pos = self
             .block_spans
             .iter()
-            .find(|(idx, _, _)| *idx == menu.block_idx)
+            .find(|(id, _, _)| *id == menu.block_id)
             .map(|(_, s, e)| (*s, *e));
 
         let menu_w = 272.0_f32;
@@ -1071,7 +1100,7 @@ impl CommandBlockList {
                                 true,
                                 false,
                             ) {
-                                act = Some(BlockContextAction::FindInBlock);
+                                act = Some(BlockContextAction::FindInBlock(menu.block_id));
                             }
                             if block_menu_row(
                                 ui,
@@ -1092,7 +1121,7 @@ impl CommandBlockList {
                                 true,
                                 blk.bookmarked,
                             ) {
-                                let _ = self.toggle_bookmark(menu.block_idx);
+                                let _ = self.toggle_bookmark(blk_idx);
                                 close_now = true;
                             }
                             if block_menu_row(
@@ -1271,13 +1300,13 @@ mod tests {
             wraps: false,
         };
         let lines = vec![
-            mk("akash@host:~/Projects$ ls"),
-            mk("Oxidite  daVinci"),
-            mk("akash@host:~/Projects$ "),
+            mk("dev@host:~/Projects$ ls"),
+            mk("Oxidite  SampleApp"),
+            mk("dev@host:~/Projects$ "),
         ];
         let out = filter_block_lines(lines, Some("ls"));
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].plain, "Oxidite  daVinci");
+        assert_eq!(out[0].plain, "Oxidite  SampleApp");
     }
 
     fn meta() -> BlockMeta {
@@ -1341,7 +1370,7 @@ mod tests {
             },
             &canvas,
         );
-        canvas.feed_bytes(b"git status\r\nnothing to commit\r\nakash@host:~/Projects/Oxidite$ ");
+        canvas.feed_bytes(b"git status\r\nnothing to commit\r\ndev@host:~/Projects/Oxidite$ ");
         blocks.sync_from_terminal(&canvas);
 
         let blk = &blocks.entries[0];
@@ -1357,5 +1386,42 @@ mod tests {
             blocks.pre_command_start_row,
             canvas.terminal.grid.scrollback_len() + canvas.terminal.grid.cursor.row
         );
+    }
+
+    #[test]
+    fn find_within_block_scopes_to_selected_block_id() {
+        let mut canvas = TerminalCanvas::new(80, 24);
+        let mut blocks = CommandBlockList::default();
+        blocks.start_command("echo first".into(), meta(), &canvas);
+        canvas.feed_bytes(b"echo first\r\nneedle_match\r\nuser@host:~/Projects$ ");
+        blocks.sync_from_terminal(&canvas);
+        let first_id = blocks.entries[0].id;
+
+        blocks.start_command("echo second".into(), meta(), &canvas);
+        canvas.feed_bytes(
+            b"echo second\r\nneedle_match\r\nother needle_match\r\nuser@host:~/Projects$ ",
+        );
+        blocks.sync_from_terminal(&canvas);
+
+        assert_eq!(blocks.find("needle_match", 0), 3);
+        blocks.scope_find_to_block(Some(first_id));
+        assert_eq!(blocks.find("needle_match", 0), 1);
+        blocks.scope_find_to_block(None);
+        assert_eq!(blocks.find("needle_match", 0), 3);
+    }
+
+    #[test]
+    fn context_menu_tracks_block_id_across_eviction() {
+        let canvas = TerminalCanvas::new(80, 24);
+        let mut blocks = CommandBlockList::default();
+        for i in 0..MAX_BLOCKS {
+            blocks.start_command(format!("cmd-{i}"), meta(), &canvas);
+        }
+        let target_id = blocks.entries[1].id;
+        blocks.open_context_menu_at(1, Pos2::new(10.0, 10.0));
+        blocks.start_command("cmd-overflow".into(), meta(), &canvas);
+        let menu = blocks.context_menu.expect("menu remains valid");
+        assert_eq!(menu.block_id, target_id);
+        assert_eq!(blocks.entries[0].id, target_id);
     }
 }

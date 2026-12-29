@@ -28,6 +28,10 @@ use url::Url;
 const CMD_CHANNEL_CAP: usize = 256;
 /// Bounded event queue capacity from WebSocket actor -> UI.
 const EVENT_CHANNEL_CAP: usize = 256;
+/// Chunk size for client input frames so large pastes stay well under the 64 KiB server cap.
+const MAX_INPUT_FRAME_BYTES: usize = 16 * 1024;
+/// Maximum size for a single input/paste payload queued in one operation (16 MiB).
+const MAX_INPUT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum allowed WebSocket message/frame size (4 MiB).
 const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Ping keepalive cadence.
@@ -180,9 +184,25 @@ pub struct SessionClientHandle {
 impl SessionClientHandle {
     /// Spawns a resumable WebSocket session task and returns `(handle, event_rx)`.
     pub fn spawn(config: SessionClientConfig) -> (Self, mpsc::Receiver<SessionEvent>) {
+        Self::spawn_inner(config, None)
+    }
+
+    /// Spawns a resumable WebSocket session task, invoking `wake` whenever an event is enqueued
+    /// so bounded UI polling wakes up without draining the bounded channel eagerly.
+    pub fn spawn_with_wake(
+        config: SessionClientConfig,
+        wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> (Self, mpsc::Receiver<SessionEvent>) {
+        Self::spawn_inner(config, Some(wake))
+    }
+
+    fn spawn_inner(
+        config: SessionClientConfig,
+        wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) -> (Self, mpsc::Receiver<SessionEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAP);
-        let actor = SessionClientActor::new(config, cmd_rx, event_tx);
+        let actor = SessionClientActor::new(config, cmd_rx, event_tx, wake);
         tokio::spawn(actor.run());
         (Self { cmd_tx }, event_rx)
     }
@@ -262,10 +282,12 @@ struct SessionClientActor {
     config: SessionClientConfig,
     cmd_rx: mpsc::Receiver<ClientCmd>,
     event_tx: mpsc::Sender<SessionEvent>,
+    wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     session_id: Option<SessionId>,
     create_spec: Option<BackendSpec>,
     create_request_id: Option<String>,
     creating: bool,
+    attached: bool,
     current_size: TermSize,
     offset: Offset,
     has_offset: bool,
@@ -281,6 +303,7 @@ impl SessionClientActor {
         config: SessionClientConfig,
         cmd_rx: mpsc::Receiver<ClientCmd>,
         event_tx: mpsc::Sender<SessionEvent>,
+        wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let (session_id, create_spec, create_request_id, offset, has_offset, attach_mode) =
             match &config.target {
@@ -316,10 +339,12 @@ impl SessionClientActor {
             config,
             cmd_rx,
             event_tx,
+            wake,
             session_id,
             create_spec,
             create_request_id,
             creating: false,
+            attached: false,
             current_size,
             offset,
             has_offset,
@@ -333,6 +358,9 @@ impl SessionClientActor {
 
     async fn emit(&self, event: SessionEvent) {
         let _ = self.event_tx.send(event).await;
+        if let Some(ref wake) = self.wake {
+            wake();
+        }
     }
 
     async fn run(mut self) {
@@ -373,6 +401,7 @@ impl SessionClientActor {
                     if self.session_id.is_none() {
                         self.creating = false;
                     }
+                    self.attached = false;
                     self.attempt = self.attempt.saturating_add(1);
                     let delay = reconnect_backoff(self.attempt);
                     self.emit(SessionEvent::LinkChanged(LinkState::Retrying {
@@ -473,6 +502,7 @@ impl SessionClientActor {
     }
 
     async fn connect_and_serve(&mut self) -> ConnectionOutcome {
+        self.attached = false;
         let stream = match connect_stream(
             &self.config.ws_url,
             &self.config.tls_policy,
@@ -563,8 +593,24 @@ impl SessionClientActor {
                     };
                     match cmd {
                         ClientCmd::Input(bytes) => {
-                            if send_msg(&mut ws, &ClientMsg::Input(bytes)).await.is_err() {
-                                return ConnectionOutcome::Disconnected;
+                            if !self.attached || bytes.is_empty() {
+                                continue;
+                            }
+                            if bytes.len() > MAX_INPUT_PAYLOAD_BYTES {
+                                self.emit(SessionEvent::Error {
+                                    code: ErrorCode::BufferExceeded,
+                                    message: "Paste exceeds the 16 MiB input limit".into(),
+                                })
+                                .await;
+                                continue;
+                            }
+                            for chunk in bytes.chunks(MAX_INPUT_FRAME_BYTES) {
+                                if send_msg(&mut ws, &ClientMsg::Input(chunk.to_vec()))
+                                    .await
+                                    .is_err()
+                                {
+                                    return ConnectionOutcome::Disconnected;
+                                }
                             }
                         }
                         ClientCmd::Resize(size) => {
@@ -668,6 +714,7 @@ impl SessionClientActor {
                             }
                         }
                         ServerMsg::Attached { session, mode, start, client_id } => {
+                            self.attached = true;
                             if matches!(start, ReplayStart::Snapshot { .. }) {
                                 self.emit(SessionEvent::Reset).await;
                             }
@@ -724,6 +771,11 @@ impl SessionClientActor {
                             if code == ErrorCode::Unauthorized {
                                 let _ = ws.close(None).await;
                                 return ConnectionOutcome::Unauthorized;
+                            }
+                            if code == ErrorCode::ProtocolMismatch {
+                                self.done = true;
+                                let _ = ws.close(None).await;
+                                return ConnectionOutcome::Done;
                             }
                         }
                     }

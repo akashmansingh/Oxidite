@@ -243,6 +243,7 @@ async fn handle_ws(
     }
 
     let mut current_session: Option<SessionId> = None;
+    let mut current_mode = oxidite_proto::AttachMode::Writer;
     let mut current_tx: Option<mpsc::Sender<ActorCmd>> = None;
     let mut pending_ssh_sid: Option<SessionId> = None;
     let mut pending_ssh_req_id: Option<String> = None;
@@ -1070,6 +1071,7 @@ async fn handle_ws(
                         prev_fwd.abort();
                     }
                     current_session = Some(session);
+                    current_mode = actual_mode;
                     current_tx = Some(handle.tx.clone());
 
                     let (resp_tx, resp_rx) = oneshot::channel();
@@ -1311,6 +1313,7 @@ async fn handle_ws(
                         .await;
                     continue;
                 }
+                current_mode = oxidite_proto::AttachMode::Writer;
                 if let Some(tx) = &current_tx {
                     let (resp_tx, resp_rx) = oneshot::channel();
                     let _ = tx
@@ -1333,11 +1336,13 @@ async fn handle_ws(
                 }
             }
             ClientMsg::Resize(size) => {
-                if matches!(shared_access, Some((_, oxidite_proto::AttachMode::Viewer))) {
+                if current_mode == oxidite_proto::AttachMode::Viewer
+                    || matches!(shared_access, Some((_, oxidite_proto::AttachMode::Viewer)))
+                {
                     let _ = server_tx
                         .send(ServerMsg::Error {
                             code: ErrorCode::Unauthorized,
-                            message: "Read-only share links cannot resize the terminal".into(),
+                            message: "Viewer clients cannot resize the terminal".into(),
                         })
                         .await;
                     continue;

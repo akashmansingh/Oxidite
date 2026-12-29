@@ -77,7 +77,9 @@ struct PaneState {
     raw_override: bool,
     deferred_resize: Option<TermSize>,
     last_resize_ev: Option<Instant>,
+    can_resize: bool,
     handle: Option<SessionClientHandle>,
+    event_rx: Option<tokio::sync::mpsc::Receiver<SessionEvent>>,
     link: LinkState,
     session_state: SessionState,
     attach_mode: AttachMode,
@@ -150,7 +152,6 @@ impl PaneState {
 
 enum AppMsg {
     GatewayReady(Result<GatewayBootstrap, String>),
-    Session(PaneId, SessionEvent),
     RemoteSessions(Result<Vec<SessionRecord>, String>),
     GitDock(GitDockEvent),
     Composer(ComposerEvent),
@@ -196,7 +197,6 @@ pub struct OxiditeApp {
     settings_tx: std_mpsc::Sender<SettingsBgEvent>,
     ctx: egui::Context,
     logo_tex: TextureHandle,
-    setting_tex: TextureHandle,
     dot_grid_tex: TextureHandle,
     icon_atlas: IconAtlas,
     rib_more_open: bool,
@@ -245,6 +245,7 @@ pub struct OxiditeApp {
     confirm_close: Option<CloseRequest>,
     close_confirmed: bool,
     force_exit: bool,
+    window_hidden: bool,
     agent_poll_due_at: Option<Instant>,
     tray: SystemTray,
     /// Tabs by their first pane, most recently used first.
@@ -323,12 +324,6 @@ impl OxiditeApp {
             64,
             include_bytes!("../icons/icon-64.rgba"),
         );
-        let setting_tex = crate::icon_render::load(
-            &cc.egui_ctx,
-            "oxidite-setting-icon",
-            32,
-            include_bytes!("../icons/setting-32.rgba"),
-        );
         let dot_grid_tex = design_system::create_dot_grid_texture(&cc.egui_ctx);
         let icon_atlas = IconAtlas::load(&cc.egui_ctx);
 
@@ -362,7 +357,6 @@ impl OxiditeApp {
             settings_tx,
             ctx: cc.egui_ctx.clone(),
             logo_tex,
-            setting_tex,
             dot_grid_tex,
             icon_atlas,
             rib_more_open: false,
@@ -399,6 +393,7 @@ impl OxiditeApp {
             confirm_close: None,
             close_confirmed: false,
             force_exit: false,
+            window_hidden: false,
             agent_poll_due_at: None,
             tray,
             tab_order: Vec::new(),
@@ -420,7 +415,7 @@ impl OxiditeApp {
             last_status_msg: "Connecting to Oxidite gateway…".to_string(),
             pending_layout: restore.then(|| layout::load(&layout_path())),
             saved_layout_json: String::new(),
-            layout_checked_at: Instant::now(),
+            layout_checked_at: Instant::now() - Duration::from_secs(5),
             open_dir,
             open_command,
             instance: None,
@@ -557,24 +552,18 @@ impl OxiditeApp {
             SessionTarget::Attach { .. } => None,
         };
         let pane_id = self.alloc_id();
+        let can_resize = matches!(target, SessionTarget::Create { .. });
         let initial_sid = match target {
             SessionTarget::Attach { session_id, .. } => Some(session_id),
             SessionTarget::Create { .. } => None,
         };
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        let handle = {
+        let wake_ctx = self.ctx.clone();
+        let (handle, event_rx) = {
             let _guard = self.rt.enter();
-            let (h, mut event_rx) = SessionClientHandle::spawn(cfg);
-            self.rt.spawn(async move {
-                while let Some(ev) = event_rx.recv().await {
-                    if tx.send(AppMsg::Session(pane_id, ev)).is_err() {
-                        break;
-                    }
-                    ctx.request_repaint();
-                }
-            });
-            h
+            SessionClientHandle::spawn_with_wake(
+                cfg,
+                std::sync::Arc::new(move || wake_ctx.request_repaint()),
+            )
         };
 
         self.panes.insert(
@@ -588,7 +577,9 @@ impl OxiditeApp {
                 raw_override: false,
                 deferred_resize: None,
                 last_resize_ev: None,
+                can_resize,
                 handle: Some(handle),
+                event_rx: Some(event_rx),
                 link: LinkState::Connecting,
                 session_state: SessionState::Starting,
                 attach_mode: AttachMode::Writer,
@@ -658,6 +649,7 @@ impl OxiditeApp {
             meta: TabMeta::default(),
         };
         self.core.insert_tab(new_tab, &self.prefs.new_tab_position);
+        self.mark_layout_dirty();
         self.poll_sessions_now();
     }
 
@@ -870,6 +862,7 @@ impl OxiditeApp {
             tab_mut.focused_pane = new_pane_id;
             tab_mut.zoomed = false;
         }
+        self.mark_layout_dirty();
         self.poll_sessions_now();
     }
 
@@ -912,6 +905,7 @@ impl OxiditeApp {
             });
         }
         self.core.close_pane_in_tab(tab_idx, pane_id);
+        self.mark_layout_dirty();
         self.poll_sessions_now();
     }
 
@@ -925,6 +919,7 @@ impl OxiditeApp {
                 });
             }
         }
+        self.mark_layout_dirty();
         self.poll_sessions_now();
     }
 
@@ -1009,6 +1004,7 @@ impl OxiditeApp {
         }
         // Without a tray icon a hidden window could never be brought back.
         if tray::SUPPORTED && !self.force_exit && self.prefs.minimize_to_tray {
+            self.window_hidden = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             return;
@@ -1030,11 +1026,13 @@ impl OxiditeApp {
         for act in self.tray.drain() {
             match act {
                 TrayAction::RestoreWindow => {
+                    self.window_hidden = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayAction::MinimizeToTray => {
+                    self.window_hidden = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
                 TrayAction::ToggleStartup => {
@@ -1950,6 +1948,10 @@ impl OxiditeApp {
         serde_json::to_string(&layout).ok()
     }
 
+    fn mark_layout_dirty(&mut self) {
+        self.layout_checked_at = Instant::now() - Duration::from_secs(5);
+    }
+
     fn save_layout_if_changed(&mut self) {
         let wait = Duration::from_secs(2).saturating_sub(self.layout_checked_at.elapsed());
         if !wait.is_zero() {
@@ -2091,103 +2093,6 @@ impl OxiditeApp {
                     self.gateway_error = Some(err.clone());
                     self.last_status_msg = err.clone();
                     self.push_activity(None, "gateway", err, "Failed");
-                }
-                AppMsg::Session(pane_id, event) => {
-                    let mut activity_entry: Option<(Option<String>, String, String, String)> = None;
-                    let mut created_sid = None;
-                    let mut startup_dispatch: Option<(SessionClientHandle, TermSize, String)> =
-                        None;
-                    let mut trigger_scan = false;
-                    let mut refused = false;
-                    if let Some(pane) = self.panes.get_mut(&pane_id) {
-                        let pane_sid_str = pane.session_id.map(|id| id.to_string());
-                        match &event {
-                            SessionEvent::LinkChanged(LinkState::Connected) => {
-                                activity_entry = Some((
-                                    pane_sid_str.clone(),
-                                    pane.title.clone(),
-                                    "Connected".into(),
-                                    "Running".into(),
-                                ));
-                            }
-                            SessionEvent::LinkChanged(LinkState::Retrying { attempt }) => {
-                                activity_entry = Some((
-                                    pane_sid_str.clone(),
-                                    pane.title.clone(),
-                                    format!("Reconnecting (#{attempt})"),
-                                    "Reconnecting".into(),
-                                ));
-                            }
-                            SessionEvent::Created(id) => {
-                                pane.restoring = None;
-                                created_sid = Some(id.to_string());
-                                trigger_scan = !pane.is_ssh;
-                                if let (Some(cmd), Some(h)) =
-                                    (pane.pending_startup_cmd.take(), pane.handle.clone())
-                                {
-                                    startup_dispatch = Some((h, pane.canvas.current_size(), cmd));
-                                }
-                            }
-                            SessionEvent::Attached { .. } => {
-                                trigger_scan = !pane.is_ssh && pane.project_report.is_none();
-                                if let (Some(cmd), Some(h)) =
-                                    (pane.pending_startup_cmd.take(), pane.handle.clone())
-                                {
-                                    startup_dispatch = Some((h, pane.canvas.current_size(), cmd));
-                                }
-                            }
-                            SessionEvent::Error { message, .. } => {
-                                activity_entry = Some((
-                                    pane_sid_str.clone(),
-                                    pane.title.clone(),
-                                    message.clone(),
-                                    "Failed".into(),
-                                ));
-                            }
-                            SessionEvent::Exit { code } => {
-                                activity_entry = Some((
-                                    pane_sid_str.clone(),
-                                    pane.title.clone(),
-                                    format!("Exited ({code:?})"),
-                                    "Exited".into(),
-                                ));
-                            }
-                            _ => {}
-                        }
-                        refused =
-                            pane.restoring.is_some() && matches!(event, SessionEvent::Error { .. });
-                        apply_session_event(pane, event);
-                    }
-                    if let Some((handle, sz, cmd)) = startup_dispatch {
-                        self.rt.spawn(async move {
-                            let _ = handle.resize(sz).await;
-                            tokio::time::sleep(Duration::from_millis(120)).await;
-                            let _ = handle.input(cmd.into_bytes()).await;
-                        });
-                    }
-                    if refused {
-                        self.retry_restored_pane(pane_id);
-                    }
-                    if trigger_scan {
-                        self.spawn_project_scan_for_pane(pane_id);
-                    }
-                    if let Some((sid_o, title, det, kind)) = activity_entry {
-                        self.push_activity(sid_o, title, det, kind);
-                    }
-                    if let Some(new_sid) = created_sid {
-                        self.poll_sessions_now();
-                        if active_sid.as_deref() == Some(new_sid.as_str())
-                            && let Some(ref r) = self.rest
-                        {
-                            self.git_dock.spawn_refresh(
-                                &self.rt,
-                                r.clone(),
-                                new_sid,
-                                self.git_tx.clone(),
-                                self.ctx.clone(),
-                            );
-                        }
-                    }
                 }
                 AppMsg::RemoteSessions(Ok(list)) => {
                     let mut panes_to_rescan: Vec<PaneId> = Vec::new();
@@ -2394,7 +2299,144 @@ impl OxiditeApp {
             }
             if processed >= MAX_MSGS_PER_FRAME || started.elapsed() >= MAX_DRAIN_TIME {
                 self.ctx.request_repaint();
-                break;
+                return;
+            }
+        }
+
+        // Drain each pane's bounded SessionEvent queue directly so a slow UI applies genuine
+        // channel backpressure back into SessionClientActor and server Ack flow control.
+        let pane_ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        let mut more_pending = false;
+        'panes: for pane_id in pane_ids {
+            let mut batch = Vec::new();
+            if let Some(pane) = self.panes.get_mut(&pane_id)
+                && let Some(rx) = pane.event_rx.as_mut()
+            {
+                while batch.len() < 64 {
+                    match rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                            pane.event_rx = None;
+                            break;
+                        }
+                    }
+                }
+                if batch.len() == 64 {
+                    more_pending = true;
+                }
+            }
+            for ev in batch {
+                processed += 1;
+                self.handle_session_event(pane_id, ev, active_sid.as_deref());
+                if processed >= MAX_MSGS_PER_FRAME || started.elapsed() >= MAX_DRAIN_TIME {
+                    more_pending = true;
+                    break 'panes;
+                }
+            }
+        }
+        if more_pending {
+            self.ctx.request_repaint();
+        }
+    }
+
+    fn handle_session_event(
+        &mut self,
+        pane_id: PaneId,
+        event: SessionEvent,
+        active_sid: Option<&str>,
+    ) {
+        let mut activity_entry: Option<(Option<String>, String, String, String)> = None;
+        let mut created_sid = None;
+        let mut startup_dispatch: Option<(SessionClientHandle, TermSize, String)> = None;
+        let mut trigger_scan = false;
+        let mut refused = false;
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            let pane_sid_str = pane.session_id.map(|id| id.to_string());
+            match &event {
+                SessionEvent::LinkChanged(LinkState::Connected) => {
+                    activity_entry = Some((
+                        pane_sid_str.clone(),
+                        pane.title.clone(),
+                        "Connected".into(),
+                        "Running".into(),
+                    ));
+                }
+                SessionEvent::LinkChanged(LinkState::Retrying { attempt }) => {
+                    activity_entry = Some((
+                        pane_sid_str.clone(),
+                        pane.title.clone(),
+                        format!("Reconnecting (#{attempt})"),
+                        "Reconnecting".into(),
+                    ));
+                }
+                SessionEvent::Created(id) => {
+                    pane.restoring = None;
+                    created_sid = Some(id.to_string());
+                    trigger_scan = !pane.is_ssh;
+                    if let (Some(cmd), Some(h)) =
+                        (pane.pending_startup_cmd.take(), pane.handle.clone())
+                    {
+                        startup_dispatch = Some((h, pane.canvas.current_size(), cmd));
+                    }
+                }
+                SessionEvent::Attached { .. } => {
+                    trigger_scan = !pane.is_ssh && pane.project_report.is_none();
+                    if let (Some(cmd), Some(h)) =
+                        (pane.pending_startup_cmd.take(), pane.handle.clone())
+                    {
+                        startup_dispatch = Some((h, pane.canvas.current_size(), cmd));
+                    }
+                }
+                SessionEvent::Error { message, .. } => {
+                    activity_entry = Some((
+                        pane_sid_str.clone(),
+                        pane.title.clone(),
+                        message.clone(),
+                        "Failed".into(),
+                    ));
+                }
+                SessionEvent::Exit { code } => {
+                    activity_entry = Some((
+                        pane_sid_str.clone(),
+                        pane.title.clone(),
+                        format!("Exited ({code:?})"),
+                        "Exited".into(),
+                    ));
+                }
+                _ => {}
+            }
+            refused = pane.restoring.is_some() && matches!(event, SessionEvent::Error { .. });
+            apply_session_event(pane, event);
+        }
+        if let Some((handle, sz, cmd)) = startup_dispatch {
+            self.rt.spawn(async move {
+                let _ = handle.resize(sz).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let _ = handle.input(cmd.into_bytes()).await;
+            });
+        }
+        if refused {
+            self.retry_restored_pane(pane_id);
+        }
+        if trigger_scan {
+            self.spawn_project_scan_for_pane(pane_id);
+        }
+        if let Some((sid_o, title, det, kind)) = activity_entry {
+            self.push_activity(sid_o, title, det, kind);
+        }
+        if let Some(new_sid) = created_sid {
+            self.poll_sessions_now();
+            if active_sid == Some(new_sid.as_str())
+                && let Some(ref r) = self.rest
+            {
+                self.git_dock.spawn_refresh(
+                    &self.rt,
+                    r.clone(),
+                    new_sid,
+                    self.git_tx.clone(),
+                    self.ctx.clone(),
+                );
             }
         }
     }
@@ -2553,6 +2595,9 @@ impl OxiditeApp {
             AppAction::SearchScrollback => {
                 self.find_bar.open = !self.find_bar.open;
                 if self.find_bar.open {
+                    if let Some(pane) = self.active_pane_mut() {
+                        pane.blocks.scope_find_to_block(None);
+                    }
                     self.find_bar.focus_input = true;
                 }
             }
@@ -2773,6 +2818,7 @@ impl OxiditeApp {
             if pane.prompt.is_some() || pane.attach_mode == AttachMode::Viewer {
                 continue;
             }
+            pane.can_resize = true;
             let app_cursor = pane.canvas.app_cursor_keys();
             let bracketed = pane.canvas.bracketed_paste();
             let track_raw_line = !pane.canvas.alt_screen();
@@ -3324,21 +3370,38 @@ impl eframe::App for OxiditeApp {
 
         // Flush any debounced terminal resize (~45ms after last divider/window drag frame)
         let mut due_resizes: Vec<(SessionClientHandle, TermSize)> = Vec::new();
+        let mut soonest_resize: Option<Duration> = None;
         for pane in self.panes.values_mut() {
-            if let (Some(sz), Some(at)) = (pane.deferred_resize, pane.last_resize_ev)
-                && at.elapsed() >= Duration::from_millis(45)
-            {
-                pane.deferred_resize = None;
-                pane.last_resize_ev = None;
-                if let Some(ref h) = pane.handle {
-                    due_resizes.push((h.clone(), sz));
+            if let (Some(sz), Some(at)) = (pane.deferred_resize, pane.last_resize_ev) {
+                let elapsed = at.elapsed();
+                if elapsed >= Duration::from_millis(45) {
+                    pane.deferred_resize = None;
+                    pane.last_resize_ev = None;
+                    if pane.attach_mode != AttachMode::Viewer
+                        && pane.can_resize
+                        && let Some(ref h) = pane.handle
+                    {
+                        due_resizes.push((h.clone(), sz));
+                    }
+                } else {
+                    let rem = Duration::from_millis(45) - elapsed;
+                    soonest_resize = Some(soonest_resize.map_or(rem, |s| s.min(rem)));
                 }
             }
+        }
+        if let Some(wait) = soonest_resize {
+            ctx.request_repaint_after(wait);
         }
         for (handle, sz) in due_resizes {
             self.rt.spawn(async move {
                 let _ = handle.resize(sz).await;
             });
+        }
+
+        let is_hidden_or_min =
+            self.window_hidden || ctx.input(|i| i.viewport().minimized == Some(true));
+        if is_hidden_or_min {
+            return;
         }
 
         let any_agent = self.panes.values().any(|p| p.active_agent.is_some());
@@ -3783,6 +3846,28 @@ impl eframe::App for OxiditeApp {
                                 tx: &self.git_tx,
                                 ctx,
                             });
+                    let editor_sid_live = self.editor.as_ref().is_some_and(|e| {
+                        self.panes.values().any(|p| {
+                            p.session_id.map(|id| id.to_string()).as_deref()
+                                == Some(e.session.as_str())
+                        })
+                    });
+                    if !editor_sid_live
+                        && let Some(fallback_sid) = self
+                            .active_pane()
+                            .filter(|p| !p.is_ssh)
+                            .and_then(|p| p.session_id.map(|id| id.to_string()))
+                            .or_else(|| {
+                                self.panes
+                                    .values()
+                                    .find(|p| !p.is_ssh && p.session_id.is_some())
+                                    .and_then(|p| p.session_id.map(|id| id.to_string()))
+                            })
+                        && let Some(editor) = self.editor.as_mut()
+                    {
+                        editor.session = fallback_sid;
+                        editor.done_marker = None;
+                    }
                     if let Some(editor) = self.editor.as_mut() {
                         Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| {
                             editor_action =
@@ -3858,12 +3943,15 @@ impl eframe::App for OxiditeApp {
                 // Measure exact terminal dimensions before spawning a shell session;
                 // each pane manages its own internal stage + bottom Composer split.
                 let rem_rect = ui.available_rect_before_wrap();
-                self.measured_term_size = TerminalCanvas::measure_grid_for_size(
-                    ui,
-                    Vec2::new(rem_rect.width(), (rem_rect.height() - 78.0).max(90.0)),
-                    self.prefs.font_size,
-                    self.prefs.line_height,
-                );
+                let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+                if !minimized && rem_rect.width() >= 120.0 && rem_rect.height() >= 120.0 {
+                    self.measured_term_size = TerminalCanvas::measure_grid_for_size(
+                        ui,
+                        Vec2::new(rem_rect.width(), (rem_rect.height() - 78.0).max(90.0)),
+                        self.prefs.font_size,
+                        self.prefs.line_height,
+                    );
+                }
                 self.show_terminal_area(ui, ctx, p);
             });
 
@@ -4308,8 +4396,7 @@ impl OxiditeApp {
             rib_more_open: &mut self.rib_more_open,
             profile_menu_open: &mut self.profile_menu_open,
         };
-        let ribbon_action =
-            top_ribbon::show_top_ribbon(ctx, p, &self.icon_atlas, &self.setting_tex, &mut model);
+        let ribbon_action = top_ribbon::show_top_ribbon(ctx, p, &self.icon_atlas, &mut model);
         let strip_action = strip_action.and_then(|side| {
             top_ribbon::show_tab_strip(ctx, side, p, &self.icon_atlas, &tab_chips)
         });
@@ -4388,6 +4475,9 @@ impl OxiditeApp {
             self.find_bar.open = false;
             self.find_bar.query.clear();
             self.find_bar.total_matches = 0;
+            if let Some(pane) = self.active_pane_mut() {
+                pane.blocks.clear_find();
+            }
         }
     }
 
@@ -4699,10 +4789,16 @@ impl OxiditeApp {
                         atlas: &self.icon_atlas,
                     },
                 );
-                if out.clicked && !is_active_pane {
-                    new_focused = Some(pane_id);
+                if out.clicked {
+                    pane.can_resize = true;
+                    if !is_active_pane {
+                        new_focused = Some(pane_id);
+                    }
                 }
-                if let Some(new_sz) = out.resized_to {
+                if pane.can_resize
+                    && pane.attach_mode != AttachMode::Viewer
+                    && let Some(new_sz) = out.resized_to
+                {
                     pane.deferred_resize = Some(new_sz);
                     pane.last_resize_ev = Some(Instant::now());
                 }
@@ -4782,15 +4878,24 @@ impl OxiditeApp {
                 }
             } else {
                 let avail_sz = pane_ui.available_size();
-                let measured = TerminalCanvas::measure_grid_for_size(
-                    &pane_ui,
-                    avail_sz,
-                    self.prefs.font_size,
-                    self.prefs.line_height,
-                );
-                if pane.canvas.sync_grid_size(measured) {
-                    pane.deferred_resize = Some(measured);
-                    pane.last_resize_ev = Some(Instant::now());
+                if !focused_window && ctx.input(|i| i.viewport().minimized == Some(true)) {
+                    // Preserve existing PTY dimensions when OS minimizes window to a zero/tiny rect.
+                } else if pane.can_resize
+                    && pane.attach_mode != AttachMode::Viewer
+                    && pane_ui.is_rect_visible(pane_stage_rect)
+                    && avail_sz.x >= 72.0
+                    && avail_sz.y >= 36.0
+                {
+                    let measured = TerminalCanvas::measure_grid_for_size(
+                        &pane_ui,
+                        avail_sz,
+                        self.prefs.font_size,
+                        self.prefs.line_height,
+                    );
+                    if pane.canvas.sync_grid_size(measured) {
+                        pane.deferred_resize = Some(measured);
+                        pane.last_resize_ev = Some(Instant::now());
+                    }
                 }
 
                 let cwd_hint = pane
@@ -4850,9 +4955,12 @@ impl OxiditeApp {
                         BlockContextAction::ShareSession => {
                             pending_share_sid = pane.session_id;
                         }
-                        BlockContextAction::FindInBlock => {
+                        BlockContextAction::FindInBlock(blk_id) => {
+                            pane.blocks.scope_find_to_block(Some(blk_id));
                             self.find_bar.open = true;
                             self.find_bar.focus_input = true;
+                            self.find_bar.match_idx = 0;
+                            self.find_bar.total_matches = pane.blocks.find(&self.find_bar.query, 0);
                         }
                         BlockContextAction::ClearBlocks => {
                             pane.blocks.clear_with_canvas(&pane.canvas);
@@ -4877,11 +4985,11 @@ impl OxiditeApp {
                         }
                     }
                 }
-                if pane_ui.ui_contains_pointer()
-                    && ctx.input(|i| i.pointer.any_pressed())
-                    && !is_active_pane
-                {
-                    new_focused = Some(pane_id);
+                if pane_ui.ui_contains_pointer() && ctx.input(|i| i.pointer.any_pressed()) {
+                    pane.can_resize = true;
+                    if !is_active_pane {
+                        new_focused = Some(pane_id);
+                    }
                 }
 
                 if show_pane_comp {
@@ -4935,6 +5043,7 @@ impl OxiditeApp {
                         new_focused = Some(pane_id);
                     }
                     if comp_out.changed || comp_out.send.is_some() {
+                        pane.can_resize = true;
                         pane.blocks.pin_to_bottom();
                     }
                     if let Some(cmd) = comp_out.submitted_cmd {
