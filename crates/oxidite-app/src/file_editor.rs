@@ -258,6 +258,11 @@ impl EditQueue {
         room
     }
 
+    /// The oldest request, left in place.
+    pub fn front(&self) -> Option<&EditRequest> {
+        self.0.front()
+    }
+
     /// The next request, once the editor can be replaced.
     pub fn next(&mut self, busy: bool) -> Option<EditRequest> {
         if busy { None } else { self.0.pop_front() }

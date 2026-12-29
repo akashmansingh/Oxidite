@@ -208,6 +208,8 @@ pub struct OxiditeApp {
     /// The file editor; it outlives tab switches so unsaved text is never dropped.
     editor: Option<Editor>,
     edit_queue: EditQueue,
+    /// Editor requests printed by a program, held until the user allows them.
+    edit_approvals: EditQueue,
     chords: Matcher,
     /// Keys held in the previous frame, to read a quickly tapped copy shortcut.
     held_before: egui::Modifiers,
@@ -372,6 +374,7 @@ impl OxiditeApp {
             renaming: None,
             editor: None,
             edit_queue: EditQueue::default(),
+            edit_approvals: EditQueue::default(),
             side_w_last: 240.0,
             chg_w_last: 275.0,
             bootstrap: None,
@@ -1613,15 +1616,51 @@ impl OxiditeApp {
             }
         }
         let busy = self.editor.as_ref().is_some_and(Editor::is_busy);
+        // Any output can carry a request (cat of a file, a remote host), so none opens unasked.
         for request in arrived {
-            if !self.edit_queue.push(request) {
+            if !self.edit_approvals.push(request) {
                 self.set_toast("Too many shells are waiting for the editor");
-            } else if busy {
-                self.set_toast("A shell is waiting: close the open file to continue");
             }
         }
+        self.confirm_editor_request(ctx, busy);
         if let Some(next) = self.edit_queue.next(busy) {
             self.open_editor(next.session, next.path, Some(next.done_marker), ctx);
+        }
+    }
+
+    /// Asks before opening the oldest requested file, showing its full path.
+    fn confirm_editor_request(&mut self, ctx: &egui::Context, busy: bool) {
+        let Some(request) = self.edit_approvals.front() else {
+            return;
+        };
+        let path = request.path.clone();
+        let (mut open, mut deny) = (false, false);
+        egui::Window::new("Open file in editor?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.label("A program in a terminal asks to open this file on the gateway computer:");
+                ui.add(egui::Label::new(RichText::new(&path).monospace()).wrap());
+                ui.label("Deny unless you just asked for it. Denying sends Ctrl+C to that pane.");
+                ui.horizontal(|ui| {
+                    open = ui.button("Open").clicked();
+                    deny = ui.button("Deny").clicked();
+                });
+            });
+        if !open && !deny {
+            return;
+        }
+        let Some(request) = self.edit_approvals.next(false) else {
+            return;
+        };
+        if deny {
+            self.cancel_waiting_shell(&request.session);
+        } else if !self.edit_queue.push(request) {
+            self.set_toast("Too many shells are waiting for the editor");
+        } else if busy {
+            self.set_toast("A shell is waiting: close the open file to continue");
         }
     }
 
@@ -1641,7 +1680,13 @@ impl OxiditeApp {
         {
             waiting.push((editor.session, marker));
         }
-        if waiting.is_empty() {
+        // Requests nobody approved get no marker file, only the interrupt.
+        let requested: Vec<String> = self.edit_approvals.drain().map(|r| r.session).collect();
+        let unapproved: Vec<SessionClientHandle> = requested
+            .iter()
+            .filter_map(|session| self.session_handle(session))
+            .collect();
+        if waiting.is_empty() && unapproved.is_empty() {
             return;
         }
         let items: Vec<(String, String, Option<SessionClientHandle>)> = waiting
@@ -1652,6 +1697,9 @@ impl OxiditeApp {
             })
             .collect();
         self.rt.block_on(async {
+            for h in unapproved {
+                let _ = tokio::time::timeout(Duration::from_millis(800), h.input(vec![0x03])).await;
+            }
             for (session, marker, handle) in items {
                 let write = rest.fs_write(&session, &marker, "", None);
                 let wrote = matches!(

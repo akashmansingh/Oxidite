@@ -453,6 +453,10 @@ impl Handler for Terminal {
             && !path.is_empty()
             && path.len() <= 4096
             && !path.chars().any(char::is_control)
+            // Bidirectional overrides would make the path read as something else when shown.
+            && !path
+                .chars()
+                .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         {
             self.editor_request = Some((nonce.to_string(), path.to_string()));
             self.editor_requests = self.editor_requests.wrapping_add(1);
@@ -1202,6 +1206,11 @@ mod tests {
         parser.advance(
             &mut term,
             b"\x1b]5522;edit;../../x;/a\x07\x1b]5522;edit;short;/a\x07",
+        );
+        assert_eq!(term.editor_requests, 0);
+        parser.advance(
+            &mut term,
+            "\x1b]5522;edit;abc12345;/w/\u{202e}txt.sh\x07".as_bytes(),
         );
         assert_eq!(term.editor_requests, 0);
         parser.advance(&mut term, b"\x1b]5522;edit;abc12345;/w/a;b.txt\x07");
