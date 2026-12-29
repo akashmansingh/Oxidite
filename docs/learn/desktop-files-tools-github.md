@@ -17,13 +17,14 @@ Copy `scripts/oxidite-edit` to the gateway host (POSIX shells), then:
     export EDITOR=/path/to/oxidite-edit
 
 The script asks the desktop app to open the file and waits until you close the editor. Any
-program's output can send that request, so an editor you did not ask for may appear; nothing
-is written to the file unless you press Save.
+program's output can send that request, so the app first shows the full path and asks. **Open**
+starts editing; **Deny** sends Ctrl+C to that pane.
 
 ## Neovim, VS Code, OpenCode
 
 The logo buttons open a new tab on the gateway running `nvim`, `code` or `opencode`. The tool
-must be installed there.
+must be installed there. The file name is quoted for the gateway shell; a name that shell cannot
+take safely is refused with a message. The same applies when inserting a path or attachment.
 
 ## GitHub
 
