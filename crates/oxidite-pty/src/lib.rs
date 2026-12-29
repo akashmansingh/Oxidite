@@ -1476,18 +1476,8 @@ pub fn spawn_in_directory(
     let is_pwsh_interactive = cmd.args.is_empty() && is_powershell_binary(&cmd.program);
     let mut builder = CommandBuilder::new(cmd.program);
     if is_pwsh_interactive {
-        if cfg!(windows) {
-            builder.args([
-                "-NoLogo",
-                "-NoExit",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                POWERSHELL_PROMPT_HOOK,
-            ]);
-        } else {
-            builder.args(["-NoLogo", "-NoExit", "-Command", POWERSHELL_PROMPT_HOOK]);
-        }
+        // The user's execution policy stays in force; the inline hook does not need it changed.
+        builder.args(["-NoLogo", "-NoExit", "-Command", POWERSHELL_PROMPT_HOOK]);
     } else {
         builder.args(cmd.args);
     }

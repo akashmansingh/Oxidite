@@ -136,8 +136,6 @@ pub(crate) fn dev_powershell(
         [
             "-NoLogo".to_string(),
             "-NoExit".to_string(),
-            "-ExecutionPolicy".to_string(),
-            "Bypass".to_string(),
             "-Command".to_string(),
             script,
         ],
@@ -174,6 +172,19 @@ pub(crate) fn instances() -> &'static [VsInstance] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn developer_powershell_keeps_the_users_execution_policy() {
+        let instance = super::VsInstance {
+            id: "a".to_string(),
+            path: r"C:\VS".to_string(),
+            year: "2022".to_string(),
+            edition: String::new(),
+            is_build_tools: false,
+        };
+        let cmd = super::dev_powershell("pwsh".to_string(), &instance, "hook");
+        assert!(!cmd.args.iter().any(|a| a == "-ExecutionPolicy"));
+    }
+
     use super::*;
 
     const SAMPLE: &str = "instanceId: 1a2b3c4d\r\n\
