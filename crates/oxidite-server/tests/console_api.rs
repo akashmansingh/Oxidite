@@ -53,16 +53,17 @@ async fn console_html_nodes_and_session_suspend_kill_endpoints() {
 
     let admin_token = "admin-console-secret-123".to_string();
     let auth = oxidite_server::auth::UserStore::new();
-    auth.create_user("alice", "alice-secret-pw", UserRole::User)
+    let alice_pw = uuid::Uuid::new_v4().to_string();
+    let bob_pw = uuid::Uuid::new_v4().to_string();
+    auth.create_user("alice", &alice_pw, UserRole::User)
         .unwrap();
-    auth.create_user("bob", "bob-secret-pw", UserRole::User)
-        .unwrap();
+    auth.create_user("bob", &bob_pw, UserRole::User).unwrap();
     let alice_tok = auth
-        .login("alice", "alice-secret-pw", Duration::from_secs(3600))
+        .login("alice", &alice_pw, Duration::from_secs(3600))
         .unwrap()
         .token;
     let bob_tok = auth
-        .login("bob", "bob-secret-pw", Duration::from_secs(3600))
+        .login("bob", &bob_pw, Duration::from_secs(3600))
         .unwrap()
         .token;
 
