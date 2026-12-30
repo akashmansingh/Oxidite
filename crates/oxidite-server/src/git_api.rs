@@ -663,6 +663,10 @@ pub async fn git_stage_handler(
         return Err(StatusCode::BAD_REQUEST);
     };
 
+    const MAX_STAGE_PATHS: usize = 4096;
+    if payload.paths.len() > MAX_STAGE_PATHS {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
     let mut clean_paths = Vec::with_capacity(payload.paths.len());
     for p in &payload.paths {
         let rel = validate_relative_repo_path(p)?;

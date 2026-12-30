@@ -79,17 +79,18 @@ async fn ws_hello(
 #[tokio::test]
 async fn overview_reports_exact_counts_and_devices_report_live_connection() {
     let auth = UserStore::new();
+    let alice_pw = uuid::Uuid::new_v4().to_string();
+    let bob_pw = uuid::Uuid::new_v4().to_string();
     let alice_user = auth
-        .create_user("alice", "alice-secret-pw", UserRole::User)
+        .create_user("alice", &alice_pw, UserRole::User)
         .unwrap();
-    auth.create_user("bob", "bob-secret-pw", UserRole::User)
-        .unwrap();
+    auth.create_user("bob", &bob_pw, UserRole::User).unwrap();
     let alice = auth
-        .login("alice", "alice-secret-pw", Duration::from_secs(3600))
+        .login("alice", &alice_pw, Duration::from_secs(3600))
         .unwrap()
         .token;
     let bob = auth
-        .login("bob", "bob-secret-pw", Duration::from_secs(3600))
+        .login("bob", &bob_pw, Duration::from_secs(3600))
         .unwrap()
         .token;
 

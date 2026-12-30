@@ -277,29 +277,32 @@ mod tests {
 
     #[test]
     fn test_argon2_hashing_and_verification() {
-        let password = "SuperSecretPassword123!";
-        let hash = UserStore::hash_password(password).expect("hash success");
+        let password = uuid::Uuid::new_v4().to_string();
+        let wrong = uuid::Uuid::new_v4().to_string();
+        let hash = UserStore::hash_password(&password).expect("hash success");
         assert!(hash.starts_with("$argon2"));
-        assert!(UserStore::verify_password(&hash, password));
-        assert!(!UserStore::verify_password(&hash, "WrongPassword"));
+        assert!(UserStore::verify_password(&hash, &password));
+        assert!(!UserStore::verify_password(&hash, &wrong));
     }
 
     #[test]
     fn test_user_login_and_token_rotation() {
         let store = UserStore::new();
+        let alice_pw = uuid::Uuid::new_v4().to_string();
+        let wrong_pw = uuid::Uuid::new_v4().to_string();
         let user = store
-            .create_user("alice", "mypassword", UserRole::User)
+            .create_user("alice", &alice_pw, UserRole::User)
             .unwrap();
         assert_eq!(user.username, "alice");
 
         let token = store
-            .login("alice", "mypassword", Duration::from_secs(60))
+            .login("alice", &alice_pw, Duration::from_secs(60))
             .expect("login ok");
         assert_eq!(store.validate_token(&token.token), Some(user.id.clone()));
 
         assert!(
             store
-                .login("alice", "badpass", Duration::from_secs(60))
+                .login("alice", &wrong_pw, Duration::from_secs(60))
                 .is_none()
         );
     }

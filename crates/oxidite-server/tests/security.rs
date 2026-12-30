@@ -15,11 +15,12 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 #[tokio::test]
 async fn test_argon2_password_hashing() {
-    let raw = "production-secure-pass!";
-    let hash = UserStore::hash_password(raw).expect("hash ok");
+    let raw = uuid::Uuid::new_v4().to_string();
+    let wrong = uuid::Uuid::new_v4().to_string();
+    let hash = UserStore::hash_password(&raw).expect("hash ok");
     assert!(hash.starts_with("$argon2"));
-    assert!(UserStore::verify_password(&hash, raw));
-    assert!(!UserStore::verify_password(&hash, "wrong-pass"));
+    assert!(UserStore::verify_password(&hash, &raw));
+    assert!(!UserStore::verify_password(&hash, &wrong));
 }
 
 #[tokio::test]
@@ -81,19 +82,21 @@ async fn test_per_user_ownership_enforcement() {
     let addr = listener.local_addr().unwrap();
 
     let user_store = UserStore::new();
+    let alice_pw = uuid::Uuid::new_v4().to_string();
+    let bob_pw = uuid::Uuid::new_v4().to_string();
     user_store
-        .create_user("alice", "pass-alice", UserRole::User)
+        .create_user("alice", &alice_pw, UserRole::User)
         .unwrap();
     user_store
-        .create_user("bob", "pass-bob", UserRole::User)
+        .create_user("bob", &bob_pw, UserRole::User)
         .unwrap();
 
     let token_alice = user_store
-        .login("alice", "pass-alice", Duration::from_secs(3600))
+        .login("alice", &alice_pw, Duration::from_secs(3600))
         .unwrap()
         .token;
     let token_bob = user_store
-        .login("bob", "pass-bob", Duration::from_secs(3600))
+        .login("bob", &bob_pw, Duration::from_secs(3600))
         .unwrap()
         .token;
 
